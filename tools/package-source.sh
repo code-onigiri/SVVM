@@ -6,7 +6,7 @@ shopt -s globstar failglob
 files=(
     .gitignore .github/ISSUE_TEMPLATE/bug_report.yml .github/workflows/release.yml LICENSE README.md
     Cargo.toml Cargo.lock flake.nix flake.lock zundamon.py tools/package-source.sh
-    screenshots/{timeline,captions,export}.png src/**/*.rs
+    screenshots/{timeline,captions,export}.png screenshots/demo.gif src/**/*.rs
     DynamicAero2_for_GPUI/{Cargo.toml,assets/themes.json,src/{lib,controls,text_input,theme}.rs}
     DynamicAero2_for_GPUI/upstream/{DynamicAero2.lock,LICENSE.DynamicAero2,LICENSE.GPUI}
     DynamicAero2_for_GPUI/vendor/xattr/{Cargo.toml,LICENSE-APACHE,LICENSE-MIT,src/**/*.rs}
