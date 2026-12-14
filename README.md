@@ -7,9 +7,9 @@ SVVM は Linux 向けのデスクトップ動画編集ソフトです。ゆっ�
 
 **アルファ版を試す方へ**：元の `.ymmp` と素材は必ず別に保管し、コピーで作業してください。SVVM での編集結果は別名の JSON に保存し、書き出した動画と音声をご確認ください。
 
-![ずんだもんによる SVVM 紹介動画のプレビュー（SVVM で作成）](screenshots/demo.gif)
+![ずんだもんによる SVVM 紹介動画のプレビュー（SVVM の図形・テキスト・エフェクト・キーフレームで作成）](screenshots/demo.gif)
 
-SVVM 自身と VOICEVOX で作成した紹介デモです（[音声付き MP4 をダウンロード](https://github.com/code-onigiri/SVVM/releases/download/v0.2.0/svvm-intro.mp4) · 音声：`VOICEVOX:ずんだもん` / 立ち絵：坂本アヒル）。
+背景・光彩・角丸カード・スライド登場する紹介テキスト・字幕・口パク立ち絵まですべて SVVM 内の図形・テキスト・エフェクト・キーフレームと VOICEVOX で作成した紹介デモです（[音声付き MP4 をダウンロード](https://github.com/code-onigiri/SVVM/releases/download/v0.2.0/svvm-intro.mp4) · 音声：`VOICEVOX:ずんだもん` / 立ち絵：坂本アヒル）。
 
 <details>
 <summary>編集画面のスクリーンショットを見る（タイムライン・字幕書式・動画書き出し）</summary>
