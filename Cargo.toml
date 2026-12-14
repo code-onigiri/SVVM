@@ -1,0 +1,47 @@
+[workspace]
+members = [".", "DynamicAero2_for_GPUI"]
+resolver = "3"
+
+[package]
+name = "svvm"
+version = "0.2.0"
+edition = "2024"
+license = "Unlicense"
+repository = "https://github.com/code-onigiri/SVVM"
+publish = false
+
+[dependencies]
+base64 = "=0.22.1"
+brotli = "=8.0.2"
+encoding_rs = "=0.8.44"
+gpui = "=0.2.2"
+regex = "=1.13.2"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.157"
+tiny-skia = { version = "=0.11.4", default-features = false, features = ["std"] }
+unicode-segmentation = "=1.13.3"
+unicode-linebreak = "=0.1.5"
+dynamic-aero2-for-gpui = { path = "DynamicAero2_for_GPUI" }
+
+[patch.crates-io]
+xattr = { path = "DynamicAero2_for_GPUI/vendor/xattr" }
+
+# Keep interactive layout and painting responsive in the development build.
+[profile.dev.package.gpui]
+opt-level = 2
+
+[profile.dev.package.taffy]
+opt-level = 2
+
+[profile.dev.package.dynamic-aero2-for-gpui]
+opt-level = 1
+
+# GPUI's Linux text shaping and glyph rasterization also run in the frame.
+[profile.dev.package.cosmic-text]
+opt-level = 2
+
+[profile.dev.package."rustybuzz:0.14.1"]
+opt-level = 2
+
+[profile.dev.package.swash]
+opt-level = 2

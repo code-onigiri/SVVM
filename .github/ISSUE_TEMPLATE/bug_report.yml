@@ -1,0 +1,32 @@
+name: 不具合の報告
+description: 編集・プレビュー・書き出しなどの問題を報告します。
+body:
+  - type: markdown
+    attributes:
+      value: この報告は公開されます。個人情報、認証情報、再配布できない素材やプロジェクトは添付しないでください。
+  - type: input
+    id: version
+    attributes:
+      label: SVVM のバージョンまたはコミットと入手方法
+      placeholder: 例：v0.1.0 の Linux 版、main からビルド
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 動作環境
+      description: Linux ディストリビューション、Wayland / X11、関連する場合は GPU や FFmpeg のバージョン
+  - type: textarea
+    id: steps
+    attributes:
+      label: 再現手順
+      description: 新規プロジェクト、JSON、.ymmp のどれから始めたかも教えてください。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 期待した結果と実際の動作
+      description: エラーが出た場合は個人情報を伏せたメッセージも記載してください。
+    validations:
+      required: true

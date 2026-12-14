@@ -1,0 +1,4 @@
+repository = "https://github.com/manju-summoner/DynamicAero2"
+commit = "7f80b6853299e45fd55992fab8db3c74491c10a6"
+tag = "v1.3.0"
+license = "MIT"

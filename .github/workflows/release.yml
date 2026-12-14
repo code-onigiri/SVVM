@@ -1,0 +1,146 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux-x86_64:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config build-essential \
+            libasound2-dev libfontconfig1-dev libfreetype-dev libglib2.0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcursor-dev \
+            libxi-dev libxrandr-dev libxrender-dev libxfixes-dev libxcb1-dev \
+            libwayland-dev libgl1-mesa-dev libvulkan-dev libssl-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked -p svvm
+
+      - name: Verify binary
+        run: |
+          ./target/release/svvm --help | head -n 20
+          readelf -l ./target/release/svvm | grep -A1 INTERP
+          readelf -d ./target/release/svvm | grep -E 'NEEDED|RPATH|RUNPATH' || true
+          readelf --version-info ./target/release/svvm | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
+
+      - name: Package release assets
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$TAG" == v* ]]; then
+            VERSION="${TAG#v}"
+          else
+            VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+          bash tools/package-source.sh "SVVM-${VERSION}"
+
+          STAGE="dist/SVVM-${VERSION}-linux-x86_64"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/licenses"
+          cp -f target/release/svvm "$STAGE/svvm"
+          strip "$STAGE/svvm"
+          cp -f LICENSE "$STAGE/licenses/LICENSE"
+          cp -f DynamicAero2_for_GPUI/upstream/LICENSE.DynamicAero2 "$STAGE/licenses/"
+          cp -f DynamicAero2_for_GPUI/upstream/LICENSE.GPUI "$STAGE/licenses/"
+          cp -f DynamicAero2_for_GPUI/vendor/xattr/LICENSE-APACHE "$STAGE/licenses/"
+          cp -f DynamicAero2_for_GPUI/vendor/xattr/LICENSE-MIT "$STAGE/licenses/"
+
+          tar --owner=0 --group=0 --numeric-owner --mtime=@0 \
+            -C dist -cf - "SVVM-${VERSION}-linux-x86_64" \
+            | gzip -n > "dist/SVVM-${VERSION}-linux-x86_64.tar.gz"
+          rm -rf "$STAGE"
+
+          (
+            cd dist
+            sha256sum "SVVM-${VERSION}-linux-x86_64.tar.gz" "SVVM-${VERSION}.tar.gz" > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          REPO="${{ github.repository }}"
+          SHA="${{ github.sha }}"
+          cat > dist/RELEASE_NOTES.md <<EOF
+          Linux 向けのプレリリースです。**ビルド済みの Linux x86-64 版**とソース版を配布しています。
+
+          > SVVM は、ゆっくりMovieMaker4（YMM4）との互換性を目指す非公式プロジェクトです。YMM4 の開発者とは関係ありません。元の \`.ymmp\` と素材は別に保管し、コピーで作業してください。
+
+          ### Linux x86-64 バイナリ
+          [SVVM-${VERSION}-linux-x86_64.tar.gz](https://github.com/${REPO}/releases/download/${TAG}/SVVM-${VERSION}-linux-x86_64.tar.gz) と [SHA256SUMS](https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS) を同じ場所に保存してください。Rust や Nix によるビルドは不要です。
+
+          \`\`\`sh
+          sha256sum --ignore-missing -c SHA256SUMS
+          tar -xzf SVVM-${VERSION}-linux-x86_64.tar.gz
+          ./SVVM-${VERSION}-linux-x86_64/svvm
+          \`\`\`
+
+          - glibc 2.35 以上、FreeType、Fontconfig、XCB、xkbcommon（X11 連携を含む）、Vulkan ドライバーが必要です。日本語フォントは Noto Sans CJK JP を推奨します。
+          - 動画の編集・再生には FFmpeg（\`ffmpeg\` / \`ffprobe\` / \`ffplay\`、\`drawtext\`・\`ass\` フィルター対応）、音声合成には \`curl\` と VOICEVOX ENGINE が別途必要です。
+          - NixOS など標準の ELF ローダーがない環境では下の Nix 手順を利用してください。
+
+          ### ソース版の起動方法
+          Nix（flakes 有効）が必要です。下の \`SVVM-${VERSION}.tar.gz\` と \`SHA256SUMS\` を同じ場所に保存してください（GitHub 自動生成の Source code ではなく添付の tar.gz が検証対象です）。
+
+          \`\`\`sh
+          sha256sum --ignore-missing -c SHA256SUMS
+          tar -xzf SVVM-${VERSION}.tar.gz
+          cd SVVM-${VERSION}
+          nix develop --command cargo run --locked -p svvm
+          \`\`\`
+
+          音声合成には別端末で \`nix run .#voicevox\` を実行してください。立ち絵や音声モデルは同梱しません。
+
+          ### 主な機能・ドキュメント
+          詳しい機能一覧と使い方は [README.md](https://github.com/${REPO}/blob/${TAG}/README.md) をご覧ください。
+
+          ### 編集画面
+
+          ![タイムラインとプレビュー](https://raw.githubusercontent.com/${REPO}/${SHA}/screenshots/timeline.png)
+
+          ![字幕の書式設定](https://raw.githubusercontent.com/${REPO}/${SHA}/screenshots/captions.png)
+
+          ![動画の書き出し](https://raw.githubusercontent.com/${REPO}/${SHA}/screenshots/export.png)
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "dist/SVVM-${VERSION}-linux-x86_64.tar.gz" \
+              "dist/SVVM-${VERSION}.tar.gz" \
+              "dist/SHA256SUMS" --clobber
+            gh release edit "$TAG" --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "$TAG" \
+              "dist/SVVM-${VERSION}-linux-x86_64.tar.gz" \
+              "dist/SVVM-${VERSION}.tar.gz" \
+              "dist/SHA256SUMS" \
+              --title "SVVM ${TAG} — Linux プレビュー版" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --prerelease
+          fi

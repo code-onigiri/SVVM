@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")/.."
+export LC_ALL=C
+shopt -s globstar failglob
+files=(
+    .gitignore .github/ISSUE_TEMPLATE/bug_report.yml .github/workflows/release.yml LICENSE README.md
+    Cargo.toml Cargo.lock flake.nix flake.lock zundamon.py tools/package-source.sh
+    screenshots/{timeline,captions,export}.png src/**/*.rs
+    DynamicAero2_for_GPUI/{Cargo.toml,assets/themes.json,src/{lib,controls,text_input,theme}.rs}
+    DynamicAero2_for_GPUI/upstream/{DynamicAero2.lock,LICENSE.DynamicAero2,LICENSE.GPUI}
+    DynamicAero2_for_GPUI/vendor/xattr/{Cargo.toml,LICENSE-APACHE,LICENSE-MIT,src/**/*.rs}
+)
+for path in "${files[@]}"; do
+    if [[ ! -f $path || $(realpath --relative-to=. -- "$path") != "$path" ]]; then
+        echo "Missing file or symbolic link: $path" >&2
+        exit 1
+    fi
+done
+name="${1:-svvm-source}"
+mkdir -p dist
+archive=$(mktemp "dist/.${name}.XXXXXXXX")
+trap 'rm -f -- "$archive"' EXIT
+tar --no-recursion --owner=0 --group=0 --numeric-owner --mtime=@0 \
+    --transform="s,^,${name}/," -cf - -- "${files[@]}" | gzip -n > "$archive"
+mv -fT -- "$archive" "dist/${name}.tar.gz"
+(cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
