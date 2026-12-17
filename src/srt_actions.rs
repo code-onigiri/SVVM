@@ -20,7 +20,7 @@ pub(super) fn import(view: &mut Gallery, _window: &mut Window, cx: &mut Context<
         files: true,
         directories: false,
         multiple: false,
-        prompt: Some("字幕を読み込む（SRT・SUB・SBV）".into()),
+        prompt: Some("字幕を読み込む（SRT・SUB・SBV・WebVTT）".into()),
     });
     cx.spawn(async move |this, cx| {
         let result = match receiver.await {
@@ -96,7 +96,7 @@ pub(super) fn import_voice(view: &mut Gallery, ymmp: bool, cx: &mut Context<Gall
     let generation = view.autosave_generation;
     let receiver = cx.prompt_for_paths(PathPromptOptions {
         files: true, directories: false, multiple: false,
-        prompt: Some(if ymmp { "セリフを再合成するYMMPを選択" } else { "音声を生成する字幕を選択（SRT・SUB・SBV）" }.into()),
+        prompt: Some(if ymmp { "セリフを再合成するYMMPを選択" } else { "音声を生成する字幕を選択（SRT・SUB・SBV・WebVTT）" }.into()),
     });
     view.scenario_error = None;
     view.dialogue_busy = true;
@@ -164,7 +164,7 @@ pub(super) fn export(view: &mut Gallery, _window: &mut Window, cx: &mut Context<
                     path.set_extension("srt");
                 }
                 if !subtitles::supported(&path) {
-                    Err("拡張子は .srt、.sub、.sbv のいずれかにしてください。".into())
+                    Err("拡張子は .srt、.sub、.sbv、.vtt のいずれかにしてください。".into())
                 } else {
                     cx.background_executor().spawn(async move { export.write(&path) }).await
                 }

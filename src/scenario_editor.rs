@@ -51,8 +51,8 @@ impl Edit {
     }
 }
 
-#[derive(Clone)]
-enum RowAction { Add, Insert(usize), Pick(usize), Play(usize), Remove(usize), Up(usize), Down(usize), AddTextLine(usize), RemoveTextLine(usize, usize) }
+#[derive(Clone, Copy)]
+enum RowAction { Add, InsertBefore(usize), InsertAfter(usize), Duplicate(usize), Pick(usize), Play(usize), Remove(usize), Up(usize), Down(usize), AddTextLine(usize), RemoveTextLine(usize, usize) }
 
 fn make_input(text: &str, theme: ThemeKind, window: &mut Window, cx: &mut Context<Gallery>) -> (Entity<TextInput>, Subscription) {
     let input = cx.new(|cx| TextInput::new(text.to_owned(), theme, cx));
@@ -70,7 +70,7 @@ fn make_input(text: &str, theme: ThemeKind, window: &mut Window, cx: &mut Contex
                     if let Some((next, _)) = row.text.get(line + 1) {
                         window.focus(&next.read(cx).focus_handle(cx));
                     } else if !row.blank(cx) {
-                        row_action(view, RowAction::Insert(index), window, cx);
+                        row_action(view, RowAction::InsertAfter(index), window, cx);
                     } else if index + 1 < edit.rows.len() {
                         remove_blank(view, index, false, window, cx);
                     }
@@ -230,11 +230,17 @@ fn row_action(view: &mut Gallery, action: RowAction, window: &mut Window, cx: &m
     match action {
         RowAction::Play(index) => return audition(view, index, cx),
         RowAction::Pick(index) => edit.picker = (picker != Some(index)).then_some(index),
-        RowAction::Add | RowAction::Insert(_) => {
-            let (at, character) = if let RowAction::Insert(index) = action {
-                (index + 1, edit.rows[index].character.0.read(cx).text().to_owned())
-            } else { (edit.rows.len(), character.unwrap_or_default()) };
-            let row = make_row(scenario::Line { character, text: String::new() }, view.theme, window, cx);
+        RowAction::Add | RowAction::InsertBefore(_) | RowAction::InsertAfter(_) | RowAction::Duplicate(_) => {
+            let (at, character, text) = match action {
+                RowAction::InsertBefore(i) | RowAction::InsertAfter(i) | RowAction::Duplicate(i) => {
+                    let source = &edit.rows[i];
+                    let at = if matches!(action, RowAction::InsertBefore(_)) { i } else { i + 1 };
+                    let text = if matches!(action, RowAction::Duplicate(_)) { source.text(cx) } else { String::new() };
+                    (at, source.character.0.read(cx).text().to_owned(), text)
+                }
+                _ => (edit.rows.len(), character.unwrap_or_default(), String::new()),
+            };
+            let row = make_row(scenario::Line { character, text }, view.theme, window, cx);
             window.focus(&row.text[0].0.read(cx).focus_handle(cx));
             edit.rows.insert(at, row);
             edit.scroll.scroll_to_item(at);
@@ -393,7 +399,12 @@ pub(super) fn dialog(edit: &Edit, project: &crate::document::Project, palette: P
                                 !edit.busy && (playing || edit.audition.is_none())))
                             .child(action_button("↑", "scenario-up", palette, cx, RowAction::Up(index), !edit.busy && index > 0))
                             .child(action_button("↓", "scenario-down", palette, cx, RowAction::Down(index), !edit.busy && index + 1 < edit.rows.len()))
-                            .child(action_button("削除", "scenario-remove", palette, cx, RowAction::Remove(index), !edit.busy))
+                            .child(div().flex().flex_col().gap(px(4.))
+                                .child(action_button("前に挿入", "scenario-insert-before", palette, cx, RowAction::InsertBefore(index), !edit.busy))
+                                .child(action_button("後に挿入", "scenario-insert-after", palette, cx, RowAction::InsertAfter(index), !edit.busy)))
+                            .child(div().flex().flex_col().gap(px(4.))
+                                .child(action_button("複製", "scenario-duplicate", palette, cx, RowAction::Duplicate(index), !edit.busy))
+                                .child(action_button("削除", "scenario-remove", palette, cx, RowAction::Remove(index), !edit.busy)))
                     })))
                 .child(div().text_color(palette.muted).child("Enter：次のセリフを挿入　Ctrl+D：話者を順に切り替え　Ctrl+↑ / ↓：前後の話者"))
                 .child(action_button("行を追加", "scenario-add", palette, cx, RowAction::Add, !edit.busy))

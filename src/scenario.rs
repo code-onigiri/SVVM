@@ -547,7 +547,7 @@ mod tests {
     #[test]
     fn scenario_write_refuses_ymmp_extension() {
         assert!(write(Path::new("source.ymmp"), &[]).unwrap_err().contains("Refusing to overwrite"));
-        for extension in ["srt", "sub", "sbv", "SRT"] {
+        for extension in ["srt", "sub", "sbv", "SRT", "VTT"] {
             assert!(write(Path::new(&format!("source.{extension}")), &[]).unwrap_err().contains("subtitle"));
         }
     }
@@ -582,12 +582,9 @@ mod tests {
             character: "ずんだもん".into(), text: "一行\n二行".into(),
         });
 
-        let path = std::env::temp_dir().join(format!("svvm-scenario-read-{}-{}.srt", std::process::id(), TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)));
-        fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\n>>未知の話者: 一行\n二行\n\n2\n00:00:02,000 --> 00:00:03,000\n>>:匿名の台詞").unwrap();
-        assert_eq!(read(&path).unwrap(), [
-            Line { character: "未知の話者".into(), text: "一行\n二行".into() },
-            Line { character: String::new(), text: "匿名の台詞".into() },
-        ]);
+        let path = std::env::temp_dir().join(format!("svvm-scenario-read-{}-{}.vtt", std::process::id(), TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)));
+        fs::write(&path, "\u{feff}WEBVTT\n\nNOTE comment\nignored --> text\n\ncue-id\n00:00.000 --> 00:01.000\n&gt;&gt; A: Hello &amp; bye\n").unwrap();
+        assert_eq!(read(&path).unwrap(), [Line { character: "A".into(), text: "Hello & bye".into() }]);
         fs::remove_file(path).unwrap();
     }
 

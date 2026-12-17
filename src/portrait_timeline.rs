@@ -8,8 +8,8 @@ pub(crate) fn portrait_track(project: &Project, pose: &Clip, single_dialogue: bo
     let character = &audio.voice.as_ref().unwrap().character;
     let folder = Path::new(pose.source.as_deref().ok_or("立ち絵の素材がありません。")?)
         .parent().ok_or("立ち絵の素材フォルダーがありません。")?;
-    let closed = folder.join("closed.png");
-    if !closed.is_file() { return Err("素材フォルダーに closed.png がありません。".into()); }
+    let closed = crate::lipsync::pose_path(folder, "closed.png");
+    if !closed.is_file() { return Err("素材フォルダーに閉じ口画像（closed.png / .apng / .gif）がありません。".into()); }
     let all = || project.tracks.iter().flat_map(|t| &t.clips);
     let mut start = audio.start_frame;
     let mut end = start + audio.duration_frames;
@@ -68,7 +68,7 @@ pub(super) fn add_continuous(project: &Project, tracks: &mut Vec<crate::document
         let Some(&name) = pose.group_id.and_then(|g| speakers.get(&g)) else { continue };
         if existing.contains(name) { continue; }
         let base = bases.entry(name).or_insert_with(|| {
-            let closed = Path::new(pose.source.as_deref().unwrap()).with_file_name("closed.png");
+            let closed = crate::lipsync::pose_path(Path::new(pose.source.as_deref().unwrap()).parent().unwrap(), "closed.png");
             portrait_base(pose, name, closed)
         });
         let end = (base.start_frame + base.duration_frames).max(pose.start_frame + pose.duration_frames);
@@ -114,7 +114,7 @@ pub(crate) fn extensions(project: &Project, added: &[crate::document::Track]) ->
 fn base_material(clip: &Clip) -> Option<(&str, &Path)> {
     let portrait = clip.portrait.as_ref()?;
     let path = Path::new(clip.source.as_deref()?);
-    (portrait.role == PortraitRole::Base && path.file_name()? == "closed.png")
+    (portrait.role == PortraitRole::Base && crate::lipsync::pose_file(path)? == "closed.png")
         .then_some((&portrait.character, path.parent()?))
 }
 
@@ -452,6 +452,7 @@ fn resolve_faces(project: &Project) -> Result<Cow<'_, Project>, String> {
                 let Some(face) = &expression.voice_face else { continue };
                 if let Some(source) = &face.source {
                     base.source = Some(source.clone());
+                    base.face_start = Some(expression.start_frame);
                 }
                 base.effects.extend(face.effects.iter().cloned());
                 continue;
@@ -459,7 +460,10 @@ fn resolve_faces(project: &Project) -> Result<Cow<'_, Project>, String> {
             let source = expression.source.clone().ok_or_else(|| {
                 format!("Portrait expression {} has no image source", expression.id)
             })?;
-            if !expression.follow_expressions { base.source = Some(source); }
+            if !expression.follow_expressions {
+                base.source = Some(source);
+                base.face_start = Some(expression.start_frame);
+            }
             base.effects.extend(expression.effects.iter().cloned());
         }
     }

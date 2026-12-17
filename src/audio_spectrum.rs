@@ -14,6 +14,7 @@ struct Window {
 thread_local! {
     // Keep one bounded decode window per rendering thread, not whole soundtracks.
     static AUDIO: RefCell<Option<Window>> = const { RefCell::new(None) };
+    static PHASES: RefCell<Vec<(f32, f32)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn samples(source: &str, start: i64, count: usize, channel: AudioSpectrumChannel) -> Result<Vec<f32>, String> {
@@ -24,7 +25,7 @@ fn samples(source: &str, start: i64, count: usize, channel: AudioSpectrumChannel
     let modified = Path::new(source).metadata().and_then(|m| m.modified()).map_err(|e| format!("{source}: {e}"))?;
     AUDIO.with_borrow_mut(|cache| {
         if !cache.as_ref().is_some_and(|w| w.source == source && w.modified == modified &&
-            start >= w.start && start - w.start <= RATE * 2) {
+            start >= w.start && start - w.start <= (RATE * 12).saturating_sub(count - pad)) {
             let data = Command::new("ffmpeg")
                 .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-ss"])
                 .arg(format!("{:.9}", start as f64 / RATE as f64))
@@ -35,7 +36,9 @@ fn samples(source: &str, start: i64, count: usize, channel: AudioSpectrumChannel
             *cache = Some(Window { source: source.into(), modified, start, bytes: data.stdout });
         }
         let w = cache.as_ref().unwrap();
-        for (out, pair) in mono[pad..].iter_mut().zip(w.bytes.chunks_exact(8).skip(start - w.start)) {
+        let offset = (start - w.start).saturating_mul(8);
+        let available = w.bytes.get(offset..).unwrap_or_default().chunks_exact(8);
+        for (out, pair) in mono[pad..].iter_mut().zip(available) {
             let l = f32::from_le_bytes(pair[..4].try_into().unwrap());
             let r = f32::from_le_bytes(pair[4..].try_into().unwrap());
             *out = match channel {
@@ -55,23 +58,13 @@ fn spectrum(mut real: Vec<f32>, shape: Shape, count: usize) -> Vec<f32> {
         let j = i.reverse_bits() >> (usize::BITS - n.ilog2());
         if i < j { real.swap(i, j); }
     }
-    let mut size = 2;
-    while size <= n {
-        let half = size / 2;
-        for k in 0..half {
-            let (s, c) = (-std::f32::consts::TAU * k as f32 / size as f32).sin_cos();
-            for i in (k..n).step_by(size) {
-                let j = i + half;
-                let x = c * real[j] - s * imag[j];
-                let y = s * real[j] + c * imag[j];
-                real[j] = real[i] - x;
-                imag[j] = imag[i] - y;
-                real[i] += x;
-                imag[i] += y;
-            }
+    PHASES.with_borrow_mut(|phases| {
+        if phases.len() != n / 2 {
+            phases.clear();
+            phases.extend((0..n / 2).map(|k| (-std::f32::consts::TAU * k as f32 / n as f32).sin_cos()));
         }
-        size *= 2;
-    }
+        butterflies(&mut real, &mut imag, phases);
+    });
     let range = shape.audio_spectrum_frequency_range / 100.;
     let start = (1. - range) * shape.audio_spectrum_frequency_position / 100.;
     let edge = |i| 20. * (RATE as f32 / 40.).powf(start + range * i as f32 / count as f32);
@@ -86,6 +79,31 @@ fn spectrum(mut real: Vec<f32>, shape: Shape, count: usize) -> Vec<f32> {
         let threshold = 10f32.powf(-5. / 20.);
         if v > threshold { (threshold * (v / threshold).powf(2. / 3.)).min(1.) } else { v }
     }).collect()
+}
+
+fn butterflies(real: &mut [f32], imag: &mut [f32], phases: &[(f32, f32)]) {
+    let n = real.len();
+    let mut size = 2;
+    while size <= n {
+        let half = size / 2;
+        let stride = n / size;
+        // Process each butterfly block contiguously instead of striding across
+        // the whole spectrum once for every phase.
+        for (r, im) in real.chunks_exact_mut(size).zip(imag.chunks_exact_mut(size)) {
+            let (a, b) = r.split_at_mut(half);
+            let (u, v) = im.split_at_mut(half);
+            for k in 0..half {
+                let (s, c) = phases[k * stride];
+                let x = c * b[k] - s * v[k];
+                let y = s * b[k] + c * v[k];
+                b[k] = a[k] - x;
+                v[k] = u[k] - y;
+                a[k] += x;
+                u[k] += y;
+            }
+        }
+        size *= 2;
+    }
 }
 
 fn amplitudes(shape: Shape, source: &str, seconds: f64) -> Result<Vec<f32>, String> {
@@ -282,6 +300,22 @@ mod tests {
             assert!(*level > 0.01);
             assert_eq!(peak, (32. * (hz / 20.).ln() / 1200f32.ln()) as usize);
         }
+    }
+
+    #[test]
+    fn cached_sample_offsets_preserve_channels_and_padding() {
+        let assets = crate::export::TemporaryAssets::create(&std::env::temp_dir().join("sample-offset.png")).unwrap();
+        let file = assets.0.join("stereo.wav");
+        assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i",
+            "aevalsrc=-0.5|0.25:s=48000:d=0.1"]).arg(&file).status().unwrap().success());
+        let source = file.to_str().unwrap();
+        let first = samples(source, 0, 8, AudioSpectrumChannel::Left).unwrap();
+        let offset = samples(source, 4, 4, AudioSpectrumChannel::Right).unwrap();
+        let padded = samples(source, -2, 6, AudioSpectrumChannel::Left).unwrap();
+        assert!(first.iter().all(|&sample| (sample + 0.5).abs() < 0.001));
+        assert!(offset.iter().all(|&sample| (sample - 0.25).abs() < 0.001));
+        assert_eq!(&padded[..2], &[0., 0.]);
+        assert!(padded[2..].iter().all(|&sample| (sample + 0.5).abs() < 0.001));
     }
 
     #[test]

@@ -159,14 +159,25 @@ fn write_shape_with_source(value: &mut Value, shape: &crate::document::Shape, ca
     }
     if shape.kind == ShapeKind::ConcentrationLine {
         let defaults = crate::document::Shape::default();
-        if shape.height != shape.width || shape.round != 0.0 || shape.star_inflation != defaults.star_inflation
-            || shape.star_round_target != defaults.star_round_target || shape.arrow_length != defaults.arrow_length
-            || shape.arrow_thickness != defaults.arrow_thickness || shape.arrow_bar_shape != defaults.arrow_bar_shape
-            || shape.show_cut_line || shape.line_thickness != defaults.line_thickness
-            || shape.line_style != defaults.line_style || shape.stroke_thickness.is_some()
-            || shape.center_angle != defaults.center_angle || shape.center_angle_base != defaults.center_angle_base
-            || shape.superformula_m != defaults.superformula_m || shape.superformula_n != defaults.superformula_n {
-            return Err("unsupported concentration-line shape settings".into());
+        let unsupported = [
+            (shape.height != shape.width, "height (concentration lines must be square)"),
+            (shape.round != 0.0, "round"),
+            (shape.star_inflation != defaults.star_inflation, "star_inflation"),
+            (shape.star_round_target != defaults.star_round_target, "star_round_target"),
+            (shape.arrow_length != defaults.arrow_length, "arrow_length"),
+            (shape.arrow_thickness != defaults.arrow_thickness, "arrow_thickness"),
+            (shape.arrow_bar_shape != defaults.arrow_bar_shape, "arrow_bar_shape"),
+            (shape.show_cut_line, "show_cut_line"),
+            (shape.line_thickness != defaults.line_thickness, "line_thickness"),
+            (shape.line_style != defaults.line_style, "line_style"),
+            (shape.stroke_thickness.is_some(), "stroke_thickness"),
+            (shape.center_angle != defaults.center_angle, "center_angle"),
+            (shape.center_angle_base != defaults.center_angle_base, "center_angle_base"),
+            (shape.superformula_m != defaults.superformula_m, "superformula_m"),
+            (shape.superformula_n != defaults.superformula_n, "superformula_n"),
+        ];
+        if let Some((true, field)) = unsupported.into_iter().find(|(present, _)| *present) {
+            return Err(format!("unsupported concentration-line shape setting: {field}"));
         }
         value["ShapeType2"] = Value::String("YukkuriMovieMaker.Shape.ConcentrationLineShapePlugin, YukkuriMovieMaker".into());
         value["ShapeParameter"] = json!({
@@ -699,9 +710,11 @@ fn encode_transition_effects(
     Ok(video)
 }
 
-fn encode_transition(mode: crate::document::InterpolationMode) -> Option<(u8, u8)> {
+fn encode_transition(mode: crate::document::InterpolationMode) -> Option<(Value, u8)> {
     use crate::document::{Degree, FadeMode, InterpolationMode};
     let (easing, mode) = match mode {
+        // YMM accepts this legacy transition easing by name; it has no direction.
+        InterpolationMode::Acceleration => return Some((json!("Acceleration"), 3)),
         InterpolationMode::Linear => (1, FadeMode::InOut),
         InterpolationMode::SineIn => (2, FadeMode::In),
         InterpolationMode::SineOut => (2, FadeMode::Out),
@@ -719,7 +732,7 @@ fn encode_transition(mode: crate::document::InterpolationMode) -> Option<(u8, u8
         InterpolationMode::Jump(mode) => (12, mode),
         _ => return None,
     };
-    Some((easing, match mode {
+    Some((json!(easing), match mode {
         FadeMode::In => 1,
         FadeMode::Out => 2,
         FadeMode::InOut => 3,
@@ -1239,44 +1252,26 @@ fn item_with_voice_profile(
     if !clip.blend.is_normal() { value["Blend"] = json!(clip.blend); }
     if clip.depth.ordered { value["IsZOrderEnabled"] = json!(true); }
     if clip.flip_horizontal { value["IsInverted"] = json!(true); }
-    if clip.clipping {
-        if matches!(kind, "audio" | "voice") {
-            return Err(format!("{label}: audio clipping is unsupported"));
-        }
-        value["IsClippingWithObjectAbove"] = json!(true);
-    }
+    if clip.clipping { value["IsClippingWithObjectAbove"] = json!(true); }
     if !clip.remark.is_empty() { value["Remark"] = json!(clip.remark); }
     if clip.fade.in_seconds != 0.0 { value[if kind == "voice" { "VoiceFadeIn" } else { "FadeIn" }] = json!(clip.fade.in_seconds); }
     if clip.fade.out_seconds != 0.0 { value[if kind == "voice" { "VoiceFadeOut" } else { "FadeOut" }] = json!(clip.fade.out_seconds); }
     if !markers.is_empty() {
         value["KeyFrames"] = json!({"Frames":markers});
     }
-    if matches!(kind, "audio" | "voice") {
-        if (clip.scale, clip.position_x, clip.position_y, clip.rotation, clip.opacity) != (100.0, 0.0, 0.0, 0.0, 100.0)
-            || !clip.scale_keyframes.is_empty()
-            || !clip.position_x_keyframes.is_empty()
-            || !clip.position_y_keyframes.is_empty()
-            || !clip.rotation_keyframes.is_empty()
-            || !clip.opacity_keyframes.is_empty()
-            || !clip.z_keyframes.is_empty()
-            || clip.depth != Default::default()
-        {
-            return Err(format!("{label}: audio transforms are unsupported"));
-        }
-    } else {
-        for (property, keyframes, base, default) in [
-            ("Zoom", clip.scale_keyframes.as_slice(), clip.scale, 100.0),
-            ("X", clip.position_x_keyframes.as_slice(), clip.position_x, 0.0),
-            ("Y", clip.position_y_keyframes.as_slice(), clip.position_y, 0.0),
-            ("Z", &clip.z_keyframes, clip.depth.z, 0.0),
-            ("Rotation", clip.rotation_keyframes.as_slice(), clip.rotation, 0.0),
-            ("Opacity", clip.opacity_keyframes.as_slice(), clip.opacity, 100.0),
-        ] {
-            if let Some(animation) = crate::ymmp_animation::encode(
-                keyframes, base, clip.start_frame, clip.duration_frames, &markers, fps, default,
-            ).map_err(|e| format!("{label} {property}: {e}"))? {
-                value[property] = animation;
-            }
+    let mut transforms = vec![
+        ("Zoom", clip.scale_keyframes.as_slice(), clip.scale, 100.0),
+        ("X", clip.position_x_keyframes.as_slice(), clip.position_x, 0.0),
+        ("Y", clip.position_y_keyframes.as_slice(), clip.position_y, 0.0),
+        ("Rotation", clip.rotation_keyframes.as_slice(), clip.rotation, 0.0),
+        ("Opacity", clip.opacity_keyframes.as_slice(), clip.opacity, 100.0),
+    ];
+    transforms.push(("Z", &clip.z_keyframes, clip.depth.z, 0.0));
+    for (property, keyframes, base, default) in transforms {
+        if let Some(animation) = crate::ymmp_animation::encode(
+            keyframes, base, clip.start_frame, clip.duration_frames, &markers, fps, default,
+        ).map_err(|e| format!("{label} {property}: {e}"))? {
+            value[property] = animation;
         }
     }
     if (kind == "timer") != clip.timer.is_some() {
@@ -1411,13 +1406,9 @@ fn item_with_voice_profile(
     } else if !matches!(kind, "transition" | "voice" | "frame_buffer" | "group" | "effect_item") {
         let source = clip.source.as_deref().ok_or_else(|| format!("{label}: missing media path"))?;
         if kind == "image" && group_id.is_some() && crate::regenerate::generated_pose(clip)
-            && crate::lipsync::VOWEL_POSES.iter().any(|(normal, pose, blink, blink_pose)|
-                (clip.name == *pose && Path::new(source).file_name().and_then(|file| file.to_str()) == Some(*normal))
-                    || (clip.name == *blink_pose && Path::new(source).file_name().and_then(|file| file.to_str()) == Some(*blink))
-            )
             && Path::new(source).symlink_metadata().is_ok_and(|entry| entry.file_type().is_symlink())
         {
-            return Err(format!("{label}: optional vowel portrait asset cannot be a symlink"));
+            return Err(format!("{label}: linked portrait asset cannot be a symlink"));
         }
         let path = portable_path(source, output, &label)?;
         value["FilePath"] = json!(path);
@@ -1657,6 +1648,12 @@ mod tests {
         assert!(portable_path(invalid.to_str().unwrap(), &output, "clip 1").unwrap_err()
             .contains("invalid on Windows"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exports_acceleration_transition_easing_by_name() {
+        let encoded = encode_transition(crate::document::InterpolationMode::Acceleration).unwrap();
+        assert_eq!(encoded, (json!("Acceleration"), 3));
     }
 
     #[test]
@@ -1951,15 +1948,18 @@ mod tests {
                     {"id":4,"name":"line","start_frame":30,"duration_frames":10,"kind":"image",
                      "shape":{"kind":"line","width":220.0,"height":40.0,"round":0.0,"color_argb":0xffff_ffffu32,
                               "line_thickness":3.5,"line_style":{"dash_style":"custom","dash_pattern":"2,1,0,1",
-                              "length_rate":80.0,"dash_offset":-12.5,"start_cap":"square","end_cap":"flat","dash_cap":"triangle"}}}
-                ]}
+                              "length_rate":80.0,"dash_offset":-12.5,"start_cap":"square","end_cap":"flat","dash_cap":"triangle"}}},
+                     {"id":5,"name":"concentration","start_frame":40,"duration_frames":10,"kind":"image",
+                     "shape":{"kind":"concentration_line","width":300.0,"height":300.0,"round":0.0,"color_argb":0xff11_2233u32,
+                              "concentration":{"density":55.0,"thickness":2.0,"length":70.0,"center_width":15.0,"speed":35.0}}}
+                 ]}
             ]
         })).unwrap();
         let output = dir.join("shapes.ymmp");
         write(&project, &output).unwrap();
         let saved: Value = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
         let items = saved["Timelines"][0]["Items"].as_array().unwrap();
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
         assert_eq!(items[0]["$type"], SHAPE_ITEM);
         assert_eq!(items[0]["ShapeType2"], "YukkuriMovieMaker.Shape.QuadrilateralShapePlugin, YukkuriMovieMaker");
         assert_eq!(items[0]["ShapeParameter"]["SizeMode"], "WidthHeight");
@@ -1972,6 +1972,9 @@ mod tests {
         assert_eq!(items[2]["ShapeParameter"]["InflationRatio"]["Values"][0]["Value"], 65.0);
         assert_eq!(items[2]["ShapeParameter"]["CornerRoundTarget"], 2);
         assert_eq!(items[3]["ShapeParameter"]["DashPattern"], "2,1,0,1");
+        assert_eq!(items[4]["ShapeType2"], "YukkuriMovieMaker.Shape.ConcentrationLineShapePlugin, YukkuriMovieMaker");
+        assert_eq!(items[4]["ShapeParameter"]["Size"]["Values"][0]["Value"], 300.0);
+        assert_eq!(items[4]["ShapeParameter"]["Density"]["Values"][0]["Value"], 55.0);
         let imported = crate::ymmp::import(&output, &dir.join("roundtrip.svvm")).unwrap();
         for (index, original) in project.tracks[0].clips.iter().enumerate() {
             assert_eq!(imported.tracks[0].clips[index].shape, original.shape);
@@ -2055,6 +2058,21 @@ mod tests {
         for key in ["SizeMode", "Width", "Height", "Round", "Size", "AspectRate"] {
             assert!(parameter.get(key).is_none());
         }
+    }
+
+    #[test]
+    fn identifies_unsupported_concentration_shape_setting() {
+        let shape = crate::document::Shape {
+            kind: ShapeKind::ConcentrationLine,
+            width: 300.0,
+            height: 200.0,
+            ..Default::default()
+        };
+        let mut value = json!({});
+        assert_eq!(
+            write_shape(&mut value, &shape, 1920, 1080).unwrap_err(),
+            "unsupported concentration-line shape setting: height (concentration lines must be square)"
+        );
     }
 
     use crate::document::Clip;
@@ -2213,9 +2231,9 @@ mod tests {
         caption.group_id = Some(1);
         project.tracks[1].clips.push(caption);
         for (index, (name, file)) in [
-            ("Mouth closed", "closed.png"), ("Mouth open", "open.png"),
-            ("Blink (mouth open)", "blink-open.png"), ("Blink (mouth closed)", "blink-closed.png"),
-            ("Mouth a", "a.png"), ("Mouth i", "open.png"),
+            ("Mouth closed", "closed.gif"), ("Mouth open", "open.png"),
+            ("Blink (mouth open)", "blink-open.apng"), ("Blink (mouth closed)", "blink-closed.png"),
+            ("Mouth a", "a.gif"), ("Mouth i", "open.png"),
             ("Decoration", "open.png"),
         ].into_iter().enumerate() {
             let source = dir.0.join(file);
@@ -2241,7 +2259,7 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let vowel = dir.0.join("a.png");
+            let vowel = dir.0.join("a.gif");
             fs::rename(&vowel, dir.0.join("a-original.png")).unwrap();
             std::os::unix::fs::symlink(dir.0.join("open.png"), &vowel).unwrap();
             assert!(write(&project, &dir.0.join("symlink.ymmp")).is_err());
@@ -2344,8 +2362,14 @@ mod tests {
         ].to_vec();
         caption.fade.in_seconds = 0.2;
         caption.text_style = Some(crate::caption_layout::dialogue_style("声", 1280, 720));
+        audio.depth = crate::document::ClipDepth { z: 7.0, ordered: true };
+        audio.z_keyframes = vec![
+            crate::document::Keyframe { frame: 0, value: 7.0, interpolation: Default::default() },
+            crate::document::Keyframe { frame: 30, value: 14.0, interpolation: Default::default() },
+        ];
+        audio.clipping = true;
         project.tracks = vec![Track::empty_layer(1), Track::empty_layer(2)];
-        project.tracks[0].clips.push(audio);
+        project.tracks[0].clips.push(audio.clone());
         project.tracks[1].clips.push(caption);
         for (file, text, hidden, count) in [
             ("same.ymmp", "声", false, 1), ("hidden.ymmp", "声", true, 1),
@@ -2364,6 +2388,14 @@ mod tests {
             let items = root["Timelines"][0]["Items"].as_array().unwrap();
             assert_eq!(items.len(), count);
             assert_eq!(items[0]["Serif"], if count == 1 { text } else { "声" });
+            assert_eq!(items[0]["IsZOrderEnabled"], true);
+            assert_eq!(items[0]["IsClippingWithObjectAbove"], true);
+            let z_values = items[0]["Z"]["Values"].as_array().unwrap().iter()
+                .map(|value| value["Value"].as_f64().unwrap()).collect::<Vec<_>>();
+            assert_eq!(z_values.len(), 3);
+            for (actual, expected) in z_values.into_iter().zip([7.0, 28.0 / 3.0, 14.0]) {
+                assert!((actual - expected).abs() < 1e-5);
+            }
             assert_eq!(items[0]["Hatsuon"], spoken);
             if count == 1 {
                 assert_eq!(items[0]["JimakuVisibility"], if hidden { 2 } else { 3 });
@@ -2385,6 +2417,14 @@ mod tests {
                 [(0, -5.0), (10, 5.0), (30, 15.0)]);
             assert_eq!(restored_caption.fade.in_seconds, 0.2);
             assert_eq!(restored_caption.group_id, restored.tracks[0].clips[0].group_id);
+            assert_eq!(restored.tracks[0].clips[0].depth, audio.depth);
+            let restored_z = &restored.tracks[0].clips[0].z_keyframes;
+            assert_eq!(restored_z.len(), 3);
+            for (actual, expected) in restored_z.iter().zip([(0, 7.0), (10, 28.0 / 3.0), (30, 14.0)]) {
+                assert_eq!(actual.frame, expected.0);
+                assert!((actual.value - expected.1).abs() < 1e-5);
+            }
+            assert!(restored.tracks[0].clips[0].clipping);
         }
     }
 
@@ -2404,11 +2444,21 @@ mod tests {
             tuning: None,
         });
         clip.echo = crate::document::ClipEcho { enabled: false, interval: 0.0, attenuation: 90.0 };
+        clip.depth = crate::document::ClipDepth { z: 10.0, ordered: true };
+        clip.z_keyframes = vec![
+            crate::document::Keyframe { frame: 0, value: 10.0, interpolation: Default::default() },
+            crate::document::Keyframe { frame: 10, value: 20.0, interpolation: Default::default() },
+        ];
+        clip.clipping = true;
         let saved = item(0, &clip, Path::new("."), 30, 1920, 1080, None).unwrap();
         assert_eq!(saved["$type"], voice::ITEM_TYPE);
         assert_eq!(saved["EchoIsEnabled"], false);
         assert_eq!(saved["EchoInterval"], 0.0);
         assert_eq!(saved["EchoAttenuation"], 90.0);
+        assert_eq!(saved["IsZOrderEnabled"], true);
+        assert_eq!(saved["IsClippingWithObjectAbove"], true);
+        assert_eq!(saved["Z"]["Values"].as_array().unwrap().iter()
+            .map(|value| value["Value"].as_f64().unwrap()).collect::<Vec<_>>(), [10.0, 20.0]);
         clip.echo.attenuation = 90.1;
         assert!(item(0, &clip, Path::new("."), 30, 1920, 1080, None).unwrap_err().contains("Echo"));
     }
@@ -2468,6 +2518,9 @@ mod tests {
                     {"id":1,"name":"unity","start_frame":0,"duration_frames":10,"kind":"audio","source":source},
                     {"id":2,"name":"panned","start_frame":10,"duration_frames":10,"kind":"audio",
                      "source":source,"waveform_enabled":true,"preview_locked":true,"sound":{"volume":37.5,"pan":-25.25},
+                     "depth":{"z":125.0,"ordered":true},"clipping":true,
+                     "z_keyframes":[
+                        {"frame":10,"value":125.0},{"frame":15,"value":250.0},{"frame":20,"value":375.0}],
                      "volume_keyframes":[
                         {"frame":10,"value":37.5},{"frame":15,"value":60.0},{"frame":20,"value":80.0}],
                      "pan_keyframes":[
@@ -2491,6 +2544,10 @@ mod tests {
             .map(|value| value["Value"].as_f64().unwrap()).collect::<Vec<_>>(), [37.5, 60.0, 80.0]);
         assert_eq!(items[1]["Pan"]["Values"].as_array().unwrap().iter()
             .map(|value| value["Value"].as_f64().unwrap()).collect::<Vec<_>>(), [-25.25, 0.0, 25.25]);
+        assert_eq!(items[1]["IsZOrderEnabled"], true);
+        assert_eq!(items[1]["IsClippingWithObjectAbove"], true);
+        assert_eq!(items[1]["Z"]["Values"].as_array().unwrap().iter()
+            .map(|value| value["Value"].as_f64().unwrap()).collect::<Vec<_>>(), [125.0, 250.0, 375.0]);
         let imported = crate::ymmp::import(&output, &dir.join("roundtrip.svvm")).unwrap();
         assert_eq!(imported.audio_sample_rate, 44_100);
         assert!(!imported.tracks[0].clips[0].waveform_enabled);
@@ -2501,6 +2558,9 @@ mod tests {
             project.tracks[0].clips.iter().map(|clip| clip.sound).collect::<Vec<_>>());
         assert_eq!(imported.tracks[0].clips[1].volume_keyframes, project.tracks[0].clips[1].volume_keyframes);
         assert_eq!(imported.tracks[0].clips[1].pan_keyframes, project.tracks[0].clips[1].pan_keyframes);
+        assert_eq!(imported.tracks[0].clips[1].depth, project.tracks[0].clips[1].depth);
+        assert_eq!(imported.tracks[0].clips[1].z_keyframes, project.tracks[0].clips[1].z_keyframes);
+        assert!(imported.tracks[0].clips[1].clipping);
         fs::remove_dir_all(dir).unwrap();
     }
 

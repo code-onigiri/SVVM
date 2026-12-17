@@ -171,14 +171,35 @@ pub(crate) fn append_clip_sound(chain: &mut String, clip: &Clip, scene: &Project
     let elapsed_samples = (elapsed * f64::from(MIX_RATE)).round();
     let (fade_in, fade_out) = (clip.fade.in_seconds, clip.fade.out_seconds);
     if fade_in > 0. || fade_out > 0. {
-        let remaining = (duration * f64::from(MIX_RATE)).round() - elapsed_samples;
-        let incoming = if fade_in == 0. { "1".into() } else {
-            format!("(n+({elapsed_samples:.0}))/{:e}", f64::from(fade_in) * f64::from(MIX_RATE))
-        };
-        let outgoing = if fade_out == 0. { "1".into() } else {
-            format!("(({remaining:.0})-n)/{:e}", f64::from(fade_out) * f64::from(MIX_RATE))
-        };
-        write!(chain, ",aeval=exprs='val(ch)*clip(min({incoming},{outgoing}),0,1)':c=same").unwrap();
+        let samples = (duration * f64::from(MIX_RATE)).round();
+        let fade_in_samples = (f64::from(fade_in) * f64::from(MIX_RATE)).round();
+        let fade_out_samples = (f64::from(fade_out) * f64::from(MIX_RATE)).round();
+        let exact_samples = |seconds: f32, samples: f64| f64::from(seconds) * f64::from(MIX_RATE) == samples;
+        let simple = elapsed_samples == 0.
+            && clip.playback == ClipPlayback::default()
+            && clip.echo.repeats() == 0
+            && !clip.effects.iter().filter_map(ClipEffect::active)
+                .any(|effect| matches!(effect.base(), ClipEffect::Standard(data) if data.entry.audio()))
+            && exact_samples(fade_in, fade_in_samples)
+            && exact_samples(fade_out, fade_out_samples)
+            && fade_in_samples + fade_out_samples <= samples;
+        if simple {
+            if fade_in > 0. {
+                write!(chain, ",afade=t=in:ss=0:ns={fade_in_samples:.0}").unwrap();
+            }
+            if fade_out > 0. {
+                write!(chain, ",afade=t=out:ss={:.0}:ns={fade_out_samples:.0}", samples - fade_out_samples).unwrap();
+            }
+        } else {
+            let remaining = samples - elapsed_samples;
+            let incoming = if fade_in == 0. { "1".into() } else {
+                format!("(n+({elapsed_samples:.0}))/{:e}", f64::from(fade_in) * f64::from(MIX_RATE))
+            };
+            let outgoing = if fade_out == 0. { "1".into() } else {
+                format!("(({remaining:.0})-n)/{:e}", f64::from(fade_out) * f64::from(MIX_RATE))
+            };
+            write!(chain, ",aeval=exprs='val(ch)*clip(min({incoming},{outgoing}),0,1)':c=same").unwrap();
+        }
     }
     let mut gain = track_volume / 100.;
     if clip.volume_keyframes.is_empty() {
@@ -900,6 +921,28 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
+
+    #[test]
+    fn clip_fades_keep_the_minimum_gain_when_the_ramps_overlap() {
+        use crate::document::{clip, ClipFade};
+        let mut item = clip(1, "faded", 0, 4, ClipKind::Audio);
+        for out_seconds in [1., 4.] {
+            item.fade = ClipFade { in_seconds: 1., out_seconds };
+            let mut chain = String::from("anull");
+            append_clip_sound(&mut chain, &item, &Project::sample(), 4., 0., 100.);
+            let output = Command::new("ffmpeg").args([
+                "-v", "error", "-f", "lavfi", "-i", "aevalsrc=0.5:s=48000:d=4",
+                "-af", &chain, "-f", "f32le", "pipe:1",
+            ]).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            for n in [0, 24000, 43199, 48000, 144000, 168000, 191999] {
+                let sample = f32::from_le_bytes(output.stdout[n * 4..n * 4 + 4].try_into().unwrap());
+                let t = n as f32 / 48000.;
+                let expected = 0.5 * t.min((4. - t) / out_seconds).min(1.);
+                assert!((sample - expected).abs() < 1e-6, "{n}: {sample} != {expected}");
+            }
+        }
+    }
 
     #[test]
     fn pitch_preserving_fast_forward_keeps_sub_window_audio() {

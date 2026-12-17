@@ -86,7 +86,7 @@ fn import_value(root: &Value, input: &Path, output: &Path) -> Result<Project, St
                 let base = input.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
                 let closed = resolve_media(base, source, project_file_path, input, output, false)?;
                 let folder = closed.parent().ok_or("Missing portrait folder")?;
-                if portrait_source(folder)? != closed { return Err("Expected closed.png for SVVMPortraitSource".to_owned()); }
+                if portrait_source(folder)? != closed { return Err("Expected closed portrait image for SVVMPortraitSource".to_owned()); }
                 folder.to_str().map(str::to_owned).ok_or_else(|| "Portrait path is not UTF-8".to_owned())
             }).transpose()?;
             let mut native = character_defaults::decode(character, project.frame_rate_num)
@@ -414,19 +414,13 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
         let blend = crate::blend::Blend::decode(item.get("Blend"))
             .ok_or_else(|| format!("{label}: unsupported Blend: {}", item["Blend"]))?;
         let flip_horizontal = optional_bool(item, "IsInverted", &label)?;
-        if flip_horizontal && kind == "AudioItem" {
+        if flip_horizontal && matches!(kind, "AudioItem" | "VoiceItem") {
             return Err(format!("{label}: audio flipping is unsupported"));
         }
         let clipping = optional_bool(item, "IsClippingWithObjectAbove", &label)?;
-        if clipping && kind == "AudioItem" {
-            return Err(format!("{label}: audio clipping is unsupported"));
-        }
-        let (z, z_keyframes) = if kind != "AudioItem" && kind != "VoiceItem" {
-            crate::ymmp_animation::decode(item.get("Z"), &markers, start, duration, fps as u32, 0.0)
-                .map_err(|error| format!("{label} Z: {error}"))?
-        } else {
-            (static_value(item, "Z", 0.0, &label)? as f32, Vec::new())
-        };
+        let (z, z_keyframes) = crate::ymmp_animation::decode(
+            item.get("Z"), &markers, start, duration, fps as u32, 0.0,
+        ).map_err(|error| format!("{label} Z: {error}"))?;
         if !(-100_000.0..=100_000.0).contains(&z)
             || z_keyframes.iter().any(|key| !(-100_000.0..=100_000.0).contains(&key.value))
         {
@@ -436,9 +430,6 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
             z,
             ordered: optional_bool(item, "IsZOrderEnabled", &label)?,
         };
-        if matches!(kind, "AudioItem" | "VoiceItem") && depth != Default::default() {
-            return Err(format!("{label}: audio depth is unsupported"));
-        }
         let (playback, speed_keyframes) = parse_playback(item, kind, &label, &markers, start, duration, fps as u32)?;
 
         let speed_offset = item.get("SVVMSpeedOffset").filter(|value| !value.is_null())
@@ -537,15 +528,10 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
             } else {
                 item.get("FilePath").and_then(Value::as_str).filter(|s| !s.is_empty())
             }.ok_or_else(|| format!("{label}: missing FilePath"))?;
-            let vowel_pose = kind == "ImageItem" && group_id.is_some()
-                && item["SVVMPose"].as_str().is_some_and(|name| {
-                    let filename = file.rsplit(['/', '\\']).next().unwrap_or(file);
-                    crate::lipsync::VOWEL_POSES.iter().any(|(normal, pose, blink, blink_pose)|
-                        (name == *pose && filename == *normal) || (name == *blink_pose && filename == *blink)
-                    )
-                });
+            let linked_pose = kind == "ImageItem" && group_id.is_some()
+                && item["SVVMPose"].as_str().is_some_and(crate::regenerate::is_pose_name);
             let media_name = file.rsplit(['/', '\\']).next().map(str::to_owned);
-            let resolved = resolve_media(project_dir, file, project_file_path, input, output, vowel_pose)
+            let resolved = resolve_media(project_dir, file, project_file_path, input, output, linked_pose)
                 .map_err(|e| format!("{label}: {e}"))?;
             (Some(resolved.to_string_lossy().into_owned()), media_name)
         };
@@ -684,27 +670,14 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
                 },
             }))
         } else { (None, None) };
-        let (scale, position_x, position_y, rotation, opacity, scale_keyframes, position_x_keyframes,
-            position_y_keyframes, rotation_keyframes, opacity_keyframes) =
-            if !matches!(track_kind, TrackKind::Audio) || kind == "VoiceItem" {
-                let decode = |property, default| crate::ymmp_animation::decode(
-                    item.get(property), &markers, start, duration, fps as u32, default)
-                    .map_err(|e| format!("{label}: {property}: {e}"));
-                let (scale, scale_keyframes) = decode("Zoom", 100.0)?;
-                let (position_x, position_x_keyframes) = decode("X", 0.0)?;
-                let (position_y, position_y_keyframes) = decode("Y", 0.0)?;
-                let (rotation, rotation_keyframes) = decode("Rotation", 0.0)?;
-                let (opacity, opacity_keyframes) = decode("Opacity", 100.0)?;
-                (scale, position_x, position_y, rotation, opacity, scale_keyframes, position_x_keyframes,
-                    position_y_keyframes, rotation_keyframes, opacity_keyframes)
-            } else {
-                for (key, default) in [("Zoom", 100.0), ("X", 0.0), ("Y", 0.0), ("Rotation", 0.0), ("Opacity", 100.0)] {
-                    if static_value(item, key, default, &label)? != default {
-                        return Err(format!("{label}: audio transform {key} is unsupported"));
-                    }
-                }
-                (100.0, 0.0, 0.0, 0.0, 100.0, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            };
+        let decode = |property, default| crate::ymmp_animation::decode(
+            item.get(property), &markers, start, duration, fps as u32, default)
+            .map_err(|e| format!("{label}: {property}: {e}"));
+        let (scale, scale_keyframes) = decode("Zoom", 100.0)?;
+        let (position_x, position_x_keyframes) = decode("X", 0.0)?;
+        let (position_y, position_y_keyframes) = decode("Y", 0.0)?;
+        let (rotation, rotation_keyframes) = decode("Rotation", 0.0)?;
+        let (opacity, opacity_keyframes) = decode("Opacity", 100.0)?;
         use crate::document::TransformProperty::*;
         if [
             (scale, &scale_keyframes, Scale.range()),
@@ -718,16 +691,6 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
         }) {
             return Err(format!("{label}: transform values are out of range"));
         }
-        if kind == "VoiceItem"
-            && (scale != 100.0 || position_x != 0.0 || position_y != 0.0
-                || rotation != 0.0 || opacity != 100.0
-                || !scale_keyframes.is_empty() || !position_x_keyframes.is_empty()
-                || !position_y_keyframes.is_empty() || !rotation_keyframes.is_empty()
-                || !opacity_keyframes.is_empty())
-        {
-            return Err(format!("{label}: VoiceItem audio transforms are unsupported"));
-        }
-
         let echo = if matches!(kind, "AudioItem" | "VideoItem" | "SceneItem" | "VoiceItem") {
             let echo = crate::document::ClipEcho {
                 enabled: optional_bool(item, "EchoIsEnabled", &label)?,
@@ -827,6 +790,7 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
             follow_expressions: matches!(kind, "TachieItem" | "TachieFaceItem") && item["SVVMFollowExpressions"].as_bool() == Some(true),
             single_dialogue: kind == "TachieItem" && item["SVVMSingleDialogue"].as_bool() == Some(true),
             portrait_fade_span: None,
+            face_start: None,
             native_image_size: matches!(kind, "ImageItem" | "TachieItem" | "TachieFaceItem"),
             scale,
             position_x,
@@ -1522,6 +1486,7 @@ fn decode_transition(
         "Elastic" => InterpolationMode::Elastic(mode),
         "Bounce" => InterpolationMode::Bounce(mode),
         "Jump" => InterpolationMode::Jump(mode),
+        "Acceleration" => InterpolationMode::Acceleration,
         _ => unreachable!(),
     };
 
@@ -1559,6 +1524,7 @@ fn transition_enum(value: Option<&Value>, names: &[&str], default: usize, label:
 fn decode_easing_type(value: Option<&Value>, label: &str) -> Result<&'static str, String> {
     match value {
         None => Ok("Expo"),
+        Some(Value::String(name)) if name == "Acceleration" => Ok("Acceleration"),
         Some(value) if value.is_string() || value.is_number() => {
             const NAMES: [&str; 12] = ["Linear", "Sine", "Quad", "Cubic", "Quart", "Quint", "Expo", "Circ", "Back", "Elastic", "Bounce", "Jump"];
             NAMES.into_iter().enumerate().find_map(|(i, name)| {
@@ -1676,10 +1642,25 @@ fn parse_line_style(parameter: &Value, label: &str) -> Result<crate::document::L
         }
     }
     if let Some(pattern) = parameter.get("DashPattern").filter(|value| !value.is_null()) {
-        if pattern.is_object() {
-            return Err(format!("{label}: animated line DashPattern is unsupported"));
-        }
-        let text = pattern.as_str().ok_or_else(|| format!("{label}: invalid line DashPattern"))?;
+        let text = match pattern {
+            Value::String(text) => text.as_str(),
+            Value::Object(fields) => {
+                if !crate::ymmp_animation::is_static(Some(pattern)) {
+                    return Err(format!("{label}: animated line DashPattern is unsupported"));
+                }
+                if fields.keys().any(|key| !matches!(key.as_str(), "AnimationType" | "Values" | "Span" | "Bezier")) {
+                    return Err(format!("{label}: invalid line DashPattern"));
+                }
+                fields.get("Values").and_then(Value::as_array)
+                    .and_then(|values| match values.as_slice() {
+                        [value] if value.get("Frame").is_none_or(|frame| frame.as_u64() == Some(0)) =>
+                            value.get("Value").and_then(Value::as_str),
+                        _ => None,
+                    })
+                    .ok_or_else(|| format!("{label}: invalid line DashPattern"))?
+            }
+            _ => return Err(format!("{label}: invalid line DashPattern")),
+        };
         style.dash_pattern = text.parse::<LineDashPattern>()
             .map_err(|error| format!("{label}: invalid line DashPattern: {error}"))?;
     }
@@ -2715,33 +2696,26 @@ fn content_offset(item: &Value, kind: &str, fps: u32, label: &str, speed_offset:
 
 // Only the closed mouth is serialized. Check every sibling that synthesis may later open.
 pub(crate) fn portrait_source(folder: &Path) -> Result<PathBuf, String> {
-    let has_blink = folder.join("blink-closed.png").symlink_metadata().is_ok()
-        || folder.join("blink-open.png").symlink_metadata().is_ok();
-    for file in ["closed.png", "open.png", "blink-closed.png", "blink-open.png"] {
-        if !has_blink && file.starts_with("blink-") { continue; }
-        let path = folder.join(file);
-        if !path.symlink_metadata().is_ok_and(|entry| entry.is_file()) {
-            return Err(format!("立ち絵には通常の画像ファイルが必要です: {}", path.display()));
+    let mut closed = None;
+    let mut blink_count = 0;
+    for file in crate::lipsync::pose_files() {
+        let path = crate::lipsync::pose_path(folder, file);
+        match path.symlink_metadata() {
+            Ok(entry) if entry.is_file() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !matches!(file, "closed.png" | "open.png") => continue,
+            _ => return Err(format!("立ち絵には通常の画像ファイルが必要です: {}", path.display())),
+        }
+        match file {
+            "closed.png" => closed = Some(path),
+            "blink-closed.png" | "blink-open.png" => blink_count += 1,
+            _ => {}
         }
     }
-    for (normal, _, blink, _) in crate::lipsync::VOWEL_POSES {
-        for file in [normal, blink] {
-            if file == blink && !has_blink {
-                continue;
-            }
-            let path = folder.join(file);
-            match path.symlink_metadata() {
-                Ok(entry) if entry.is_file() => {}
-                Ok(_) => return Err(format!("立ち絵には通常の画像ファイルが必要です: {}", path.display())),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("{}: {error}", path.display())),
-            }
-        }
-    }
-    Ok(folder.join("closed.png"))
+    if blink_count == 1 { return Err("まばたき用の閉じ口と開き口を両方指定してください。".into()); }
+    closed.ok_or_else(|| "閉じ口画像がありません。".into())
 }
 
-fn resolve_media(base: &Path, reference: &str, project_file_path: Option<&str>, input: &Path, output: &Path, vowel_pose: bool) -> Result<PathBuf, String> {
+fn resolve_media(base: &Path, reference: &str, project_file_path: Option<&str>, input: &Path, output: &Path, linked_pose: bool) -> Result<PathBuf, String> {
     let portable = crate::ymmp_export::PORTABLE_ROOT.replace('\\', "/");
     let reference = reference.replace('\\', "/");
     let reference = reference.strip_prefix(&portable).unwrap_or(&reference);
@@ -2769,11 +2743,8 @@ fn resolve_media(base: &Path, reference: &str, project_file_path: Option<&str>, 
     let canonical_base = base.canonicalize()
         .map_err(|e| format!("project directory cannot be resolved: {e}"))?;
     let candidate = base.join(relative);
-    if vowel_pose && crate::lipsync::VOWEL_POSES.iter().any(|(normal, _, blink, _)|
-        candidate.file_name().and_then(|file| file.to_str())
-            .is_some_and(|file| file == *normal || file == *blink)
-    ) && candidate.symlink_metadata().is_ok_and(|entry| entry.file_type().is_symlink()) {
-        return Err(format!("optional vowel portrait asset cannot be a symlink: {reference}"));
+    if linked_pose && candidate.symlink_metadata().is_ok_and(|entry| entry.file_type().is_symlink()) {
+        return Err(format!("linked portrait asset cannot be a symlink: {reference}"));
     }
     let resolved = candidate.canonicalize()
         .map_err(|e| format!("media reference {reference:?} is missing or ambiguous: {e}"))?;
@@ -3024,6 +2995,7 @@ mod import_tests {
         }
         fs::remove_dir_all(dir).unwrap();
     }
+
     #[test]
     fn voice_cache_import_commits_once_and_rolls_back_failures() {
         let wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
@@ -4466,6 +4438,11 @@ mod import_tests {
     }
 
     #[test]
+    fn imports_acceleration_transition_easing() {
+        assert_eq!(decode_easing_type(Some(&json!("Acceleration")), "test").unwrap(), "Acceleration");
+    }
+
+    #[test]
     fn rejects_unsupported_transition_types_parameters_easings_and_effects() {
         let valid = json!({
             "$type":"YukkuriMovieMaker.Project.Items.TransitionItem, YukkuriMovieMaker",
@@ -4482,11 +4459,9 @@ mod import_tests {
         let mut mismatched_door = valid.clone();
         mismatched_door["TransitionType"] = json!("YukkuriMovieMaker.Transition.DoubleSlideDoorTransitionPlugin, YukkuriMovieMaker");
         mismatched_door["TransitionParameter"]["$type"] = json!("YukkuriMovieMaker.Transition.DoubleOpenDoorTransitionParameter, YukkuriMovieMaker");
-        let mut acceleration = valid.clone();
-        acceleration["TransitionParameter"]["EasingType"] = json!("Acceleration");
         let mut effect = valid.clone();
         effect["BeforeVideoEffects"] = json!([{"$type":"YukkuriMovieMaker.Project.Effects.BlurEffect, YukkuriMovieMaker"}]);
-        for item in [other_type, other_parameter, mismatched_door, acceleration, effect] {
+        for item in [other_type, other_parameter, mismatched_door, effect] {
             assert!(import_value(&doc(json!([item])), Path::new("edit.ymmp"), Path::new("out.svvm")).is_err());
         }
     }
@@ -5005,6 +4980,8 @@ mod import_tests {
                 "FilePath":"still.png","IsClippingWithObjectAbove":true}),
             json!({"$type":"YukkuriMovieMaker.Project.Items.AudioItem, YukkuriMovieMaker",
                 "FilePath":"still.png","IsAlwaysOnTop":true}),
+            json!({"$type":"YukkuriMovieMaker.Project.Items.AudioItem, YukkuriMovieMaker",
+                "FilePath":"still.png","IsZOrderEnabled":true,"Z":-1.0}),
         ] {
             let value = doc(json!([audio]));
             assert!(import_value(&value, Path::new("edit.ymmp"), Path::new("out.svvm")).is_err());
@@ -5326,11 +5303,46 @@ mod tests {
             json!({"DashOffset":100001}),
             json!({"LengthRate":100001}),
             json!({"DashPattern":"0,0"}),
-            json!({"DashPattern":{"AnimationType":"なし","Values":[{"Value":"1,1"}]}}),
+            json!({"DashPattern":{"AnimationType":"直線移動","Values":[{"Value":"1,1"},{"Value":"2,2"}]}}),
         ] {
             assert!(parse_line_style(&value, "line").is_err());
         }
         assert!(parse_line_style(&json!({"LineType":"CubicBezier","LineJoin":"MiterOrBevel","MiterLimit":101}), "line").is_ok());
+    }
+
+    #[test]
+    fn static_dash_pattern_animation_roundtrips() {
+        let source = json!({
+            "$type":"YukkuriMovieMaker.Project.Items.ShapeItem, YukkuriMovieMaker",
+            "ShapeType2":"YukkuriMovieMaker.Shape.LineShapePlugin, YukkuriMovieMaker",
+            "ShapeParameter":{
+                "$type":"YukkuriMovieMaker.Shape.LineShapeParameter, YukkuriMovieMaker",
+                "SizeMode":"WidthHeight",
+                "Width":{"Values":[{"Value":120.0}]},
+                "Height":{"Values":[{"Value":20.0}]},
+                "Brush":{
+                    "Type":"YukkuriMovieMaker.Plugin.Brush.SolidColorBrushPlugin, YukkuriMovieMaker",
+                    "Parameter":{
+                        "$type":"YukkuriMovieMaker.Plugin.Brush.SolidColorBrushParameter, YukkuriMovieMaker",
+                        "Color":"#FF123456"
+                    }
+                },
+                "DashStyle":"Custom",
+                "DashPattern":{"AnimationType":"なし","Values":[{"Value":"4,2,1,2"}]}
+            }
+        });
+        let (dir, input, output) = super::import_tests::fixture(doc(json!([source])), false);
+        let project = import(&input, &output).unwrap();
+        let style = project.tracks[0].clips[0].shape.as_ref().unwrap().line_style;
+        assert_eq!(style.dash_pattern.to_string(), "4,2,1,2");
+
+        let exported = dir.join("line-pattern.ymmp");
+        crate::ymmp_export::write(&project, &exported).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&exported).unwrap()).unwrap();
+        assert_eq!(saved["Timelines"][0]["Items"][0]["ShapeParameter"]["DashPattern"], "4,2,1,2");
+        let restored = import(&exported, &output).unwrap();
+        assert_eq!(restored.tracks[0].clips[0].shape.as_ref().unwrap().line_style, style);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -5440,13 +5452,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_voiceitem_audio_transforms_instead_of_dropping_them() {
+    fn imports_voiceitem_audio_transforms() {
         let voice = json!({
             "$type":"YukkuriMovieMaker.Project.Items.VoiceItem, YukkuriMovieMaker",
-            "CharacterName":"話者","Serif":"音声","X":12.0
+            "CharacterName":"話者","Serif":"音声","Length":20,"X":12.0,
+            "Rotation":{"AnimationType":1,"Values":[{"Value":0.0},{"Value":45.0}]}
         });
-        let error = import_value(&doc(json!([voice])), Path::new("edit.ymmp"), Path::new("out.json")).unwrap_err();
-        assert!(error.contains("VoiceItem audio transforms are unsupported"));
+        let project = import_value(&doc(json!([voice])), Path::new("edit.ymmp"), Path::new("out.json")).unwrap();
+        let audio = &project.tracks[0].clips[0];
+        assert_eq!(audio.position_x, 12.0);
+        assert_eq!(audio.value_at(crate::document::TransformProperty::Rotation, 10), 22.5);
     }
 
     #[test]

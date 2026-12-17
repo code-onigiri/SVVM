@@ -238,16 +238,18 @@ fn concentration_line_mask(shape: Shape, frame: u64, width: usize, height: usize
             let dx = x as f32 + 0.5 - cx;
             let r = dx.hypot(dy);
             if r <= inner - 0.5 || r >= radius + 0.5 { continue; }
-            let angle = dy.atan2(dx).rem_euclid(std::f32::consts::TAU);
-            let theta = angle / std::f32::consts::TAU;
-            let radial = (r - inner) / rect_size;
-            // Smooth the noise threshold to retain antialiased, non-binary rays.
-            let edge = 0.045;
-            let t = if style.density == 100. { 1. } else {
+            // At full density the noise threshold is bypassed, so angle and noise
+            // are unnecessary; retain the same radial coverage below.
+            let coverage = if style.density == 100. {
+                1.
+            } else {
+                let theta = dy.atan2(dx).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+                let radial = (r - inner) / rect_size;
+                let edge = 0.045;
                 let noise = concentration_noise(theta * x_scale * 8., radial * y_scale * 20. - phase);
-                ((noise - threshold + edge) / (2. * edge)).clamp(0., 1.)
+                let t = ((noise - threshold + edge) / (2. * edge)).clamp(0., 1.);
+                t * t * (3. - 2. * t)
             };
-            let coverage = t * t * (3. - 2. * t);
             let radial_coverage = (radius + 0.5 - r).clamp(0., 1.)
                 * (r - inner + 0.5).clamp(0., 1.);
             *alpha = (coverage * radial_coverage * 255.).round() as u8;
@@ -354,6 +356,9 @@ fn write_frame_with_source(shape: Shape, frame: u64, source: Option<&str>, secon
         let mut crossings = [[0.0; 92]; 8];
         let mut crossing_counts = [0; 8];
         let mut clear = true;
+        let flat = stroke.is_none() && inset.is_none()
+            && matches!(shape.kind, ShapeKind::Rectangle | ShapeKind::Background);
+        let mut last_flat = None;
         for y in 0..height {
             if y as f32 >= center_y + extent_bottom || y as f32 + 1. <= center_y - half_h || half_w == 0. {
                 if !clear {
@@ -367,13 +372,18 @@ fn write_frame_with_source(shape: Shape, frame: u64, source: Option<&str>, secon
             let top = (y as f32 - center_y).max(-half_h);
             let bottom = (y as f32 + 1.0 - center_y).min(extent_bottom);
             let covered_y = (bottom - top).max(0.0);
+            // Identical rows between the rounded corners need no resampling.
+            let straight = flat && top >= radius - half_h && bottom <= half_h - radius;
+            if straight && last_flat == Some(covered_y) {
+                output.write_all(&row)?;
+                continue;
+            }
+            last_flat = straight.then_some(covered_y);
             let mut spans = [0.0; 8];
             let mut inner = [0.0; 8];
             crossing_counts.fill(0);
             for i in 0..8 {
-                if covered_y == 0.0 || half_w == 0.0 || half_h == 0.0 {
-                    continue;
-                }
+                if covered_y == 0.0 || half_w == 0.0 || half_h == 0.0 { continue; }
                 let sample_y = top + covered_y * (i as f32 + 0.5) / 8.0;
                 let dy = sample_y.abs();
                 match shape.kind {
@@ -806,6 +816,23 @@ mod tests {
         let mut preview = Vec::new();
         write_frame(line, 0, Some([100, 10]), &mut preview).unwrap();
         assert!(preview.starts_with(b"P7\nWIDTH 100\nHEIGHT 10\n"));
+    }
+
+    #[test]
+    fn flat_rectangle_keeps_fractional_edge_coverage() {
+        let shape = Shape {
+            kind: ShapeKind::Rectangle,
+            width: 8.5,
+            height: 6.5,
+            color_argb: 0x80ff0000,
+            ..Shape::default()
+        };
+        let mut pam = Vec::new();
+        write_frame(shape, 0, None, &mut pam).unwrap();
+        let pixels = &pam[pam.windows(7).position(|w| w == b"ENDHDR\n").unwrap() + 7..];
+        assert_eq!(&pixels[(3 * 9 + 4) * 4..][..4], &[255, 0, 0, 128]);
+        assert_eq!(pixels[(3 * 9) * 4 + 3], 96);
+        assert_eq!(pixels[3], 72);
     }
 
     #[test]

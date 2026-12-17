@@ -446,6 +446,65 @@ fn value_at(keys: &[Keyframe], frame: u64) -> f32 {
     crate::document::sample_keys(keys, frame)
 }
 
+fn restricted_mode(mode: InterpolationMode, from: f64, to: f64) -> Result<InterpolationMode, String> {
+    let controls = match mode {
+        InterpolationMode::Linear => [1. / 3., 1. / 3., 2. / 3., 2. / 3.],
+        InterpolationMode::Smoothstep => [1. / 3., 0., 2. / 3., 1.],
+        InterpolationMode::Bezier(points) => points,
+        _ => return Err("a Bezier segment cannot be cut exactly in YMMP export".into()),
+    };
+    let [x1, y1, x2, y2] = controls.map(f64::from);
+    let x_at = |t| cubic(x1, x2, t);
+    let parameter = |x: f64| {
+        if x == 0. || x == 1. { return x; }
+        let (mut lo, mut hi) = (0., 1.);
+        for _ in 0..56 {
+            let mid = (lo + hi) / 2.;
+            if x_at(mid) < x { lo = mid; } else { hi = mid; }
+        }
+        (lo + hi) / 2.
+    };
+    let (from, to) = (parameter(from), parameter(to));
+    let (x, a, b) = cubic_interval(x1, x2, from, to)?;
+    let (_, c, d) = cubic_interval(y1, y2, from, to)?;
+    let result = InterpolationMode::Bezier([a, c, b, d]);
+    if !result.valid() || !x.is_finite() {
+        return Err("a Bezier segment cannot be cut exactly in YMMP export".into());
+    }
+    Ok(result)
+}
+
+fn clipped_bezier_keys(keys: &[Keyframe], start: u64, end: u64) -> Result<Vec<Keyframe>, String> {
+    let mut clipped = Vec::new();
+    for pair in keys.windows(2) {
+        let [left, right] = [pair[0], pair[1]];
+        let from = start.max(left.frame);
+        let to = end.min(right.frame);
+        if from >= to { continue; }
+        let first = (from - left.frame) as f64 / (right.frame - left.frame) as f64;
+        let last = (to - left.frame) as f64 / (right.frame - left.frame) as f64;
+        let key = Keyframe {
+            frame: from,
+            value: value_at(keys, from),
+            interpolation: if left.value == right.value {
+                InterpolationMode::Bezier([1. / 3., 0., 2. / 3., 0.])
+            } else {
+                restricted_mode(left.interpolation, first, last)?
+            },
+        };
+        if clipped.last().is_some_and(|previous: &Keyframe| previous.frame == from) {
+            clipped.pop();
+        }
+        clipped.push(key);
+        clipped.push(Keyframe {
+            frame: to,
+            value: value_at(keys, to),
+            interpolation: InterpolationMode::Linear,
+        });
+    }
+    Ok(clipped)
+}
+
 fn number(value: &Value) -> Result<f32, String> {
     value.as_f64().map(|value| value as f32).filter(|value| value.is_finite())
         .ok_or_else(|| "animation value must be a finite number".into())
@@ -560,16 +619,17 @@ pub(crate) fn encode(keys: &[Keyframe], base: f32, start: u64, duration: u64, fr
         if !pad_start && !pad_end {
             return encode_bezier(visible, start, duration, frames.len() + 1).map(Some);
         }
-        if visible.is_empty() || pad_start && first > 0 && keys[first - 1].value != keys[first].value
-            || pad_end && last < keys.len() && keys[last - 1].value != keys[last].value
-        {
+        let clipped = clipped_bezier_keys(keys, start, end)?;
+        let encoded = encode_bezier(&clipped, start, duration, frames.len() + 1)?;
+        let restored = decode_bezier(&encoded["Bezier"], encoded["Values"].as_array().unwrap(), start, duration)?.1;
+        if (start..=end).any(|frame| {
+            let expected = value_at(keys, frame);
+            let actual = value_at(&restored, frame);
+            (actual - expected).abs() > 8. * f32::EPSILON * expected.abs().max(1.)
+        }) {
             return Err("a Bezier segment cannot be cut exactly in YMMP export".into());
         }
-        let mut padded = Vec::with_capacity(visible.len() + 2);
-        if pad_start { padded.push(Keyframe { frame: start, ..keys[first] }); }
-        padded.extend_from_slice(visible);
-        if pad_end { padded.push(Keyframe { frame: end, ..keys[last - 1] }); }
-        return encode_bezier(&padded, start, duration, frames.len() + 1).map(Some);
+        return Ok(Some(encoded));
     }
     let mut mode = None;
     for pair in keys.windows(2) {
@@ -821,6 +881,20 @@ mod tests {
             assert!((value_at(&restored, frame) - value_at(&smoothstep, frame)).abs() < 0.0001);
         }
 
+        let linear_smoothstep = [
+            Keyframe { frame: 20, value: 0., interpolation: InterpolationMode::Linear },
+            Keyframe { frame: 24, value: 40., interpolation: InterpolationMode::Smoothstep },
+            Keyframe { frame: 30, value: 100., interpolation: InterpolationMode::Linear },
+        ];
+        let encoded = encode(&linear_smoothstep, 0., 20, 10, &[2, 7], 30, 0.).unwrap().unwrap();
+        assert_eq!(encoded["AnimationType"], "Linear_Bezier");
+        assert_eq!(encoded["Bezier"]["IsQuadratic"], false);
+        let restored = decode(Some(&encoded), &[2, 7], 20, 10, 30, 0.).unwrap().1;
+        for frame in 20..=30 {
+            assert!((value_at(&restored, frame) - value_at(&linear_smoothstep, frame)).abs() < 0.0001,
+                "frame {frame}");
+        }
+
         let mixed = [
             Keyframe { frame: 20, value: 0., interpolation: InterpolationMode::Bezier([0.25, 0.1, 0.75, 0.9]) },
             Keyframe { frame: 25, value: 30., interpolation: InterpolationMode::Smoothstep },
@@ -836,6 +910,28 @@ mod tests {
         for frame in 20..=30 {
             assert!((value_at(&restored, frame) - value_at(&mixed, frame)).abs() < 0.0001);
         }
+    }
+
+    #[test]
+    fn trimmed_cubic_segments_round_trip_without_resampling() {
+        let keys = [
+            Keyframe { frame: 0, value: 0., interpolation: InterpolationMode::Linear },
+            Keyframe { frame: 8, value: 30., interpolation: InterpolationMode::Smoothstep },
+            Keyframe { frame: 16, value: 70., interpolation: InterpolationMode::Bezier([0.2, 0.1, 0.8, 0.9]) },
+            Keyframe { frame: 24, value: 100., interpolation: InterpolationMode::Linear },
+        ];
+        let encoded = encode(&keys, 0., 3, 17, &[4, 9], 30, 0.).unwrap().unwrap();
+        let restored = decode(Some(&encoded), &[4, 9], 3, 17, 30, 0.).unwrap().1;
+        for frame in 3..=20 {
+            assert!((value_at(&restored, frame) - value_at(&keys, frame)).abs() < 0.0001,
+                "frame {frame}");
+        }
+
+        let unrepresentable = [
+            Keyframe { frame: 0, value: 0., interpolation: InterpolationMode::Power(crate::document::Degree::Quad, crate::document::FadeMode::In) },
+            Keyframe { frame: 10, value: 10., interpolation: InterpolationMode::Smoothstep },
+        ];
+        assert!(encode(&unrepresentable, 0., 2, 6, &[], 30, 0.).is_err());
     }
 
     #[test]

@@ -39,6 +39,8 @@ enum Expr {
     Name(String),
     Unary(char, Box<Expr>),
     Binary(char, Box<Expr>, Box<Expr>),
+    Compare(&'static str, Box<Expr>, Box<Expr>),
+    Conditional(Box<Expr>, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
     Swizzle(Box<Expr>, String),
 }
@@ -152,6 +154,24 @@ impl Parser {
                 continue;
             }
             let Some(op) = self.peek() else { break };
+            let comparison = match op {
+                "<" => Some("lt"),
+                "<=" => Some("lte"),
+                ">" => Some("gt"),
+                ">=" => Some("gte"),
+                "==" => Some("eq"),
+                "!=" => Some("neq"),
+                _ => None,
+            };
+            if let Some(op) = comparison {
+                if min > 0 {
+                    break;
+                }
+                self.next();
+                let rhs = self.expression(1, depth + 1)?;
+                lhs = Expr::Compare(op, Box::new(lhs), Box::new(rhs));
+                continue;
+            }
             let (prec, ch) = match op {
                 "+" => (1, '+'),
                 "-" => (1, '-'),
@@ -165,6 +185,14 @@ impl Parser {
             self.next();
             let rhs = self.expression(prec + 1, depth + 1)?;
             lhs = Expr::Binary(ch, Box::new(lhs), Box::new(rhs));
+            continue;
+        }
+        if min == 0 && self.peek() == Some("?") {
+            self.next();
+            let yes = self.expression(0, depth + 1)?;
+            self.expect(":")?;
+            let no = self.expression(0, depth + 1)?;
+            lhs = Expr::Conditional(Box::new(lhs), Box::new(yes), Box::new(no));
         }
         Ok(lhs)
     }
@@ -259,9 +287,14 @@ fn expand(
     };
     match &mut expr {
         Expr::Unary(_, x) | Expr::Swizzle(x, _) => visit(x)?,
-        Expr::Binary(_, a, b) => {
+        Expr::Binary(_, a, b) | Expr::Compare(_, a, b) => {
             visit(a)?;
             visit(b)?;
+        }
+        Expr::Conditional(condition, yes, no) => {
+            visit(condition)?;
+            visit(yes)?;
+            visit(no)?;
         }
         Expr::Call(_, args) => {
             for arg in args {
@@ -308,7 +341,18 @@ fn tokenize(source: &str) -> Result<Vec<String>, String> {
             out.push(n.to_string());
             continue;
         }
-        if "()+-*/.,;".as_bytes().contains(&bytes[i]) {
+        if matches!(bytes[i], b'<' | b'>' | b'=' | b'!') {
+            let start = i;
+            i += 1;
+            if bytes.get(i) == Some(&b'=') {
+                i += 1;
+            } else if matches!(bytes[start], b'=' | b'!') {
+                return Err("unsupported shader syntax".into());
+            }
+            out.push(source[start..i].into());
+            continue;
+        }
+        if "()+-*/.,;?:".as_bytes().contains(&bytes[i]) {
             out.push((bytes[i] as char).to_string());
             i += 1;
             continue;
@@ -346,6 +390,23 @@ fn validate(e: &Expr) -> Result<(), String> {
             validate(a)?;
             validate(b)
         }
+        Expr::Compare(_, a, b) => {
+            validate(a)?;
+            validate(b)?;
+            if vector_width(a) != 1 || vector_width(b) != 1 {
+                return Err("shader comparisons require scalar operands".into());
+            }
+            Ok(())
+        }
+        Expr::Conditional(condition, yes, no) => {
+            validate(condition)?;
+            validate(yes)?;
+            validate(no)?;
+            if vector_width(condition) != 1 {
+                return Err("shader conditional requires a scalar condition".into());
+            }
+            Ok(())
+        }
         Expr::Call(name, args) => {
             if !matches!(
                 name.as_str(),
@@ -366,6 +427,18 @@ fn validate(e: &Expr) -> Result<(), String> {
                     | "max"
                     | "pow"
                     | "lerp"
+                    | "step"
+                    | "smoothstep"
+                    | "frac"
+                    | "tan"
+                    | "asin"
+                    | "acos"
+                    | "atan"
+                    | "atan2"
+                    | "dot"
+                    | "length"
+                    | "normalize"
+                    | "reflect"
             ) {
                 return Err(format!("unsupported shader function: {name}"));
             }
@@ -377,7 +450,49 @@ fn validate(e: &Expr) -> Result<(), String> {
     }
 }
 
+fn vector_width(e: &Expr) -> usize {
+    match e {
+        Expr::Name(name) => match name.as_str() {
+            "uv" => 2,
+            "pos" | "posScene" | "color" | "InputTexture" => 4,
+            _ => 1,
+        },
+        Expr::Swizzle(_, member) => member.len(),
+        Expr::Unary(_, value) => vector_width(value),
+        Expr::Binary(_, lhs, rhs) => vector_width(lhs).max(vector_width(rhs)),
+        Expr::Compare(_, _, _) => 1,
+        Expr::Conditional(_, yes, no) => vector_width(yes).max(vector_width(no)),
+        Expr::Call(name, args) => match name.as_str() {
+            "float2" => 2,
+            "float3" => 3,
+            "float4" | "InputTexture.Sample" => 4,
+            "dot" | "length" => 1,
+            _ => args.iter().map(vector_width).max().unwrap_or(1),
+        },
+        Expr::Number(_) => 1,
+    }
+}
+
+fn dot_expression(a: &Expr, b: &Expr, width: usize, v: &Video<'_>) -> Result<String, String> {
+    let mut terms = Vec::with_capacity(width);
+    for component in 0..width {
+        terms.push(format!(
+            "({})*({})",
+            compile(a, component, v)?,
+            compile(b, component, v)?
+        ));
+    }
+    Ok(format!("({})", terms.join("+")))
+}
+
 fn compile(e: &Expr, channel: usize, v: &Video<'_>) -> Result<String, String> {
+    // Vector operations expand a subtree multiple times. Bound intermediate results too.
+    let result = compile_component(e, channel, v)?;
+    if result.len() > 8192 { return Err("translated shader expression exceeds 8 KiB".into()); }
+    Ok(result)
+}
+
+fn compile_component(e: &Expr, channel: usize, v: &Video<'_>) -> Result<String, String> {
     let c = match channel {
         0 => "r",
         1 => "g",
@@ -409,6 +524,21 @@ fn compile(e: &Expr, channel: usize, v: &Video<'_>) -> Result<String, String> {
         },
         Expr::Unary(op, x) => format!("{op}({})", compile(x, channel, v)?),
         Expr::Binary(op, a, b) => format!("({}){op}({})", compile(a, channel, v)?, compile(b, channel, v)?),
+        Expr::Compare(op, a, b) => {
+            let a = compile(a, 0, v)?;
+            let b = compile(b, 0, v)?;
+            if *op == "neq" {
+                format!("not(eq({a},{b}))")
+            } else {
+                format!("{op}({a},{b})")
+            }
+        }
+        Expr::Conditional(condition, yes, no) => format!(
+            "if({}, {}, {})",
+            compile(condition, 0, v)?,
+            compile(yes, channel, v)?,
+            compile(no, channel, v)?
+        ),
         Expr::Swizzle(x, s) => {
             let component = match s.as_bytes()[channel.min(s.len() - 1)] {
                 b'x' | b'r' => 0,
@@ -425,10 +555,15 @@ fn compile(e: &Expr, channel: usize, v: &Video<'_>) -> Result<String, String> {
                 }
                 if args.len() == 1 {
                     compile(&args[0], channel, v)?
-                } else if args.len() == 2 && matches!(&args[0], Expr::Swizzle(_, s) if s.len() == 3) {
-                    if channel < 3 { compile(&args[0], channel, v)? } else { compile(&args[1], 0, v)? }
                 } else {
-                    compile(args.get(channel.min(args.len() - 1)).ok_or("invalid vector constructor")?, 0, v)?
+                    let mut index = channel;
+                    let component = args.iter().find(|arg| {
+                        let width = vector_width(arg);
+                        if index < width { return true; }
+                        index -= width;
+                        false
+                    }).ok_or("invalid vector constructor")?;
+                    compile(component, index, v)?
                 }
             }
             "InputTexture.Sample" if args.len() == 2 && matches!(&args[0], Expr::Name(n) if n == "InputSampler") => {
@@ -436,7 +571,9 @@ fn compile(e: &Expr, channel: usize, v: &Video<'_>) -> Result<String, String> {
                 let w = compile(&args[1], 1, v)?;
                 format!("{c}(({u})*W-0.5,({w})*H-0.5)/255")
             }
-            "sin" | "cos" | "abs" | "sqrt" | "floor" | "ceil" | "exp" | "log" if args.len() == 1 => {
+            "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "sqrt" | "floor" | "ceil" | "exp" | "log"
+                if args.len() == 1 =>
+            {
                 format!("{name}({})", compile(&args[0], channel, v)?)
             }
             "saturate" if args.len() == 1 => format!("clip({},0,1)", compile(&args[0], channel, v)?),
@@ -449,6 +586,53 @@ fn compile(e: &Expr, channel: usize, v: &Video<'_>) -> Result<String, String> {
                 compile(&args[1], channel, v)?,
                 compile(&args[2], channel, v)?
             ),
+            "atan2" if args.len() == 2 => {
+                format!("atan2({}, {})", compile(&args[0], channel, v)?, compile(&args[1], channel, v)?)
+            }
+            "step" if args.len() == 2 => {
+                format!("if(gte({},{}),1,0)", compile(&args[1], channel, v)?, compile(&args[0], channel, v)?)
+            }
+            "smoothstep" if args.len() == 3 => {
+                let edge0 = compile(&args[0], channel, v)?;
+                let edge1 = compile(&args[1], channel, v)?;
+                let x = compile(&args[2], channel, v)?;
+                let t = format!("clip((({x})-({edge0}))/(({edge1})-({edge0})),0,1)");
+                format!("if(eq({edge0},{edge1}),gte({x},{edge1}),{t}^2*(3-2*{t}))")
+            }
+            "frac" if args.len() == 1 => {
+                let x = compile(&args[0], channel, v)?;
+                format!("({x}-floor({x}))")
+            }
+            "dot" if args.len() == 2 => {
+                let width = vector_width(&args[0]);
+                if width < 2 || width != vector_width(&args[1]) {
+                    return Err("dot requires equally sized vector arguments".into());
+                }
+                dot_expression(&args[0], &args[1], width, v)?
+            }
+            "length" if args.len() == 1 => {
+                let width = vector_width(&args[0]);
+                if width < 2 {
+                    return Err("length requires a vector argument".into());
+                }
+                format!("sqrt({})", dot_expression(&args[0], &args[0], width, v)?)
+            }
+            "normalize" if args.len() == 1 => {
+                let width = vector_width(&args[0]);
+                if width < 2 {
+                    return Err("normalize requires a vector argument".into());
+                }
+                let len = format!("sqrt({})", dot_expression(&args[0], &args[0], width, v)?);
+                format!("if(gt({len},0),({})/{len},0)", compile(&args[0], channel, v)?)
+            }
+            "reflect" if args.len() == 2 => {
+                let width = vector_width(&args[0]);
+                if width < 2 || width != vector_width(&args[1]) {
+                    return Err("reflect requires equally sized vector arguments".into());
+                }
+                let factor = format!("2*{}", dot_expression(&args[1], &args[0], width, v)?);
+                format!("({})-({factor})*({})", compile(&args[0], channel, v)?, compile(&args[1], channel, v)?)
+            }
             _ => return Err(format!("unsupported shader function: {name}")),
         },
     })
@@ -478,9 +662,6 @@ pub(super) fn render(out: &mut String, v: &Video<'_>) -> bool {
     let result = (|| -> Result<(), String> {
         let expr = Parser::parse(&source_for(v)?)?;
         let channels = [compile(&expr, 0, v)?, compile(&expr, 1, v)?, compile(&expr, 2, v)?, compile(&expr, 3, v)?];
-        if channels.iter().any(|s| s.len() > 8192) {
-            return Err("translated shader expression exceeds 8 KiB".into());
-        }
         let input = v.n(0) * v.scale;
         if input > 0. {
             write!(out, "pad=iw+2*{input}:ih+2*{input}:(ow-iw)/2:(oh-ih)/2:color=black@0,").unwrap();
@@ -510,6 +691,9 @@ mod tests {
     fn rejects_filter_injection() {
         assert!(Parser::parse("return float4(1, 1, 1, 1) | movie=filename;").is_err());
         assert!(Parser::parse("return system(1);").is_err());
+        assert!(Parser::parse("return pos.xy < float2(1, 1) ? 1 : 0;").is_err());
+        assert!(Parser::parse("return pos.x ? 1;").is_err());
+        assert!(Parser::parse("return pos.x = 1;").is_err());
     }
 
     #[test]
@@ -530,6 +714,45 @@ mod tests {
             "float4 main(float4 pos : SV_POSITION, float4 posScene : SCENE_POSITION, float4 uv : TEXCOORD0) : SV_Target { float4 color = InputTexture.Sample(InputSampler, uv.xy); return color * float4(0.5, 1, 1, 1); }",
         )
         .is_ok());
+    }
+
+    #[test]
+    fn renders_scalar_comparisons_and_conditionals() {
+        let entry = ENTRIES.iter().find(|entry| entry.name == "HlslPixelShaderCodeEffect").unwrap();
+        let mut effect = entry.create();
+        effect.text = "float4 main(float4 pos : SV_POSITION, float4 posScene : SCENE_POSITION, float4 uv : TEXCOORD0) : SV_Target { return float4(pos.x >= 30.5 ? 1 : 0, pos.y < 10 ? 0.25 : 0.75, pos.x == 30.5 ? 0.5 : 0, pos.y != 8.5 ? 0.25 : 1); }".into();
+        let source = ClipEffect::Standard(Box::new(effect.clone()));
+        let project = Project::sample();
+        let clip = crate::document::clip(18, "input", 0, 3, ClipKind::Image);
+        let video = Video {
+            assets: std::path::Path::new("."),
+            effect: &effect,
+            source: &source,
+            project: &project,
+            clip: &clip,
+            preview: Some(0),
+            scale: 1.,
+            fps: 25.,
+            duration: 0.12,
+            width: project.width,
+            height: project.height,
+            seed: 0,
+            is_text: false,
+            error: std::cell::RefCell::new(None),
+        };
+        let mut out = String::new();
+        render(&mut out, &video);
+        assert!(video.error.borrow().is_none());
+        let rendered = std::process::Command::new("ffmpeg").args(["-v","error","-f","lavfi","-i",
+            "color=black:s=40x32,format=rgba", "-vf", out.trim_end_matches(','), "-frames:v","1","-pix_fmt","rgba","-f","rawvideo","pipe:1"])
+            .output().unwrap();
+        assert!(rendered.status.success(), "{}", String::from_utf8_lossy(&rendered.stderr));
+        let i = (8 * 40 + 30) * 4;
+        assert_eq!(&rendered.stdout[i..i+4], &[255,64,128,255]);
+        let vector = Parser::parse("return float4(normalize(float2(3,4)), length(float2(3,4))/5, reflect(float2(0,-1),float2(0,1)).y);").unwrap();
+        for channel in 0..4 { compile(&vector, channel, &video).unwrap(); }
+        let invalid = Parser::parse("return dot(float2(1,2),float3(1,2,3));").unwrap();
+        assert!(compile(&invalid, 0, &video).is_err());
     }
 
     #[test]

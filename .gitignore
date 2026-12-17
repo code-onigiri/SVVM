@@ -23,6 +23,7 @@
 !/flake.nix
 !/flake.lock
 !/zundamon.py
+!/bench_export.py
 !/tools/
 /tools/*
 !/tools/package-source.sh

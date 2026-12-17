@@ -110,6 +110,9 @@ pub(crate) fn decode(
     }
     for (i, p) in spec.params.iter().enumerate() {
         let Some(value) = fields.remove(p.key) else { continue };
+        let animated = value.as_object().is_some_and(|fields| {
+            ["AnimationType", "Values", "Span", "Bezier"].iter().any(|key| fields.contains_key(*key))
+        });
         data.values[i] = match p.kind {
             Kind::Animated | Kind::Fixed => {
                 let (value, keys) =
@@ -122,6 +125,9 @@ pub(crate) fn decode(
                     channels.push((i, keys));
                 }
                 Some(value)
+            }
+            Kind::Flag | Kind::Scalar | Kind::Choice(_) if animated => {
+                return Err(format!("{}: animation unsupported", p.key));
             }
             Kind::Flag => value.as_bool().map(|v| v as u8 as f32),
             Kind::Choice(names) if value.is_string() => {
@@ -237,4 +243,32 @@ pub(crate) fn encode(
         pattern::encode(spec.id, &mut fields)?;
     }
     Ok(Value::Object(fields))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_animation_for_non_animated_parameters() {
+        let fields = serde_json::json!({
+            "PlaybackRate": {
+                "AnimationType": 1,
+                "Values": [{"Value": 100.}, {"Value": 80.}]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let error = decode(
+            &format!("{PREFIX}TextureEffect{ASSEMBLY}"),
+            &fields,
+            0,
+            3,
+            25,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(error, "PlaybackRate: animation unsupported");
+    }
 }

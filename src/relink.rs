@@ -36,7 +36,8 @@ impl Asset {
 
     pub fn prepare(&self, new: &Path) -> Result<Vec<(usize, MediaTarget, String)>, String> {
         if self.refs.iter().any(|(_, target, _, _)| matches!(target, MediaTarget::VoiceFace(_) | MediaTarget::TransitionRule(_))) {
-            let path = crate::portrait::read(new)?;
+            let allow_animation = !self.refs.iter().any(|(_, target, _, _)| matches!(target, MediaTarget::TransitionRule(_)));
+            let path = crate::portrait::read_image(new, allow_animation)?;
             if self.refs.iter().all(|(_, _, kind, _)| matches!(kind, ClipKind::Image)) {
                 return Ok(self.refs.iter().map(|(slot, target, _, _)| (*slot, *target, path.clone())).collect());
             }

@@ -3,6 +3,11 @@ mod reverse;
 mod retime;
 mod typewriter;
 mod divided;
+mod stills;
+mod windows;
+mod profile;
+use windows::Pass;
+use crate::export_range::FrameRange;
 use crate::audio::{MIX_RATE, append_clip_effects};
 use crate::clipping::Mask;
 use crate::document::LayerItem;
@@ -10,7 +15,7 @@ use crate::document::{Clip, ClipEffect, ClipKind, Project, Shape, ShapeKind, Tex
 use unicode_segmentation::UnicodeSegmentation;
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader},
     fmt::Write as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -115,8 +120,8 @@ pub(super) fn export_transition_project_until(
     min_frames: u64,
     preserve_alpha: bool,
     scene_timing: &std::collections::HashMap<u64, crate::scene_render::SceneTiming>,
-    range: Option<crate::export_range::FrameRange>,
-    progress: impl FnMut(u64),
+    range: Option<FrameRange>,
+    mut progress: impl FnMut(u64),
 ) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
         return Err(EXPORT_CANCELLED.into());
@@ -126,13 +131,7 @@ pub(super) fn export_transition_project_until(
     validate_timer_rendering(project)?;
     settings.validate()?;
     let original_duration = |clip: &Clip| scene_timing.get(&clip.id).map_or(clip.duration_frames, |t| t.duration);
-    let all_clips: Vec<_> = project
-        .tracks
-        .iter()
-        .flat_map(|track| track.clips.iter())
-        .collect();
-    let end_frame = all_clips
-        .iter()
+    let end_frame = project.tracks.iter().flat_map(|track| &track.clips)
         .map(|clip| clip.start_frame.saturating_add(clip.duration_frames))
         .max()
         .unwrap_or(project.frame_rate_num as u64)
@@ -144,27 +143,66 @@ pub(super) fn export_transition_project_until(
         .tracks
         .iter()
         .filter(|track| track.visible)
-        .flat_map(|track| track.clips.iter().map(move |clip| (track.muted, track.volume, clip)))
-        .filter(|(_, _, clip)| !clip.hidden)
-        .filter(|(_, _, clip)| range.is_none_or(|range| {
-            range.intersects(
-                clip.start_frame,
-                original_duration(clip),
-            )
-        }))
+        .flat_map(|track| track.clips.iter().map(move |clip| (track, clip)))
+        .filter(|(_, clip)| !clip.hidden && range.is_none_or(|r| r.intersects(clip.start_frame, original_duration(clip))))
         .collect();
-    clips.sort_by(|(_, _, left), (_, _, right)| draw_order(left, right));
+    let assets = TemporaryAssets::create(output)?;
+    let assets_dir = &assets.0;
+    let _total = profile::Timer::start("timeline");
+    let runs = {
+        let _timer = profile::Timer::start("prepare_poses");
+        stills::coalesce(&mut clips, project, assets_dir, cancel)?
+    };
+    for (_, clip) in &mut clips {
+        if let Some(run) = runs.get(&clip.id) { *clip = &run.clip; }
+    }
+    clips.sort_by(|(_, left), (_, right)| draw_order(left, right));
+    let parts = windows::plan(&clips, FrameRange { start: start_frame, end: output_end_frame });
+    if parts.is_empty() {
+        return export_graph(project, output, settings, cancel, preserve_alpha, scene_timing, range, end_frame,
+            clips, &runs, Pass::Direct, &mut progress);
+    }
+    let pixels = u64::from(project.width.next_multiple_of(2)) * u64::from(project.height.next_multiple_of(2));
+    let lookahead = (!preserve_alpha && pixels <= 1280 * 720).then_some(pixels * 3 / 2);
+    windows::render(&parts, range, output, assets_dir, cancel, lookahead, progress, |range, pass, dest, progress| {
+        let selected = clips.iter().copied().filter(|(track, clip)| match pass {
+            Pass::Direct => unreachable!(),
+            Pass::Encode(_) => !track.muted && matches!(clip.kind, ClipKind::Audio | ClipKind::Video),
+            Pass::Pictures(_) => !matches!(clip.kind, ClipKind::Audio),
+        }).collect();
+        export_graph(project, dest, settings, cancel, preserve_alpha, scene_timing, range, end_frame,
+            selected, &runs, pass, progress)
+    })
+}
+
+fn export_graph(
+    project: &Project, output: &Path, settings: ExportSettings, cancel: &AtomicBool, preserve_alpha: bool,
+    scene_timing: &std::collections::HashMap<u64, crate::scene_render::SceneTiming>,
+    range: Option<FrameRange>, end_frame: u64,
+    mut clips: Vec<(&crate::document::Track, &Clip)>,
+    runs: &std::collections::HashMap<u64, stills::Run>, pass: Pass, progress: &mut dyn FnMut(u64),
+) -> Result<(), String> {
+    let preparation = profile::Timer::start("prepare_graph");
+    let original_duration = |clip: &Clip| scene_timing.get(&clip.id).map_or(clip.duration_frames, |t| t.duration);
+    let start_frame = range.map_or(0, |r| r.start);
+    let output_end_frame = range.map_or(end_frame, |r| r.end);
+    let assets = TemporaryAssets::create(output)?;
+    let assets_dir = &assets.0;
     let viewport = [project.width, project.height];
-    let [cw, ch] = capture_canvas(viewport, clips.iter().map(|(_, _, c)| *c))?;
-    let composite_alpha = preserve_alpha || clips.iter().any(|(_, _, clip)| clip.blend.removes_alpha() || clip.layer_item.is_some() || clip.transition.is_some());
+    let [cw, ch] = capture_canvas(viewport, clips.iter().map(|(_, c)| *c))?;
+    let composite_alpha = preserve_alpha || clips.iter().any(|(_, clip)| clip.blend.removes_alpha() || clip.layer_item.is_some() || clip.transition.is_some());
     let fps = format!("{}/{}", project.frame_rate_num, project.frame_rate_den);
     let duration = seconds(output_end_frame - start_frame, project);
-    let last_clipped = clips.iter().rposition(|(_, _, clip)| {
+    let last_clipped = clips.iter().rposition(|(_, clip)| {
         clip.depth.projection().is_some()
             && clip.clipping && matches!(clip.kind, ClipKind::Image | ClipKind::Video | ClipKind::Text)
     });
-    let assets = TemporaryAssets::create(output)?;
-    let assets_dir = &assets.0;
+    // Ordinary overlays use absolute PTS but count frames from the first output.
+    // Captures, masks and transitions also have independent full-scene clocks.
+    let origin = if clips.iter().any(|(_, c)| c.clipping || !c.blend.is_normal()
+        || c.layer_item.is_some() || c.transition.is_some() || c.timer.is_some()) {
+        0
+    } else { start_frame };
     let temporary_output = assets_dir.join("output").with_extension(
         output.extension().unwrap_or_else(|| std::ffi::OsStr::new("mp4")),
     );
@@ -173,21 +211,43 @@ pub(super) fn export_transition_project_until(
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
     let background = background_color(project.background_argb, preserve_alpha);
     let alpha_format = if preserve_alpha { ",format=rgba" } else { "" };
-    command.args([
-        "-f",
-        "lavfi",
-        "-i",
-        &format!(
+    let raw_format = if preserve_alpha { "bgra" } else { "yuv420p" };
+    let encoding = matches!(pass, Pass::Encode(_));
+    let pictures = matches!(pass, Pass::Pictures(_));
+    let mut pipe = None;
+    if let Pass::Encode(reader) = pass {
+        command.stdin(reader).args(["-f", "rawvideo", "-pixel_format", raw_format, "-video_size",
+            &format!("{}x{}", project.width.next_multiple_of(2), project.height.next_multiple_of(2)),
+            "-framerate", &fps, "-i", "pipe:0"]);
+    } else {
+        if let Pass::Pictures(writer) = pass { pipe = Some(writer); }
+        command.args(["-f", "lavfi", "-i", &format!(
             "color=c={background}:s={}x{}:r={}:d={:.6}{alpha_format}",
-            project.width, project.height, fps, seconds(output_end_frame, project)
-        ),
-    ]);
+            project.width, project.height, fps, seconds(output_end_frame - origin, project)
+        )]);
+    }
 
+    // A silent, unretimed stream can seek independently of the audio mixer.
+    // Keep the preceding keyframe: a slow/VFR source may hold it across the cut.
+    let video_seek = |clip: &Clip, stream: Option<usize>| {
+        if stream.is_none() && matches!(clip.kind, ClipKind::Video) && clip.source_start_frame == 0
+            && !clip.playback.looped && clip.playback.percent == 100. && !crate::speed::animated(clip) {
+            seconds(origin.saturating_sub(clip.start_frame), project).floor()
+        } else { 0. }
+    };
+    let inactive = |c: &Clip| pictures && !range.unwrap().intersects(c.start_frame, original_duration(c));
+    // A cut changes the selected stream and offset, not the source metadata.
+    let mut durations = std::collections::HashMap::new();
+    let mut audio_streams = std::collections::HashMap::new();
+    let multiple_videos = clips.iter().filter(|(_, c)| matches!(c.kind, ClipKind::Video) && !inactive(c)).nth(1).is_some();
     let mut inputs = Vec::new();
     let mut input_count = 0;
-    for (clip_index, (track_muted, track_volume, clip)) in clips.iter().enumerate() {
+    let mut pam_budget = 32 * 1024 * 1024;
+    for (clip_index, (track, clip)) in clips.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) { return Err(EXPORT_CANCELLED.into()); }
+        if inactive(clip) { continue; }
         if matches!(clip.kind, ClipKind::Text)
-            || ((*track_muted || clip.playback.percent == 0.) && matches!(clip.kind, ClipKind::Audio))
+            || ((track.muted || clip.playback.percent == 0.) && matches!(clip.kind, ClipKind::Audio))
         {
             continue;
         }
@@ -202,8 +262,8 @@ pub(super) fn export_transition_project_until(
         } else if let Some(shape) = layer_shape(clip, project, clip.start_frame) {
             let mut path = assets_dir.join(format!("shape-{clip_index}.pam"));
             if animated_shape {
-                path.set_extension("nut");
-                shape_video(clip, project, output_end_frame, &fps, &path, cancel)?;
+                let _timer = profile::Timer::start("prepare_shape_video");
+                shape_video(clip, project, origin..output_end_frame, &fps, &mut path, cancel, &mut pam_budget)?;
             } else {
                 crate::shape_raster::write(clip, shape, clip.start_frame, 0., &path)?;
             }
@@ -228,28 +288,40 @@ pub(super) fn export_transition_project_until(
             && clip.source_start_frame > 0
             && !crate::speed::animated(clip)
             && matches!(clip.kind, ClipKind::Audio | ClipKind::Video)
-            && crate::media_audio::duration(source)
-                .is_ok_and(|duration| seconds(clip.source_start_frame, project) >= duration)
+            && durations.entry(&clip.source).or_insert_with(|| crate::media_audio::duration(source).ok())
+                .is_some_and(|duration| seconds(clip.source_start_frame, project) >= duration)
         {
             continue;
         }
-        let stream = if *track_muted || clip.playback.percent == 0. {
+        let stream = if pictures || track.muted || clip.playback.percent == 0. {
             None
         } else {
             match clip.kind {
-                ClipKind::Video => crate::media_audio::audio_stream(source, clip.audio_track_index)?,
-                ClipKind::Audio if clip.audio_track_index > 1 => Some(crate::media_audio::audio_stream(source, clip.audio_track_index)?
-                    .ok_or_else(|| format!("No audio stream in {}", source.display()))?),
-                ClipKind::Audio => Some(0),
+                ClipKind::Audio if clip.audio_track_index <= 1 => Some(0),
+                ClipKind::Video | ClipKind::Audio => {
+                    let count = match audio_streams.entry(&clip.source) {
+                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::hash_map::Entry::Vacant(entry) =>
+                            *entry.insert(crate::media_audio::audio_stream_count(source)?),
+                    };
+                    let stream = crate::media_audio::stream_ordinal(count, clip.audio_track_index);
+                    if stream.is_none() && matches!(clip.kind, ClipKind::Audio) {
+                        return Err(format!("No audio stream in {}", source.display()));
+                    }
+                    stream
+                }
                 _ => None,
             }
         };
+        if encoding && stream.is_none() { continue; }
         let mut loop_offset = None;
         let reversed;
+        let manifest;
         let mut input_path = source;
+        let animation;
         let mut retimed_path = None;
         if matches!(clip.kind, ClipKind::Video) && crate::speed::animated(clip) {
-            retimed_path = Some(retime::prepare(source, clip, project, assets_dir, cancel, scene_timing.get(&clip.id))?);
+            retimed_path = Some(retime::prepare(source, clip, project, origin..output_end_frame, assets_dir, cancel, scene_timing.get(&clip.id))?);
             input_path = retimed_path.as_deref().expect("retimed path");
             command.args(["-f", "concat"]);
         }
@@ -259,7 +331,7 @@ pub(super) fn export_transition_project_until(
                 if clip.playback.looped && clip.playback.percent != 0. { command.args(["-stream_loop", "-1"]); }
             }
             ClipKind::Video if clip.playback.percent < 0. => {
-                reversed = reverse::prepare(source, clip, project, output_end_frame, assets_dir, cancel, scene_timing.get(&clip.id))?;
+                reversed = reverse::prepare(source, clip, project, origin..output_end_frame, assets_dir, cancel, scene_timing.get(&clip.id))?;
                 input_path = &reversed;
                 if stream.is_some() {
                     command.arg("-i").arg(source);
@@ -268,10 +340,27 @@ pub(super) fn export_transition_project_until(
                 command.args(["-f", "concat"]);
             }
             ClipKind::Audio if clip.playback.percent < 0. => {}
-            ClipKind::Image if animated_shape => {}
+            ClipKind::Image if animated_shape => {
+                if input_path.extension().is_some_and(|s| s == "pam") {
+                    command.args(["-f", "image2pipe", "-framerate", &fps, "-c:v", "pam", "-threads", "1"]);
+                }
+            }
+            ClipKind::Image if runs.contains_key(&clip.id) => {
+                manifest = runs[&clip.id].manifest(project, origin..output_end_frame, assets_dir)?;
+                input_path = &manifest;
+                command.args(["-f", "concat", "-safe", "0", "-protocol_whitelist", "file", "-threads", "1"]);
+            }
             ClipKind::Image => {
-                command.args(["-loop", "1", "-framerate", &fps, "-t"]);
-                command.arg(format!("{:.6}", seconds(clip.duration_frames, project)));
+                animation = crate::portrait::animation_input(&mut command, source, assets_dir, clip_index)?;
+                if let Some(path) = &animation {
+                    input_path = path;
+                    loop_offset = Some(0.);
+                } else {
+                    if clip.transition.is_some() || clip.layer_item.is_some() {
+                        command.args(["-loop", "1", "-t", &format!("{:.6}", seconds(clip.duration_frames, project))]);
+                    }
+                    command.args(["-threads", "1", "-framerate", &fps]);
+                }
             }
             ClipKind::Video if clip.playback.percent == 0. => {
                 let mut target = seconds(clip.source_start_frame, project);
@@ -285,35 +374,87 @@ pub(super) fn export_transition_project_until(
                 if clip.playback.looped {
                     command.args(["-stream_loop", "-1"]);
                     loop_offset = Some(crate::media_audio::loop_seek(source, seconds(clip.source_start_frame, project))?);
+                } else if video_seek(clip, stream) > 0. {
+                    seek_input_seconds(&mut command, video_seek(clip, stream));
+                    command.arg("-noaccurate_seek");
                 } else {
                     seek_input(&mut command, project, clip.source_start_frame);
                 }
             }
             ClipKind::Text => unreachable!(),
         }
+        // Each input otherwise reserves a full decoder pool, even for a cut
+        // only a few frames long. Leave a single video free to use all cores.
+        if multiple_videos && matches!(clip.kind, ClipKind::Video) { command.args(["-threads", "2"]); }
         command.arg("-i").arg(input_path);
         input_count += 1;
-        inputs.push((input_count, *clip, stream, *track_volume, loop_offset));
+        inputs.push((input_count, *clip, stream, track.volume, loop_offset));
         if let Some(path) = &clip.transition_rule_file {
             command.args(["-protocol_whitelist", "file,pipe", "-i"]).arg(path);
             input_count += 1;
         }
     }
 
+    if encoding { clips.clear(); }
     let mut filters = Vec::new();
     let mut video_label = "base".to_owned();
-    let precise_pts = if inputs.iter().any(|(_, clip, _, _, _)| matches!(clip.kind, ClipKind::Video)) {
+    let precise_pts = if !encoding && inputs.iter().any(|(_, clip, _, _, _)| matches!(clip.kind, ClipKind::Video)) {
         ",settb=AVTB"
     } else { "" };
-    filters.push(format!("[0:v]setpts=PTS-STARTPTS{precise_pts}[base]"));
+    let span = FrameRange { start: origin, end: output_end_frame };
+    let continuous = |c: &Clip| matches!(c.kind, ClipKind::Video) || runs.contains_key(&c.id)
+        || c.source.is_some() && inputs.iter().any(|(_,input,_,_,offset)| input.id == c.id && offset.is_some());
+    let sparse = windows::sparse(&clips, span, continuous, None);
+    // Keep cheap pose/position changes out of the expensive static background.
+    // The second clock includes all background events as well as the foreground.
+    let foreground = if sparse.as_ref().is_none_or(|(stop, _)| *stop < clips.len()) {
+        windows::sparse(&clips, span, continuous, Some(runs))
+            .filter(|(stop, _)| sparse.as_ref().is_none_or(|(first, _)| stop > first))
+    } else { None };
+    let first = sparse.as_ref().or(foreground.as_ref());
+    let last = foreground.as_ref().or(first);
+    let select = first.map_or_else(String::new, |(_, expr)| format!("select='{expr}',"));
+    // The rawvideo pipe carries pixels and timestamps, but no aspect metadata.
+    let aspect = if encoding { "setsar=1," } else { "" };
+    filters.push(format!("[0:v]{aspect}{select}setpts=PTS-STARTPTS+{origin}{precise_pts}[base]"));
+    let restore = |filters: &mut Vec<String>, label: &mut String, index| {
+        if first.is_some_and(|(stop,_)| *stop == index) || last.is_some_and(|(stop,_)| *stop == index) {
+            let next = last.filter(|(stop,_)| *stop > index)
+                .map_or_else(String::new, |(_,expr)| format!(",select='{expr}'"));
+            filters.push(format!("[{label}]fps=fps={fps}:round=near:eof_action=pass{precise_pts}{next}[restored{index}]"));
+            *label = format!("restored{index}");
+        }
+    };
     if [cw, ch] != viewport {
         filters.push(format!("[base]format=rgba,pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2:color=black@0[expanded]"));
         video_label = "expanded".into();
     }
     let mut mask = Mask::new(cw, ch, &fps, seconds(output_end_frame, project));
     let mut media = inputs.iter().filter(|(_, clip, _, _, _)| !matches!(clip.kind, ClipKind::Audio)).peekable();
-    for (index, (_, _, clip)) in clips.iter().enumerate() {
+    let mut skipped_format = None;
+    let mut next_caption = 0;
+    for (index, (_, clip)) in clips.iter().enumerate() {
         let original = *clip;
+        restore(&mut filters, &mut video_label, index);
+        if index < next_caption { continue; }
+        if inactive(original) {
+            // An overlay disabled by its time gate still negotiates a pixel
+            // format. Keep RGB ↔ 4:2:0 boundaries (chroma rounding is lossy),
+            // but don't open the input or allocate its plane and filter stack.
+            if export_projection(original).is_none() { continue; }
+            let rgb = composite_alpha || matches!(original.kind, ClipKind::Text)
+                || !original.scale_keyframes.is_empty()
+                || !original.effects.is_empty() && effect_chain(&original.effects, 1., original, project, None, assets_dir)?.1;
+            if skipped_format != Some(rgb) {
+                let format = if rgb { "rgba" } else { "yuv420p|yuva420p" };
+                filters.push(format!("[{video_label}]format={format}[color{index}]"));
+                video_label = format!("color{index}");
+                skipped_format = Some(rgb);
+            }
+            continue;
+        }
+        skipped_format = None;
+        let sparse_clock = last.is_some_and(|(stop, _)| index < *stop).then_some(fps.as_str());
         let remaining = crate::standard::remaining_draw(original);
         let clip = remaining.as_ref();
         let input = media.next_if(|(_, input_clip, _, _, _)| input_clip.id == clip.id);
@@ -322,7 +463,7 @@ pub(super) fn export_transition_project_until(
                 input.map(|i| i.0), None, project.width, project.height, RenderUsage::Export, assets_dir)?;
             continue;
         }
-        if let Some(&(input_index, _, _, _, loop_offset)) = input {
+        if let Some(&(input_index, _, stream, _, loop_offset)) = input {
             if original.transition.is_some() {
                 video_label = render_transition(&mut filters, &video_label, input_index, original, project,
                     None, RenderUsage::Export, [cw, ch], 1., &fps, seconds(output_end_frame, project), assets_dir)?;
@@ -334,7 +475,7 @@ pub(super) fn export_transition_project_until(
             let media_label = format!("media{index}");
             let output_label = format!("video{index}");
             let scale_percent = value_expression(clip, TransformProperty::Scale, project, "t");
-            let visible = visual_enable(clip, &scale_percent);
+            let visible = visual_enable(clip, &scale_percent, origin, sparse_clock);
             let bounded = needs_viewport_zoom(clip, projection, project);
             let animate_scale = !clip.scale_keyframes.is_empty();
             let scale_expr = if bounded { "100".to_string() }
@@ -353,26 +494,10 @@ pub(super) fn export_transition_project_until(
                     width, height
                 )
             } else {
-                format!(
-                    "scale=w='max(2,trunc({}*({scale_expr})/100/2)*2)':h='max(2,trunc({}*({scale_expr})/100/2)*2)':force_original_aspect_ratio=decrease:eval=frame",
-                    project.width, project.height
-                )
+                fitted_scale(project, &scale_expr)
             };
-            let (factor, absolute, animated_opacity) =
-                opacity_effect_expression(&clip.effects, RenderUsage::Export, project, "T");
-            let fade_duration = original_duration(clip);
-            let fade = if absolute { String::new() } else {
-                visual_fade_expr(clip, project, fade_duration, "T")
-            };
-            let alpha_filter = if (absolute && !animated_opacity) || (fade.is_empty() && clip.opacity_keyframes.is_empty() && !animated_opacity) {
-                let opacity = if absolute { factor } else { format!("{}*({factor})", f64::from(clip.opacity) / 100.0) };
-                format!("colorchannelmixer=aa='{opacity}'")
-            } else {
-                let opacity = value_expression(clip, TransformProperty::Opacity, project, "T");
-                let fade = if fade.is_empty() { String::new() } else { format!("*({fade})") };
-                let base = if absolute { "1".to_owned() } else { format!("({opacity}/100)") };
-                format!("geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*{base}*({factor}){fade}'")
-            };
+            let (alpha, animated_alpha) = visual_alpha(clip, project, original_duration(clip), "T");
+            let alpha_filter = plane_alpha(clip.id, &alpha, animated_alpha);
             let rotate_filter = if clip.rotation != 0.0 || !clip.rotation_keyframes.is_empty() {
                 rotation_filter(rotation_expr, !clip.rotation_keyframes.is_empty())
             } else {
@@ -381,8 +506,16 @@ pub(super) fn export_transition_project_until(
             let flip = if clip.flip_horizontal { "hflip," } else { "" };
             let rate = clip.playback.rate();
             let scene = scene_timing.get(&clip.id).filter(|_| clip.playback.percent >= 0. && rate != 1.);
-            let mut media_source = if crate::speed::animated(clip) {
-                format!("[{input_index}:v]settb={}/{},setpts=N+{start_frame},{RETIME_VIDEO_EOF}",
+            let still = matches!(clip.kind, ClipKind::Image) && loop_offset.is_none()
+                && !shape_video_needed(clip) && !runs.contains_key(&clip.id);
+            let first_sample = start_frame.max(origin);
+            let mut media_source = if runs.contains_key(&clip.id) {
+                format!("[{input_index}:v]settb={}/{},setpts=PTS-STARTPTS+{first_sample}",
+                    project.frame_rate_den, project.frame_rate_num)
+            } else if matches!(clip.kind, ClipKind::Image) && loop_offset.is_some() {
+                animated_image_source(input_index, clip, project, None)
+            } else if crate::speed::animated(clip) {
+                format!("[{input_index}:v]settb={}/{},setpts=N+{first_sample},{RETIME_VIDEO_EOF}",
                     project.frame_rate_den, project.frame_rate_num)
             } else if let Some(child) = scene {
                 // The intermediate MKV has millisecond timestamps. Count decoded frames
@@ -403,7 +536,7 @@ pub(super) fn export_transition_project_until(
                         project.frame_rate_den, project.frame_rate_num, clip.duration_frames)
                 }
             } else if clip.playback.percent < 0. {
-                format!("[{input_index}:v]settb={}/{},setpts=N+{start_frame},{RETIME_VIDEO_EOF}",
+                format!("[{input_index}:v]settb={}/{},setpts=N+{first_sample},{RETIME_VIDEO_EOF}",
                     project.frame_rate_den, project.frame_rate_num)
             } else if rate == 0. {
                 // Match the preview's prior-frame sampling, then hold only the
@@ -415,32 +548,47 @@ pub(super) fn export_transition_project_until(
             } else if let Some(seek) = loop_offset {
                 format!("[{input_index}:v]settb=AVTB,setpts=(PTS-STARTPTS-round({seek:.9}/TB))/{rate:.9}+{start:.9}/TB")
             } else if matches!(clip.kind, ClipKind::Video) {
-                format!("[{input_index}:v]{RETIME_VIDEO_EOF},setpts=(PTS-STARTPTS)/{rate:.9}+{start:.9}/TB")
+                let seek = video_seek(clip, stream);
+                if seek > 0. {
+                    format!("[{input_index}:v]{RETIME_VIDEO_EOF},setpts=PTS+round({seek}/TB)+{start:.9}/TB")
+                } else {
+                    format!("[{input_index}:v]{RETIME_VIDEO_EOF},setpts=(PTS-STARTPTS)/{rate:.9}+{start:.9}/TB")
+                }
             } else {
                 let input_scale = background_input_scale(clip, project);
                 // Images already use the project frame rate. Seconds/TB can truncate a frame early.
                 let tb = shape_timebase(clip, project);
-                format!("[{input_index}:v]{tb}setpts=PTS-STARTPTS+{start_frame}{input_scale}")
+                let first = start_frame.max(origin);
+                format!("[{input_index}:v]{tb}setpts=PTS-STARTPTS+{first}{input_scale}")
             };
             // Evaluate transforms on project frames, even when a slow source holds one picture.
             if scene.is_none() && clip.playback.percent > 0. && matches!(clip.kind, ClipKind::Video) && (!clip.scale_keyframes.is_empty() || !clip.rotation_keyframes.is_empty() || !clip.z_keyframes.is_empty()
-                || !clip.opacity_keyframes.is_empty() || animated_opacity || !fade.is_empty()
+                || animated_alpha
                 || clip.effects.iter().any(|e| e.enabled() && !e.is_audio() && (!e.channels().is_empty() || matches!(e.base(),ClipEffect::Standard(_))))) {
                 media_source.push_str(&format!(",fps=fps={fps}:round=up:eof_action=pass"));
             }
+            let repeat = if still {
+                repeat_still(clip, project, origin, output_end_frame, animated_alpha, bounded)
+            } else { String::new() };
+            let moving_effects = animated_effects(clip);
+            if moving_effects { media_source.push_str(&repeat); }
+            let effects = profile::effects(effects, index);
             let prepared = media_plane(media_source, &effects, flip, resized, clip);
             // colorchannelmixer and rotate fix their output dimensions at initialization.
             // Keep variable-size frames directly upstream of overlay.
             let zoom = if bounded {
                 export_viewport_zoom(clip, project, projection)
             } else if animate_scale {
-                format!(",{},format=rgba", native_image_scale(&format!("({scale_percent})/100")))
+                let stable = still && !moving_effects && !animated_alpha && clip.rotation_keyframes.is_empty();
+                zoom_filter(&scale_percent, stable)
             } else { String::new() };
-            filters.push(format!("{prepared}{scale_filter},format=rgba,{alpha_filter}{rotate_filter}{zoom}[{media_label}]"));
+            let repeat = if moving_effects { "" } else { &repeat };
+            filters.push(format!("{prepared}{scale_filter},format=rgba{repeat},{alpha_filter}{rotate_filter}{zoom}[{media_label}]"));
             let offset = |property| if bounded { "0".to_owned() } else {
                 format!("({})*{projection:.9}", value_expression(clip, property, project, "t"))
             };
             let (x_expr, y_expr) = draw.place(offset(TransformProperty::PositionX), offset(TransformProperty::PositionY), projection, "t");
+            let eval = overlay_eval(clip, draw.has_position() || animate_scale || !still || moving_effects);
             if !clip.blend.is_normal() || last_clipped.is_some_and(|last| index <= last) {
                 let canvas = format!("canvas{index}");
                 let plane = format!("plane{index}");
@@ -449,7 +597,7 @@ pub(super) fn export_transition_project_until(
                     cw, ch, fps, seconds(output_end_frame, project)
                 ));
                 filters.push(format!(
-                    "[{canvas}][{media_label}]overlay=x='(W-w)/2+({x_expr})':y='(H-h)/2+({y_expr})':eval=frame:enable='{visible}':format=auto:alpha=straight[{plane}]"
+                    "[{canvas}][{media_label}]overlay=x='(W-w)/2+({x_expr})':y='(H-h)/2+({y_expr})':eval={eval}:enable='{visible}':format=auto:alpha=straight[{plane}]"
                 ));
                 let mask_end = start_frame.saturating_add(
                     original_duration(clip)
@@ -460,11 +608,11 @@ pub(super) fn export_transition_project_until(
                 );
                 clip.blend.composite(&mut filters, &video_label, &plane, &output_label, composite_alpha);
             } else {
-                filters.push(format!(
-                    "[{video_label}][{media_label}]overlay=x='(W-w)/2+({x_expr})':y='(H-h)/2+({y_expr})':eval=frame:enable='{visible}'{}[{output_label}]",
+                filters.push(profile::overlay(&video_label, &media_label, format_args!(
+                    "x='(W-w)/2+({x_expr})':y='(H-h)/2+({y_expr})':eval={eval}:enable='{visible}'{}",
                     if animate_scale { ":format=rgb:alpha=straight" }
                     else if resized || composite_alpha || rate != 1.0 { ":format=auto:alpha=straight" } else { "" }
-                ));
+                ), &output_label));
             }
             video_label = output_label;
             continue;
@@ -515,37 +663,61 @@ pub(super) fn export_transition_project_until(
         let rotate = clip.rotation != 0.0 || !clip.rotation_keyframes.is_empty();
         let (effects, _, draw) = effect_chain(&original.effects, 1., original, project, None, assets_dir)?;
         let flip = if clip.flip_horizontal { "hflip," } else { "" };
-        let (factor, absolute, animated_opacity) =
-            opacity_effect_expression(&clip.effects, RenderUsage::Export, project, "T");
-        let separate_plane = styled.is_some() || animate_ink || rotate || clip.flip_horizontal || !effects.is_empty() || animated_opacity
+        let static_ink = timer.is_none() && parsed.is_none() && !styled.as_deref().is_some_and(TextStyle::typewriter)
+            && (clip.scale_keyframes.is_empty() || animate_ink);
+        let separate_plane = static_ink || styled.is_some() || animate_ink || rotate || clip.flip_horizontal || !effects.is_empty()
+            || clip.effects.iter().filter_map(ClipEffect::active).any(|e| matches!(e, ClipEffect::AnimatedOpacity { .. }))
             || clip.text_style.as_ref().is_some_and(|s| s.italic || s.bold || s.underline || s.strikethrough
                 || s.fill_alpha != u8::MAX || s.shadow.is_some() || sharp_outline(s))
             || (preserve_alpha && clip.fade != Default::default())
             || !clip.blend.is_normal() || last_clipped.is_some_and(|last| index <= last);
         let time = if separate_plane { "T" } else { "t" };
-        let opacity = value_expression(clip, TransformProperty::Opacity, project, time);
+        let (alpha, animated_alpha) = visual_alpha(clip, project, original_duration(clip), time);
         let (position_x, position_y) = draw.place(projected(TransformProperty::PositionX), projected(TransformProperty::PositionY), projection, "t");
         let font_size = render_style.map_or_else(
             || format!("max(1,48*({scale})/100)"),
             |style| format!("max(1,{:.4}*({scale})/100)", style.font_size),
         );
-        let visible = visual_enable(clip, &scale_percent);
+        let mut visible = visual_enable(clip, &scale_percent, origin, sparse_clock);
         let timer_caption = timer.map_or(clip.name.as_str(), |timer| timer.format.label());
         let ink_filter = if parsed.is_some() { String::new() } else { caption_filters(clip, clip.text_style.as_ref(), &font_size, &visible, ink_scale, timer_caption) };
         let rotation = value_expression(clip, TransformProperty::Rotation, project, "t");
         let next_label = format!("text{index}");
         let default_font_size = format!("'{font_size}'");
-        let fade = visual_fade_expr(clip, project, original_duration(clip), time);
-        let alpha = if absolute {
-            format!("({factor})")
-        } else if fade.is_empty() {
-            format!("({opacity})/100*({factor})")
-        } else {
-            format!("(({opacity})/100)*({fade})*({factor})")
-        };
         let isolated = !clip.blend.is_normal() || last_clipped.is_some_and(|last| index <= last);
         let [tw, th] = caption_plane(clip, project.width, project.height, projection);
-        let (drawtext, x_anchor, y_anchor) = if let Some(style) = styled.as_deref() {
+        // Translate the ink before drawing when the old plane covered the
+        // entire viewport. Integral offsets preserve drawtext's glyph rounding.
+        let in_view = static_ink && styled.is_none() && !isolated && !animate_ink
+            && !rotate && !clip.flip_horizontal && ink_filter.is_empty() && clip.effects.is_empty()
+            && projection == 1. && clip.position_x_keyframes.is_empty() && clip.position_y_keyframes.is_empty()
+            && [cw, ch] == viewport && cw.is_multiple_of(2) && ch.is_multiple_of(2)
+            && [tw, th] != viewport && clip.position_x.fract() == 0. && clip.position_y.fract() == 0.
+            && clip.position_x.abs() <= ((tw - cw) / 2) as f32
+            && clip.position_y.abs() <= ((th - ch) / 2) as f32;
+        let [tw, th] = if in_view { viewport } else { [tw, th] };
+        let count = if !isolated && !bounded && static_ink && styled.is_none() {
+            stills::caption_count(&clips[index..], output_end_frame)
+        } else { 1 };
+        next_caption = index + count;
+        let mut metadata = String::new();
+        let mut timestamp = if isolated { "PTS-STARTPTS".into() } else { format!("PTS-STARTPTS+{start_frame}") };
+        let (drawtext, x_anchor, y_anchor) = if count > 1 {
+            // One transparent picture per caption. Metadata expansion is literal:
+            // user text never enters the filter graph or the drawtext expression.
+            timestamp = start_frame.max(origin).to_string();
+            let mut previous = start_frame.max(origin);
+            for (n, &(_, item)) in clips[index..next_caption].iter().enumerate() {
+                let path = prepare_caption_text(item, assets_dir.join(format!("text-{}.txt", index + n)), "Could not prepare text overlay")?;
+                write!(metadata, "metadata=mode=add:key=caption:/value='{path}':enable='eq(n,{n})',").unwrap();
+                if n > 0 {
+                    write!(timestamp, "+{}*gte(N,{n})", item.start_frame - previous).unwrap();
+                    previous = item.start_frame;
+                    write!(visible, "+{}", visual_enable(item, &scale_percent, origin, sparse_clock)).unwrap();
+                }
+            }
+            caption_drawtext(render_style, r"text='%{metadata\:caption}'", &font_size, &default_font_size, ink_scale)
+        } else if let Some(style) = styled.as_deref() {
             (typewriter::filter(clip, style, parsed.as_ref(), project, &assets_dir.join(format!("text-{index}.ass")),
                 tw, th, ink_scale, None, isolated, None)?, "", "")
         } else if let Some(timer) = timer {
@@ -553,10 +725,11 @@ pub(super) fn export_transition_project_until(
             let expression = timer_text_expression(timer, clip.duration_frames, project.frame_rate_num as f64 / project.frame_rate_den.max(1) as f64,
                 (isolated || !separate_plane).then_some(start_frame));
             fs::write(&path, expression.as_bytes()).map_err(|error| format!("Could not prepare timer overlay: {error}"))?;
-            caption_dynamic_drawtext(clip.text_style.as_ref(), &escape_filter_path(&path), &font_size, &default_font_size, ink_scale)
+            let input = format!("textfile='{}':expansion=normal", escape_filter_path(&path));
+            caption_drawtext(render_style, &input, &font_size, &default_font_size, ink_scale)
         } else {
             let path = prepare_caption_text(clip, assets_dir.join(format!("text-{index}.txt")), "Could not prepare text overlay")?;
-            caption_drawtext(clip.text_style.as_ref(), &path, &font_size, &default_font_size, ink_scale)
+            caption_drawtext(render_style, &format!("textfile='{path}':expansion=none"), &font_size, &default_font_size, ink_scale)
         };
         if !separate_plane {
             filters.push(format!(
@@ -566,30 +739,30 @@ pub(super) fn export_transition_project_until(
             let rotate_filter = if rotate {
                 rotation_filter(rotation, !clip.rotation_keyframes.is_empty())
             } else { String::new() };
-            // Rasterize glyph coverage before applying global opacity on the transparent plane.
-            let alpha_filter = if (absolute && !animated_opacity) || (fade.is_empty() && clip.opacity_keyframes.is_empty() && !animated_opacity) {
-                let opacity = if absolute { format!("{factor}") } else {
-                    format!("{}*({factor})", f64::from(clip.opacity) / 100.0)
-                };
-                format!("colorchannelmixer=aa='{opacity}'")
-            } else {
-                format!("geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({alpha})'")
-            };
+            let alpha_filter = plane_alpha(clip.id, &alpha, animated_alpha);
             let plane_label = format!("textplane{index}");
-            let drawtext_plane = if styled.is_some() { drawtext } else {
+            let drawtext_plane = if styled.is_some() { drawtext } else if in_view {
+                format!("{drawtext}:x='{x_anchor}+({position_x})':y='{y_anchor}+({position_y})'")
+            } else {
                 let enable = if isolated { format!(":enable='{visible}'") } else { String::new() };
                 format!("{drawtext}{enable}:x='{x_anchor}':y='{y_anchor}'")
             };
             let plane_scale = if bounded {
                 export_viewport_zoom(clip, project, projection)
             } else if animate_ink {
-                format!(",{},format=rgba", native_image_scale(&format!("({scale_percent})/100")))
+                let stable = static_ink && !isolated && !animated_effects(clip) && !animated_alpha && clip.rotation_keyframes.is_empty();
+                zoom_filter(&scale_percent, stable)
             } else { String::new() };
-            let pts_offset = if isolated { String::new() } else { format!("+{start_frame}") };
+            let eval = overlay_eval(clip, draw.has_position() || animate_ink || !static_ink || animated_effects(clip));
+            let frames = if isolated { output_end_frame } else if static_ink { count as u64 } else { clip.duration_frames };
+            let repeat = if count == 1 && static_ink && !isolated {
+                repeat_still(clip, project, origin, output_end_frame, animated_alpha, bounded)
+            } else { String::new() };
+            let (before, after) = if animated_effects(clip) { (repeat.as_str(), "") } else { ("", repeat.as_str()) };
+            let effects = profile::effects(effects, index);
             filters.push(format!(
-                "color=c=black@0:s={}x{}:r={}:d={:.12},format=rgba,setpts=PTS-STARTPTS{pts_offset},{drawtext_plane}{ink_filter},{effects}{flip}{alpha_filter}{rotate_filter}{plane_scale}[{plane_label}]",
-                tw, th, fps,
-                if isolated { seconds(output_end_frame, project) } else { seconds(clip.duration_frames, project) }
+                "color=c=black@0:s={tw}x{th}:r={fps},trim=end_frame={frames},format=rgba,{metadata}setpts='{timestamp}',\
+                 {drawtext_plane}{ink_filter}{before},{effects}{flip}format=rgba{after},{alpha_filter}{rotate_filter}{plane_scale}[{plane_label}]"
             ));
             if isolated {
                 let canvas = format!("textcanvas{index}");
@@ -610,21 +783,24 @@ pub(super) fn export_transition_project_until(
                 );
                 clip.blend.composite(&mut filters, &video_label, &plane, &next_label, composite_alpha);
             } else {
-                filters.push(format!(
-                    "[{video_label}][{plane_label}]overlay=x='(W-w)/2+({position_x})':y='(H-h)/2+({position_y})':eval=frame:enable='{visible}':format=rgb:alpha=straight[{next_label}]"
-                ));
+                filters.push(profile::overlay(&video_label, &plane_label, format_args!(
+                    "x='(W-w)/2+({x})':y='(H-h)/2+({y})':eval={eval}:enable='{visible}':format=rgb:alpha=straight",
+                    x = if in_view { "0" } else { &position_x }, y = if in_view { "0" } else { &position_y },
+                ), &next_label));
             }
         }
         video_label = next_label;
     }
 
 
+    restore(&mut filters, &mut video_label, clips.len());
     let audio_inputs: Vec<_> = inputs
         .iter()
         .filter(|(_, _, stream, _, _)| stream.is_some())
         .collect();
     // Export stereo even when every source is mono; YMM4's MP4 audio track is always stereo.
     let stereo = true;
+    let samples = range.map(|range| range.samples(project, MIX_RATE)).transpose()?;
     for (index, (input_index, clip, stream, track_volume, loop_offset)) in audio_inputs.iter().enumerate() {
         let delay_samples = u128::from(clip.start_frame) * u128::from(project.frame_rate_den)
             * u128::from(MIX_RATE) / u128::from(project.frame_rate_num);
@@ -649,8 +825,17 @@ pub(super) fn export_transition_project_until(
         if clip.effects.iter().filter_map(ClipEffect::active).any(|e|matches!(e.base(),ClipEffect::Standard(d) if d.entry.audio())) {
             write!(filter, ",atrim=duration={clip_duration:.9}").unwrap();
         }
-        crate::audio::append_clip_sound(&mut filter, clip, project, fade_duration, 0., *track_volume);
-        write!(filter, ",adelay={delay_samples}S:all=1").expect("writing to String cannot fail");
+        // Stateful effects need history. Sample-wise fades, gain and pan only
+        // need the elapsed sample count, not the discarded audio itself.
+        let offset = samples.as_ref().map_or(0, |s| u128::from(s.start));
+        let skip = offset.saturating_sub(delay_samples);
+        if skip > 0 {
+            write!(filter, ",atrim=start_sample={skip},asetpts=PTS-STARTPTS").unwrap();
+        }
+        crate::audio::append_clip_sound(&mut filter, clip, project, fade_duration, skip as f64 / f64::from(MIX_RATE), *track_volume);
+        if delay_samples > offset {
+            write!(filter, ",adelay={}S:all=1", delay_samples - offset).unwrap();
+        }
         filter.push_str(&format!("[audio{index}]"));
         filters.push(filter);
     }
@@ -668,12 +853,10 @@ pub(super) fn export_transition_project_until(
         ));
         Some("aout".to_owned())
     };
-    let audio_label = match (audio_label, range) {
-        (Some(label), Some(range)) => {
-            let samples = range.samples(project, MIX_RATE)?;
+    let audio_label = match (audio_label, samples) {
+        (Some(label), Some(samples)) => {
             filters.push(format!(
-                "[{label}]atrim=start_sample={}:end_sample={},asetpts=PTS-STARTPTS[audio_range]",
-                samples.start, samples.end
+                "[{label}]apad,atrim=end_sample={},asetpts=PTS-STARTPTS[audio_range]", samples.end - samples.start
             ));
             Some("audio_range".to_owned())
         }
@@ -685,7 +868,7 @@ pub(super) fn export_transition_project_until(
     }
     let final_video_label = "finalvideo";
     let trim = range.map_or_else(String::new, |range| {
-        format!(",trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS", range.start, range.end)
+        format!(",trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS", range.start - origin, range.end - origin)
     });
     if composite_alpha && !preserve_alpha {
         filters.push(format!("[{video_label}]format=gbrap,premultiply=inplace=1,format=rgb24[flattened]"));
@@ -701,6 +884,18 @@ pub(super) fn export_transition_project_until(
     attach_video_graph(&mut command, filters, assets_dir, &final_video_label)?;
     if let Some(audio_label) = &audio_label {
         command.args(["-map", &format!("[{audio_label}]")]);
+    }
+    drop(preparation);
+    let _execution = profile::Timer::start(if pictures { "pictures_ffmpeg" }
+        else if encoding { "encoder_ffmpeg" } else { "direct_ffmpeg" });
+    if let Some(writer) = pipe {
+        command.stdout(writer).args(["-threads", "1", "-pix_fmt", raw_format, "-fps_mode", "passthrough",
+            "-f", "rawvideo", "pipe:1"]);
+        let frames = run_ffmpeg(command, cancel, |line| line.strip_prefix("frame=")?.trim().parse().ok(), progress)?;
+        if frames != output_end_frame - start_frame {
+            return Err(format!("Incomplete video window starting at {start_frame}: {frames} frames"));
+        }
+        return Ok(());
     }
     encode_options(&mut command, project, settings, preserve_alpha, audio_label.is_some(), output)?;
     command.args(["-r", &fps]);
@@ -758,27 +953,40 @@ fn run_export(
     if cancel.load(Ordering::Relaxed) {
         return Err(EXPORT_CANCELLED.into());
     }
-    command.args(["-progress", "pipe:1"]).arg(temporary_output).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
+    command.arg(temporary_output);
+    run_ffmpeg(command, cancel, progress_frame, &mut progress)?;
+    fs::rename(temporary_output, output)
+        .map_err(|error| format!("Could not finalize output file: {error}"))
+}
+
+fn run_ffmpeg(
+    mut command: Command, cancel: &AtomicBool,
+    progress_frame: impl Fn(&str) -> Option<u64> + Send + 'static,
+    mut progress: impl FnMut(u64),
+) -> Result<u64, String> {
+    // Keep stdout free for raw video. Drain diagnostics and progress together.
+    let profiling = profile::enabled();
+    if profiling { command.args(["-loglevel", "repeat+info", "-nostats", "-benchmark_all"]); }
+    let mut child = command.args(["-progress", "pipe:2"]).stderr(Stdio::piped()).spawn()
         .map_err(|error| format!("Could not start FFmpeg: {error}"))?;
-    let stdout = child.stdout.take().expect("piped FFmpeg stdout");
+    drop(command);
     let stderr = child.stderr.take().expect("piped FFmpeg stderr");
-    let stderr_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = BufReader::new(stderr).read_to_end(&mut bytes);
-        bytes
-    });
     let (tx, rx) = std::sync::mpsc::channel();
     let progress_reader = thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        while reader.read_line(&mut line).is_ok_and(|size| size > 0) {
+        let mut detail = String::new();
+        let mut timings = profile::Timings::default();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if profiling && timings.consume(&line) { continue; }
             if let Some(frame) = progress_frame(line.trim()) {
                 let _ = tx.send(frame);
+            } else if !line.split_once('=').is_some_and(|(name,_)|
+                name.starts_with("stream_") || name.starts_with("out_time") || matches!(name,
+                    "frame" | "fps" | "bitrate" | "total_size" | "dup_frames" | "drop_frames" | "speed" | "progress")) {
+                let _ = writeln!(detail, "{line}");
             }
-            line.clear();
         }
+        timings.report();
+        detail
     });
     let mut frame = 0u64;
     let status = loop {
@@ -786,43 +994,25 @@ fn run_export(
             let _ = child.kill();
             let _ = child.wait();
             let _ = progress_reader.join();
-            let _ = stderr_reader.join();
             return Err(EXPORT_CANCELLED.into());
         }
-        for value in rx.try_iter() {
-            if value > frame {
+        // The reader closes the channel at EOF. Wake immediately on completion
+        // or progress, while still checking for cancellation during long frames.
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(value) if value > frame => {
                 frame = value;
                 progress(frame);
             }
-        }
-        if cancel.load(Ordering::Relaxed) {
-            continue;
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = progress_reader.join();
-                let _ = stderr_reader.join();
-                return Err(format!("Could not wait for FFmpeg: {error}"));
-            }
+            Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break child.wait(),
         }
     };
-    let _ = progress_reader.join();
-    let stderr = stderr_reader.join().unwrap_or_default();
-    for value in rx.try_iter() {
-        if value > frame {
-            frame = value;
-            progress(frame);
-        }
-    }
+    let detail = progress_reader.join().unwrap_or_default();
+    let status = status.map_err(|error| format!("Could not wait for FFmpeg: {error}"))?;
     if cancel.load(Ordering::Relaxed) {
         return Err(EXPORT_CANCELLED.into());
     }
     if !status.success() {
-        let detail = String::from_utf8_lossy(&stderr);
         let detail = detail.trim();
         return Err(if detail.is_empty() {
             "FFmpeg export failed".into()
@@ -830,8 +1020,7 @@ fn run_export(
             format!("FFmpeg export failed: {detail}")
         });
     }
-    fs::rename(temporary_output, output)
-        .map_err(|error| format!("Could not finalize output file: {error}"))
+    Ok(frame)
 }
 pub fn render_preview_frame(project: &Project, frame: u64, output: &Path, playing: bool) -> Result<(), String> {
     render_preview_frame_mode(project, frame, output, StillOptions::preview(playing))
@@ -878,6 +1067,14 @@ pub(super) fn render_transition_preview_frame_mode(
     render_preview_frame_mode_inner(project, frame, output, options, false)
 }
 
+fn animated_image_source(input: usize, clip: &Clip, project: &Project, frame: Option<u64>) -> String {
+    let origin = clip.face_start.or_else(|| clip.portrait_fade_span.map(|span| span.0)).unwrap_or(clip.start_frame);
+    let offset = frame.unwrap_or(clip.start_frame).saturating_sub(origin);
+    let (count, start) = if frame.is_some() { (1, 0) } else { (clip.duration_frames, clip.start_frame) };
+    format!("[{input}:v]fps=fps={}/{}:start_time=0:round=up,trim=start_frame={offset}:end_frame={},setpts=N+{start}",
+        project.frame_rate_num, project.frame_rate_den, offset + count)
+}
+
 fn render_preview_frame_mode_inner(
     project: &Project,
     frame: u64,
@@ -896,10 +1093,11 @@ fn render_preview_frame_mode_inner(
         (((f64::from(project.width) * scale).round() as u32).max(2) & !1,
          ((f64::from(project.height) * scale).round() as u32).max(2) & !1)
     };
-    let assets_dir = temporary_assets_path(output);
-    fs::create_dir_all(&assets_dir)
+    let assets_path = temporary_assets_path(output);
+    fs::create_dir_all(&assets_path)
         .map_err(|error| format!("Could not create preview assets folder: {error}"))?;
-    let _temporary_assets = TemporaryAssets(assets_dir.clone());
+    let _temporary_assets = TemporaryAssets(assets_path);
+    let assets_dir = &_temporary_assets.0;
     let mut command = Command::new("ffmpeg");
     command.args(["-hide_banner", "-loglevel", "error", "-y"]);
     let alpha_format = if preserve_alpha || full_size { ",format=rgba" } else { "" };
@@ -989,8 +1187,16 @@ fn render_preview_frame_mode_inner(
             continue;
         }
         let local_frame = frame.saturating_sub(clip.start_frame);
+        let mut input_path = source;
+        let animation;
         if matches!(clip.kind, ClipKind::Image) {
-            command.args(["-loop", "1", "-t", "1"]);
+            animation = crate::portrait::animation_input(&mut command, source, &assets_dir, clip_index)?;
+            if let Some(path) = &animation {
+                input_path = path;
+                preview_seek_limits.insert(clip.id, 0.);
+            } else {
+                command.args(["-loop", "1", "-t", "1"]);
+            }
         } else {
             let logical_target = seconds(clip.source_start_frame, project)
                 + seconds(local_frame, project) * clip.playback.rate();
@@ -1025,7 +1231,7 @@ fn render_preview_frame_mode_inner(
                 preview_seek_limits.insert(clip.id, target - seek);
             }
         }
-        command.arg("-i").arg(source);
+        command.arg("-i").arg(input_path);
         input_index += 1;
         media_inputs.push((Some(input_index), *clip));
         if let Some(path) = &clip.transition_rule_file {
@@ -1110,7 +1316,9 @@ fn render_preview_frame_mode_inner(
             };
             let media_source = if let Some(&end) = preview_seek_limits.get(&clip.id) {
                 // Framesync samples the prior decoded frame at time zero.
-                if clip.playback.looped {
+                if matches!(clip.kind, ClipKind::Image) {
+                    animated_image_source(*input_index, clip, project, Some(frame))
+                } else if clip.playback.looped {
                     format!("[{input_index}:v]settb=AVTB,setpts=PTS-round({end:.9}/TB)-1")
                 } else {
                     format!("[{input_index}:v]{RETIME_VIDEO_EOF},setpts=PTS-round({end:.9}/TB)-1")
@@ -1227,7 +1435,7 @@ fn render_preview_frame_mode_inner(
 
         } else {
             let path = prepare_caption_text(clip, assets_dir.join(format!("preview-text-{index}.txt")), "Could not prepare preview text")?;
-            let (draw, x, y) = caption_drawtext(render_style, &path, &font_size, &font_size, scale);
+            let (draw, x, y) = caption_drawtext(render_style, &format!("textfile='{path}':expansion=none"), &font_size, &font_size, scale);
             (if scale == 0.0 { format!("{draw}:enable=0") } else { draw }, x, y)
         };
         if styled_style.is_none() && !bounded && rotation == 0.0 && !clip.flip_horizontal && effects.is_empty() && ink_filter.is_empty() && !(preserve_alpha && clip.fade != Default::default()) && !isolated {
@@ -1361,6 +1569,10 @@ fn divided_caption(
 
 fn attach_video_graph(command: &mut Command, filters: Vec<String>, assets: &Path, output: &str) -> Result<(), String> {
     let graph = filters.join(";");
+    // swscale creates a worker pool per scale/format conversion, not per movie.
+    let limit = match filters.len() { 0..=60 => 6, 61..=120 => 4, _ => 2 };
+    let threads = thread::available_parallelism().map_or(1, |n| n.get().min(limit));
+    command.arg("-filter_complex_threads").arg(threads.to_string());
     // Perspective near the camera can request enormous intermediate frames.
     command.args(["-max_alloc", "536870912"]);
     // Animated stacks can exceed Linux's 128 KiB per-argument limit.
@@ -1413,10 +1625,10 @@ fn shape_timebase(clip: &Clip, project: &Project) -> String {
     }
 }
 
-// Stream each shape into a lossless alpha clip rather than keeping a full
-// sequence of uncompressed frames on disk. NUT preserves fractional rates.
-fn shape_video(clip: &Clip, project: &Project, end: u64, fps: &str, path: &Path, cancel: &AtomicBool) -> Result<(), String> {
-    let mut frames = clip.start_frame..end.min(clip.start_frame + clip.duration_frames);
+fn shape_video(clip: &Clip, project: &Project, range: std::ops::Range<u64>, fps: &str,
+    path: &mut PathBuf, cancel: &AtomicBool, pam_budget: &mut u64) -> Result<(), String> {
+    use std::io::Write;
+    let mut frames = clip.start_frame.max(range.start)..range.end.min(clip.start_frame + clip.duration_frames);
     // FFV1 needs constant dimensions. Center each raster in its largest sampled
     // extent; overshooting curves can exceed both endpoint values.
     let canvas = if animated_dimensions(clip) {
@@ -1431,18 +1643,35 @@ fn shape_video(clip: &Clip, project: &Project, end: u64, fps: &str, path: &Path,
         if size[0] * size[1] > 8192 * 8192 { return Err("図形のアニメーション範囲が大きすぎます。".into()); }
         Some(size)
     } else { None };
+    // Small sequences are already self-delimiting images. Bound raw storage
+    // across the graph; keep lossless FFV1/NUT for larger rasters.
+    let [w, h] = match canvas {
+        Some(size) => size,
+        None => crate::shape_raster::dimensions(clip, clip.geometry_at(frames.start).expect("validated shape"), frames.start)?,
+    };
+    let bytes = (w as u64 * h as u64 * 4 + 128).saturating_mul(frames.end - frames.start);
+    let mut render = |output: &mut dyn Write| {
+        let mut stream = std::io::BufWriter::new(output);
+        for frame in frames.by_ref() {
+            if cancel.load(Ordering::Relaxed) { return Err(EXPORT_CANCELLED.to_owned()); }
+            let shape = layer_shape(clip, project, frame).expect("validated shape");
+            crate::shape_raster::write_clip_frame(clip, shape, frame, seconds(frame - clip.start_frame, project), canvas, &mut stream)?;
+        }
+        stream.flush().map_err(|e| format!("Could not flush shape frames: {e}"))
+    };
+    if bytes <= *pam_budget {
+        *pam_budget -= bytes;
+        let mut file = fs::File::create(path).map_err(|e| format!("Could not create shape sequence: {e}"))?;
+        return render(&mut file);
+    }
+    path.set_extension("nut");
     let mut child = Command::new("ffmpeg")
         .args(["-v","error","-f","image2pipe","-framerate",fps,"-c:v","pam","-i","pipe:0",
             "-c:v","ffv1","-threads","2","-pix_fmt","bgra"])
         .arg(path).stdin(Stdio::piped()).spawn().map_err(|e| format!("Could not start shape encoder: {e}"))?;
-    let mut stream = std::io::BufWriter::new(child.stdin.take().unwrap());
-    let result = frames.try_for_each(|frame| {
-        if cancel.load(Ordering::Relaxed) { return Err(EXPORT_CANCELLED.into()); }
-        let shape = layer_shape(clip, project, frame).expect("validated shape");
-        crate::shape_raster::write_clip_frame(clip, shape, frame, seconds(frame - clip.start_frame, project), canvas, &mut stream)
-    });
+    let result = render(&mut child.stdin.take().unwrap());
     if result.is_err() { let _ = child.kill(); }
-    drop(stream);
+    let _wait = profile::Timer::start("shape_encoder_wait");
     let status = child.wait().map_err(|e| format!("Could not wait for shape encoder: {e}"))?;
     result?;
     if !status.success() { return Err(format!("Could not encode shape {}: {status}", clip.id)); }
@@ -1479,18 +1708,16 @@ fn apply_capture(filters: &mut Vec<String>, base: &mut String, clip: &Clip, item
     let offset = |property| format!("({})*{}", value(property, "t"), projection*ratio);
     let (x,y) = draw.place(offset(TransformProperty::PositionX), offset(TransformProperty::PositionY), projection*ratio, "t");
     let zoom = value(TransformProperty::Scale, "t");
-    let visible = if frame.is_some() { "1".into() } else { visual_enable(clip, &zoom) };
-    let opacity = if let Some(f) = frame {
+    let visible = if frame.is_some() { "1".into() } else { visual_enable(clip, &zoom, 0, None) };
+    let (opacity, animated) = if let Some(f) = frame {
         let (factor, absolute) = opacity_effect_value(&clip.effects, usage, f);
         let fade = visual_fade_value(clip, f, project);
-        if absolute { factor.to_string() } else { (factor * f64::from(clip.value_at(TransformProperty::Opacity, f) * fade / 100.)).to_string() }
+        let alpha = if absolute { factor } else { factor * f64::from(clip.value_at(TransformProperty::Opacity, f) * fade / 100.) };
+        (alpha.to_string(), false)
     } else {
-        let (factor, absolute, _) = opacity_effect_expression(&clip.effects, usage, project, "T");
-        let fade = visual_fade_expr(clip, project, clip.duration_frames, "T");
-        if absolute { factor } else {
-            format!("({factor})*({})/100*({})", value(TransformProperty::Opacity, "T"), if fade.is_empty() { "1" } else { &fade })
-        }
+        visual_alpha(clip, project, clip.duration_frames, "T")
     };
+    let opacity = plane_alpha(clip.id, &opacity, animated);
     let rotate = if clip.rotation != 0. || !clip.rotation_keyframes.is_empty() {
         rotation_filter(value(TransformProperty::Rotation, "t"), frame.is_none() && !clip.rotation_keyframes.is_empty())
     } else { String::new() };
@@ -1558,7 +1785,7 @@ fn apply_capture(filters: &mut Vec<String>, base: &mut String, clip: &Clip, item
         LayerItem::Group { .. } => unreachable!(),
     }
     let next = format!("captureout{index}");
-    filters.push(format!("[masked{index}]format=gbrap,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({opacity})':i=nearest,format=rgba[draw{index}];[kept{index}][draw{index}]overlay=x='{px}':y='{py}':enable='{visible}':format=auto:alpha=straight[{next}]"));
+    filters.push(format!("[masked{index}]format=rgba,{opacity}[draw{index}];[kept{index}][draw{index}]overlay=x='{px}':y='{py}':enable='{visible}':format=auto:alpha=straight[{next}]"));
     *base = next;
     Ok(())
 }
@@ -1636,6 +1863,28 @@ fn viewport_zoom(width: u32, height: u32, zoom: impl std::fmt::Display, x: impl 
         sample("r"), sample("g"), sample("b"), sample("alpha"))
 }
 
+fn fitted_scale(project: &Project, scale_expr: &str) -> String {
+    format!(
+        "scale=w='max(2,trunc({}*({scale_expr})/100/2)*2)':h='max(2,trunc({}*({scale_expr})/100/2)*2)':force_original_aspect_ratio=decrease:eval=frame",
+        project.width, project.height
+    )
+}
+
+// A slow zoom can hold one integer raster size for dozens of frames. Evaluate
+// with the actual post-effect dimensions. Framesync holds each scaled picture
+// until the next change; never discard a frame with changing ink or alpha.
+fn zoom_filter(percent: &str, stable: bool) -> String {
+    let factor = format!("({percent})/100");
+    let mut zoom = String::new();
+    if stable && !percent.contains("st(") {
+        write!(zoom, ",select='st(0,{factor});\
+            st(1,not(eq(round(iw*ld(0)),round(iw*ld(2)))*eq(round(ih*ld(0)),round(ih*ld(2)))));\
+            st(2,ld(0));eq(n,0)+ld(1)'").unwrap();
+    }
+    write!(zoom, ",{},format=rgba", native_image_scale(&factor)).unwrap();
+    zoom
+}
+
 fn native_image_scale(factor: &str) -> String {
     format!("scale=w='max(1,round(iw*({factor})))':h='max(1,round(ih*({factor})))':eval=frame")
 }
@@ -1698,7 +1947,7 @@ fn opacity_effect_expression(
             _ => {}
         }
     }
-    (format!("{constant_factor:.9}{curves}"), absolute, !curves.is_empty())
+    (format!("{constant_factor}{curves}"), absolute, !curves.is_empty())
 }
 
 fn opacity_effect_value(effects: &[ClipEffect], usage: RenderUsage, frame: u64) -> (f64, bool) {
@@ -1759,8 +2008,8 @@ fn render_transition(
         let (effects, _, draw) = effect_chain(stack, scale, clip, project, frame, assets)?;
         let opacity = if frame.is_none() && stack.iter().filter_map(ClipEffect::active)
             .any(|e| matches!(e, ClipEffect::AnimatedOpacity { .. })) {
-            let (factor, _, _) = opacity_effect_expression(stack, usage, project, "T");
-            format!("format=gbrap,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({factor})':i=nearest,")
+            let (factor, _, animated) = opacity_effect_expression(stack, usage, project, "T");
+            format!("format=rgba,{},", plane_alpha(format_args!("{prefix}_{side}"), &factor, animated))
         } else {
             let factor = opacity_effect_value(stack, usage, frame.unwrap_or(clip.start_frame)).0;
             if factor == 1. { String::new() } else { format!("colorchannelmixer=aa={factor},") }
@@ -2548,8 +2797,8 @@ fn effect_chain(effects: &[ClipEffect], scale: f32, clip: &Clip, project: &Proje
                 let pad = 3. * extent(3, blur);
                 (extent(0, x) + pad, extent(1, y) + pad)
             }
-            ClipEffect::Outline { thickness, opacity, color_argb, .. } if (opacity > 0. || animated(1)) && color_argb >> 24 != 0 =>
-                { let pad = extent(0, thickness); (pad, pad) }
+            ClipEffect::Outline { thickness, opacity, x, y, color_argb, .. } if (opacity > 0. || animated(1)) && color_argb >> 24 != 0 =>
+                { let pad = extent(0, thickness); (pad + extent(2, x), pad + extent(3, y)) }
             ClipEffect::Bloom { blur, fixed_size: false, strength, .. } if strength > 0. || animated(0) => {
                 let pad = extent(2, blur);
                 (pad, pad)
@@ -2583,7 +2832,11 @@ fn effect_chain(effects: &[ClipEffect], scale: f32, clip: &Clip, project: &Proje
                     filters.push_str("format=rgba,split[ink][mask];[mask]");
                 }
                 let opacity = value(0, opacity, 1.);
-                write!(filters, "format=gbrap,geq=r={r}:g={g}:b={b}:a='round(alpha(X,Y)*{a}*{opacity}/25500)':i=nearest,").unwrap();
+                if animated(0) && preview.is_none() {
+                    write!(filters, "format=gbrap,geq=r={r}:g={g}:b={b}:a='round(alpha(X,Y)*{a}*{opacity}/25500)':i=nearest,").unwrap();
+                } else {
+                    write!(filters, "format=gbrap,lutrgb=r={r}:g={g}:b={b}:a='round(val*{a}*{opacity}/25500)',").unwrap();
+                }
                 if !brush_only {
                     filters.push_str("null[paint];[ink][paint]overlay=format=rgb:alpha=straight,");
                 }
@@ -2922,15 +3175,25 @@ fn effect_chain(effects: &[ClipEffect], scale: f32, clip: &Clip, project: &Proje
             ClipEffect::Shadow { x, y, opacity, blur, color_argb } => {
                 let [a, r, g, b] = color_argb.to_be_bytes();
                 if (opacity == 0. && !animated(2)) || a == 0 { continue; }
-                let (x, y) = (value(0, x, scale), value(1, y, scale));
-                let opacity = value(2, opacity, 1.);
                 filters.push_str("format=gbrap,split[fg][mask];[mask]");
                 mask_blur(&mut filters, 3, blur, 1., "steps=3:planes=8");
-                write!(filters, "geq=r={r}:g={g}:b={b}:a='st(8,X-({x}));st(9,Y-({y}));\
-                    if(between(ld(8),0,W-1)*between(ld(9),0,H-1),alpha(ld(8),ld(9))*{a}*{opacity}/25500,0)':i=nearest[shadow];\
-                    [shadow][fg]overlay=format=rgb:alpha=straight,format=rgba,").unwrap();
+                if !animated(0) && !animated(1) && !animated(2) && x.fract() == 0. && y.fract() == 0. {
+                    // Translate after blur so samples beyond the plane remain clear.
+                    if x != 0. || y != 0. {
+                        let (w, h) = (x.abs(), y.abs());
+                        write!(filters, "pad=iw+{w}:ih+{h}:{}:{}:black@0,crop=iw-{w}:ih-{h}:{}:{}:exact=1,",
+                            x.max(0.), y.max(0.), (-x).max(0.), (-y).max(0.)).unwrap();
+                    }
+                    write!(filters, "lutrgb=r={r}:g={g}:b={b}:a='val*{a}*{opacity}/25500'").unwrap();
+                } else {
+                    let (x, y) = (value(0, x, scale), value(1, y, scale));
+                    let opacity = value(2, opacity, 1.);
+                    write!(filters, "geq=r={r}:g={g}:b={b}:a='st(8,X-({x}));st(9,Y-({y}));\
+                        if(between(ld(8),0,W-1)*between(ld(9),0,H-1),alpha(ld(8),ld(9))*{a}*{opacity}/25500,0)':i=nearest").unwrap();
+                }
+                filters.push_str("[shadow];[shadow][fg]overlay=format=rgb:alpha=straight,format=rgba,");
             }
-            ClipEffect::Outline { thickness, opacity, outline_only, color_argb } => {
+            ClipEffect::Outline { thickness, opacity, x, y, outline_only, color_argb } => {
                 let [a, r, g, b] = color_argb.to_be_bytes();
                 if (thickness == 0. && !animated(0)) || (opacity == 0. && !animated(1)) || a == 0 {
                     if outline_only { filters.push_str("format=rgba,colorchannelmixer=aa=0,"); }
@@ -2964,10 +3227,20 @@ fn effect_chain(effects: &[ClipEffect], scale: f32, clip: &Clip, project: &Proje
                     write!(filters, "split[lo][hi];[hi]dilation[dilated];\
                         [lo][dilated]blend=all_expr='A+(B-A)*{fraction}',").unwrap();
                 }
+                if x != 0. || y != 0. || animated(2) || animated(3) {
+                    let (x, y) = (value(2, x, scale), value(3, y, scale));
+                    write!(filters, "geq=lum='st(8,X-({x}));st(9,Y-({y}));\
+                        if(between(ld(8),0,W-1)*between(ld(9),0,H-1),lum(ld(8),ld(9)),0)':i=nearest,").unwrap();
+                }
                 if outline_only {
                     filters.push_str("null[outer];[fg]alphaextract[inside];[outer][inside]blend=all_expr='A*(255-B)/255',");
                 }
-                write!(filters, "format=gbrap,geq=r={r}:g={g}:b={b}:a='round(r(X,Y)*{gain})':i=nearest,format=rgba,").unwrap();
+                if animated(1) && preview.is_none() {
+                    write!(filters, "format=gbrap,geq=r={r}:g={g}:b={b}:a='round(r(X,Y)*{gain})':i=nearest,format=rgba,").unwrap();
+                } else {
+                    // Copy red (the grayscale mask) to alpha before coloring the stroke.
+                    write!(filters, "format=gbrap,shuffleplanes=0:1:2:2,lutrgb=r={r}:g={g}:b={b}:a='round(val*{gain})',format=rgba,").unwrap();
+                }
                 if !outline_only {
                     filters.push_str("null[stroke];[stroke][fg]overlay=format=rgb:alpha=straight,format=rgba,");
                 }
@@ -3131,7 +3404,7 @@ fn caption_font(style: Option<&TextStyle>) -> String {
 
 fn caption_drawtext(
     style: Option<&TextStyle>,
-    text_path: &str,
+    input: &str,
     font_size: &str,
     default_font_size: &str,
     resolution_scale: f32,
@@ -3143,27 +3416,7 @@ fn caption_drawtext(
         |style| drawtext_style(style, font_size, resolution_scale),
     );
     (
-        format!("drawtext={font}:textfile='{text_path}':expansion=none:{style}"),
-        x_anchor,
-        y_anchor,
-    )
-}
-
-fn caption_dynamic_drawtext(
-    style: Option<&TextStyle>,
-    text_path: &str,
-    font_size: &str,
-    default_font_size: &str,
-    resolution_scale: f32,
-) -> (String, &'static str, &'static str) {
-    let (x_anchor, y_anchor) = caption_anchors(style);
-    let font = caption_font(style);
-    let style = style.map_or_else(
-        || format!("fontcolor=white:fontsize={default_font_size}"),
-        |style| drawtext_style(style, font_size, resolution_scale),
-    );
-    (
-        format!("drawtext={font}:textfile='{text_path}':expansion=normal:{style}"),
+        format!("drawtext={font}:{input}:{style}"),
         x_anchor,
         y_anchor,
     )
@@ -3332,8 +3585,8 @@ fn scaled_text_effect(effect: &ClipEffect, scale: f32) -> Option<ClipEffect> {
         Mosaic { size, shape } => Mosaic { size: size * scale, shape },
         RoundCorner { radius, blur } => RoundCorner { radius: radius * scale, blur },
         GaussianBlur { blur, hard_border } => GaussianBlur { blur: blur * scale, hard_border },
-        Outline { thickness, opacity, outline_only, color_argb } =>
-            Outline { thickness: thickness * scale, opacity, outline_only, color_argb },
+        Outline { thickness, opacity, x, y, outline_only, color_argb } =>
+            Outline { thickness: thickness * scale, opacity, x: x * scale, y: y * scale, outline_only, color_argb },
         Bloom { strength, threshold, blur, fixed_size, colorize, color_argb } =>
             Bloom { strength, threshold, blur: blur * scale, fixed_size, colorize, color_argb },
         Shadow { x, y, blur, opacity, color_argb } =>
@@ -3372,8 +3625,13 @@ fn seek_input_seconds(command: &mut Command, seconds: f64) {
     }
 }
 
-fn visual_enable(clip: &Clip, scale_percent: &str) -> String {
-    let mut enable = frame_enable(clip.start_frame, clip.start_frame.saturating_add(clip.duration_frames));
+fn visual_enable(clip: &Clip, scale_percent: &str, origin: u64, sparse_clock: Option<&str>) -> String {
+    let end = clip.start_frame.saturating_add(clip.duration_frames);
+    let mut enable = if let Some(fps) = sparse_clock {
+        format!("gte(round(t*{fps}),{})*lt(round(t*{fps}),{end})", clip.start_frame)
+    } else {
+        frame_enable(clip.start_frame.saturating_sub(origin), end.saturating_sub(origin))
+    };
     // FFmpeg scale requires a positive raster size, even while the item is invisible.
     if clip.scale == 0.0 || clip.scale_keyframes.iter().any(|key| key.value == 0.0) {
         enable.push_str(&format!("*gt({scale_percent},0)"));
@@ -3383,6 +3641,69 @@ fn visual_enable(clip: &Clip, scale_percent: &str) -> String {
 
 fn frame_enable(start_frame: u64, end_frame: u64) -> String {
     format!("gte(n,{start_frame})*lt(n,{end_frame})")
+}
+
+fn overlay_eval(clip: &Clip, moving: bool) -> &'static str {
+    if moving || !clip.position_x_keyframes.is_empty() || !clip.position_y_keyframes.is_empty() {
+        "frame"
+    } else { "init" }
+}
+
+fn animated_effects(clip: &Clip) -> bool {
+    clip.effects.iter().filter_map(ClipEffect::active).any(|e| !e.is_audio()
+        && !matches!(e, ClipEffect::AnimatedOpacity { .. })
+        && (!e.keys().is_empty() || matches!(e.base(), ClipEffect::Standard(_))))
+}
+
+// Overlay framesync holds the last picture until the visibility gate closes.
+// Only synthesize extra pictures for filters that actually change the pixels.
+fn repeat_still(clip: &Clip, project: &Project, origin: u64, end: u64, animated_alpha: bool, bounded: bool) -> String {
+    let first = clip.start_frame.max(origin);
+    let last = end.min(clip.start_frame.saturating_add(clip.duration_frames)) - 1;
+    let mut until = first;
+    if animated_effects(clip) || bounded || (animated_alpha && clip.fade != Default::default()) {
+        until = last;
+    } else {
+        for keys in [&clip.scale_keyframes, &clip.rotation_keyframes, &clip.opacity_keyframes] {
+            if let Some(key) = keys.last() { until = until.max(key.frame); }
+        }
+        for effect in clip.effects.iter().filter_map(ClipEffect::active) {
+            if let Some(key) = effect.keys().last() { until = until.max(key.frame); }
+        }
+    }
+    let count = until.min(last).saturating_sub(first);
+    if count == 0 {
+        // libass restores clip-local timing after drawing static glyphs.
+        return if first > clip.start_frame && matches!(clip.kind, ClipKind::Text) {
+            format!(",setpts={first}")
+        } else { String::new() };
+    }
+    format!(",tpad=stop_mode=clone:stop={count},settb={}/{},setpts=N+{first}",
+        project.frame_rate_den, project.frame_rate_num)
+}
+
+fn visual_alpha(clip: &Clip, project: &Project, duration: u64, time: &str) -> (String, bool) {
+    let (factor, absolute, animated) = opacity_effect_expression(&clip.effects, RenderUsage::Export, project, time);
+    if absolute { return (factor, animated); }
+    let fade = visual_fade_expr(clip, project, duration, time);
+    if !animated && fade.is_empty() && clip.opacity_keyframes.is_empty() && clip.opacity == 100. {
+        return (factor, false);
+    }
+    let opacity = value_expression(clip, TransformProperty::Opacity, project, time);
+    let mut alpha = format!("({opacity})/100*({factor})");
+    if !fade.is_empty() { write!(alpha, "*({fade})").unwrap(); }
+    (alpha, animated || !clip.opacity_keyframes.is_empty() || !fade.is_empty())
+}
+
+// sendcmd evaluates the complete curve once per timestamp, including overlapping
+// fades (minimum, not product) and absolute opacity overrides.
+fn plane_alpha(id: impl std::fmt::Display, alpha: &str, animated: bool) -> String {
+    if !animated {
+        return if alpha == "1" { "null".into() } else { format!("colorchannelmixer=aa='{alpha}'") };
+    }
+    let target = format!("colorchannelmixer@alpha{id}");
+    let value = format!("clip({alpha},0,1)").replace(',', r"\\,").replace(';', r"\\;");
+    format!("sendcmd=c='0 [expr] {target} aa {value}',{target}")
 }
 
 fn visual_fade_expr(
@@ -4182,12 +4503,30 @@ mod tests {
             bytes[offset..offset+4].try_into().unwrap()
         };
         let outline = render(source, &[ClipEffect::Outline {
-            thickness: 1., opacity: 50., outline_only: true, color_argb: 0xff00_ff00,
+            thickness: 1., opacity: 50., x: 0., y: 0., outline_only: true, color_argb: 0xff00_ff00,
         }]);
         assert!(outline.status.success(), "{}", String::from_utf8_lossy(&outline.stderr));
         assert_eq!(pixel(&outline.stdout, 11, 5, 5)[3], 0);
         assert_eq!(pixel(&outline.stdout, 11, 6, 5), [0, 255, 0, 128]);
         assert_eq!(pixel(&outline.stdout, 11, 7, 5)[3], 0);
+        let shifted = render(source, &[ClipEffect::Outline {
+            thickness: 1., opacity: 100., x: 1., y: -1., outline_only: true, color_argb: 0xff00_ff00,
+        }]);
+        assert!(shifted.status.success(), "{}", String::from_utf8_lossy(&shifted.stderr));
+        assert_eq!(pixel(&shifted.stdout, 13, 6, 6)[3], 0);
+        assert_eq!(pixel(&shifted.stdout, 13, 8, 5), [0, 255, 0, 255]);
+        let mut animated = ClipEffect::Outline {
+            thickness: 1., opacity: 100., x: 0., y: 0., outline_only: true, color_argb: 0xff00_ff00,
+        };
+        let keys = |value| vec![
+            crate::document::Keyframe { frame: 0, value, interpolation: crate::document::InterpolationMode::Linear },
+            crate::document::Keyframe { frame: 1, value, interpolation: crate::document::InterpolationMode::Linear },
+        ];
+        animated.set_channel(2, keys(1.));
+        animated.set_channel(3, keys(-1.));
+        let animated = render(source, &[animated]);
+        assert!(animated.status.success(), "{}", String::from_utf8_lossy(&animated.stderr));
+        assert_eq!(animated.stdout, shifted.stdout);
         let shadow = render(source, &[ClipEffect::Shadow {
             color_argb: 0xff00_00ff, x: -2., y: 3., opacity: 100., blur: 0.,
         }]);
@@ -4398,6 +4737,322 @@ mod tests {
     }
 
     #[test]
+    fn viewport_captions_match_translated_planes_at_the_edges() {
+        use crate::document::{clip, InterpolationMode, Keyframe, TextVerticalAlign};
+        let assets = TemporaryAssets::create(&std::env::temp_dir().join("edge-captions.mp4")).unwrap();
+        let mut project = Project::sample();
+        project.width = 256;
+        project.height = 128;
+        let captions = [
+            (-120., -55., TextAlign::Left, TextVerticalAlign::Center),
+            (116., 49., TextAlign::Right, TextVerticalAlign::Bottom),
+            (-83., 37., TextAlign::Center, TextVerticalAlign::Top),
+        ].into_iter().enumerate().map(|(i, (x, y, alignment, vertical_alignment))| {
+            let mut c = clip(i as u64 + 1, "画面端の字幕 ABC\n123", i as u64 * 4, 4, ClipKind::Text);
+            c.position_x = x;
+            c.position_y = y;
+            c.text_style = Some(TextStyle { alignment, vertical_alignment, font_size: 23, outline_width: 3,
+                bold: true, fill: 0xffe0a0, ..Default::default() });
+            c
+        }).collect();
+        project.tracks = vec![test_track(1, TrackKind::Text, captions)];
+        let render = |scene: &Project, name: &str| {
+            let path = assets.0.join(name);
+            export_project(scene, &path, ExportSettings { video_bitrate_kbps: 2000, audio_bitrate_kbps: 96 }).unwrap();
+            gray_pixels(&path)
+        };
+        let fixed = render(&project, "fixed.mp4");
+        // A position curve taking the same value retains the full moving plane.
+        for c in &mut project.tracks[0].clips {
+            c.position_x_keyframes = [c.start_frame, c.start_frame + 3].map(|frame| Keyframe {
+                frame, value: c.position_x, interpolation: InterpolationMode::Linear,
+            }).into();
+        }
+        let translated = render(&project, "translated.mp4");
+        assert_eq!(fixed.len(), 12 * 256 * 128);
+        assert!(fixed == translated);
+    }
+
+    #[test]
+    fn shared_caption_plane_matches_independent_layers_across_gaps_and_seeks() {
+        use crate::document::clip;
+        let assets = TemporaryAssets::create(&std::env::temp_dir().join("subtitle-sequence.mp4")).unwrap();
+        let mut project = Project::sample();
+        project.width = 512;
+        project.height = 144;
+        project.frame_rate_num = 30000;
+        project.frame_rate_den = 1001;
+        let captions: Vec<_> = [
+            (5, 8, "最初の行"), (13, 6, "Bob's: %{n} [1];\\\n字幕"), (24, 7, "二行目"),
+            (31, 4, "abc שלום"), (35, 2, "別の書式"), (37, 8, "最後の字幕"),
+        ].into_iter().enumerate().map(|(i, (start, len, text))| {
+            let mut item = clip(i as u64 + 1, text, start, len, ClipKind::Text);
+            item.text_style = Some(TextStyle { bold: true, outline_width: 2,
+                font_family: "DejaVu Sans".into(), font_size: if i == 4 { 26 } else { 20 }, ..Default::default() });
+            item
+        }).collect();
+        let render = |scene: &Project, file: &str| {
+            let movie = assets.0.join(file);
+            crate::scene_render::export(scene, 0, &movie,
+                ExportSettings { video_bitrate_kbps: 2000, audio_bitrate_kbps: 96 },
+                &AtomicBool::new(false), Some(FrameRange { start: 9, end: 40 }), |_| {}).unwrap();
+            gray_pixels(&movie)
+        };
+        project.tracks = captions.iter().map(|c| test_track(c.id, TrackKind::Text, vec![c.clone()])).collect();
+        let expected = render(&project, "independent.mp4");
+        project.tracks = vec![test_track(1, TrackKind::Text, captions)];
+        let actual = render(&project, "shared.mp4");
+        assert_eq!(actual.len(), 31 * 512 * 144);
+        for (i, (a, b)) in actual.chunks_exact(512 * 144).zip(expected.chunks_exact(512 * 144)).enumerate() {
+            assert!(a == b, "caption mismatch at frame {}", i + 9);
+        }
+    }
+
+    #[test]
+    fn windows_match_single_graph_across_inactive_rgb_and_yuv_layers() {
+        use crate::document::{clip, InterpolationMode, Keyframe};
+        let assets = TemporaryAssets::create(&std::env::temp_dir().join("window-color.mp4")).unwrap();
+        let mut project = Project::sample();
+        project.width = 64;
+        project.height = 48;
+        project.background_argb = 0xff192563;
+        let mut cards = Vec::new();
+        for i in 0..48 {
+            let mut c = clip(i + 1, "color", i, 1, ClipKind::Image);
+            c.shape = Some(Shape { kind: ShapeKind::Ellipse, width: 39., height: 31.,
+                color_argb: 0xd0f09031, ..Shape::default() });
+            if i == 20 || i == 45 {
+                c.scale_keyframes = [i, i + 1].map(|frame|
+                    Keyframe { frame, value: 100., interpolation: InterpolationMode::Linear }).into();
+            }
+            cards.push(c);
+        }
+        project.tracks = vec![test_track(1, TrackKind::Video, cards)];
+        let layers = project.tracks[0].clips.iter().map(|c| (&project.tracks[0], c)).collect();
+        let settings = ExportSettings { video_bitrate_kbps: 1000, audio_bitrate_kbps: 128 };
+        let direct = assets.0.join("direct.mp4");
+        let windowed = assets.0.join("windows.mp4");
+        export_graph(&project, &direct, settings, &AtomicBool::new(false), false, &Default::default(),
+            None, 48, layers, &Default::default(), Pass::Direct, &mut |_| {}).unwrap();
+        export_project(&project, &windowed, settings).unwrap();
+        let decoded = |path| {
+            let out = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(path)
+                .args(["-f", "framemd5", "pipe:1"]).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(decoded(windowed), decoded(direct));
+    }
+
+    #[test]
+    fn windowed_export_keeps_frame_and_sample_order_and_cancels_atomically() {
+        use crate::document::clip;
+        let assets = TemporaryAssets::create(&std::env::temp_dir().join("windows.mp4")).unwrap();
+        let mut project = Project::sample();
+        project.width = 32;
+        project.height = 32;
+        project.frame_rate_num = 30_000;
+        project.frame_rate_den = 1001;
+        let layers = (0..80).map(|i| {
+            let mut item = clip(i + 1, "card", i * 5, 5, ClipKind::Image);
+            item.shape = Some(Shape { kind: ShapeKind::Rectangle, width: 32., height: 32.,
+                color_argb: if i % 2 == 0 { 0xffffffff } else { 0xff000000 }, ..Shape::default() });
+            item
+        }).collect();
+        let tone = assets.0.join("tone.wav");
+        assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i",
+            "sine=frequency=440:duration=14:sample_rate=48000"]).arg(&tone).status().unwrap().success());
+        let sound = Clip { kind: ClipKind::Audio, ..image(90, 0, 400, &tone) };
+        project.tracks = vec![test_track(1, TrackKind::Video, layers), test_track(2, TrackKind::Audio, vec![sound])];
+        let movie = assets.0.join("windowed.mp4");
+        let range = FrameRange { start: 13, end: 387 };
+        let settings = ExportSettings { video_bitrate_kbps: 1000, audio_bitrate_kbps: 128 };
+        let cancel = AtomicBool::new(false);
+        let run = |progress: &mut dyn FnMut(u64)| crate::scene_render::export(&project, 0, &movie, settings,
+            &cancel, Some(range), progress);
+        let mut last = 0;
+        run(&mut |n| { assert!(n >= last); last = n; }).unwrap();
+        assert_eq!(last, range.len());
+        let pixels = gray_pixels(&movie);
+        assert_eq!(pixels.len(), range.len() as usize * 1024);
+        for (frame, data) in (range.start..range.end).zip(pixels.chunks_exact(1024)) {
+            assert_eq!(data[528] > 128, frame / 5 % 2 == 0, "frame {frame}");
+        }
+        let audio = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&movie)
+            .args(["-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1"]).output().unwrap();
+        assert!(audio.status.success());
+        let samples = range.samples(&project, 48000).unwrap();
+        assert!((audio.stdout.len()/2).abs_diff((samples.end - samples.start) as usize) < 1024);
+        for block in audio.stdout.chunks_exact(1024) {
+            assert!(block.chunks_exact(2).any(|v| i16::from_le_bytes([v[0], v[1]]).unsigned_abs() > 500));
+        }
+        fs::write(&movie, b"previous").unwrap();
+        let error = run(&mut |n| { if n > 0 { cancel.store(true, Ordering::Relaxed); } }).unwrap_err();
+        assert_eq!(error, EXPORT_CANCELLED);
+        assert_eq!(fs::read(movie).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn sparse_motion_matches_dense_across_half_pixel_and_zero_boundaries() {
+        use crate::document::{clip, Keyframe, InterpolationMode};
+        let assets = TemporaryAssets::create(&std::env::temp_dir().join("slow-pan.mp4")).unwrap();
+        let mut project = Project::sample();
+        project.width = 96;
+        project.height = 64;
+        project.frame_rate_num = 30_000;
+        project.frame_rate_den = 1_001;
+        let layers = [96., 52., 17.].into_iter().enumerate().map(|(i, width)| {
+            let mut c = clip(i as u64 + 1, "bar", 0, 121, ClipKind::Image);
+            c.shape = Some(Shape { kind: ShapeKind::Rectangle, width, height: 18.,
+                color_argb: if i == 2 { 0xffffffff } else { 0xff000000 }, ..Shape::default() });
+            c
+        }).collect();
+        project.tracks = vec![test_track(1, TrackKind::Video, layers)];
+        let mut render = |name: &str, keys: &[(u64, f32)]| {
+            project.tracks[0].clips[2].position_x_keyframes = keys.iter().map(|&(frame, value)|
+                Keyframe { frame, value, interpolation: InterpolationMode::Linear }).collect();
+            let movie = assets.0.join(name);
+            crate::scene_render::export(&project, 0, &movie,
+                ExportSettings { video_bitrate_kbps: 1000, audio_bitrate_kbps: 64 },
+                &AtomicBool::new(false), Some(FrameRange { start: 3, end: 119 }), |_| {}).unwrap();
+            gray_pixels(&movie)
+        };
+        let sparse = render("sparse.mp4", &[(0, -45.), (120, -30.)]);
+        let dense = render("dense.mp4", &[(0, -45.), (60, -37.5), (120, -30.)]);
+        assert_eq!(sparse.len(), 116 * 96 * 64);
+        assert!(sparse == dense, "slow translation changed a decoded pixel");
+    }
+
+    #[test]
+    fn ranged_export_keeps_sparse_pose_boundaries_and_skips_missing_neighbors() {
+        let assets = TemporaryAssets::create(&std::env::temp_dir().join("poses.mp4")).unwrap();
+        let mut project = Project::sample();
+        project.width = 64;
+        project.height = 64;
+        project.frame_rate_num = 30_000;
+        project.frame_rate_den = 1_001;
+        let paths = ["white", "black"].map(|color| {
+            let path = assets.0.join(format!("pose '{color}'.png"));
+            assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i",
+                &format!("color={color}:s=64x64"), "-frames:v", "1", "-threads", "1"])
+                .arg(&path).status().unwrap().success());
+            path
+        });
+        let poses = (0..1908).map(|i| Clip {
+            group_id: Some(1 + i / 20), ..image(i + 1, i, 1, &paths[i as usize % 2])
+        }).collect();
+        let track = test_track(1, TrackKind::Video, poses);
+        let mut inputs: Vec<_> = track.clips.iter().map(|c| (&track, c)).collect();
+        let runs = stills::coalesce(&mut inputs, &project, &assets.0, &AtomicBool::new(false)).unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(runs[&1].clip.duration_frames, 1908);
+        let manifest = runs[&1].manifest(&project, 1903..1907, &assets.0).unwrap();
+        let names: Vec<_> = fs::read_to_string(manifest).unwrap().lines()
+            .filter(|line| line.starts_with("file ")).map(|line| line.contains("white")).collect();
+        assert_eq!(names, [false, true, false, true]);
+
+        let missing = assets.0.join("missing.png");
+        let mut clips = vec![image(1, 0, 1000, &missing)];
+        for (i, (start, len)) in [(1000, 2), (1002, 1), (1003, 1), (1004, 2), (1006, 3)].into_iter().enumerate() {
+            let mut clip = image(i as u64 + 2, start, len, &paths[i % 2]);
+            clip.group_id = Some(1);
+            clips.push(clip);
+        }
+        clips.push(image(7, 1009, 1, &missing));
+        project.tracks = vec![test_track(1, TrackKind::Video, clips)];
+        let movie = assets.0.join("range.mp4");
+        crate::scene_render::export(&project, 0, &movie, ExportSettings { video_bitrate_kbps: 1000, audio_bitrate_kbps: 64 },
+            &AtomicBool::new(false), Some(crate::export_range::FrameRange { start: 1001, end: 1009 }), |_| {}).unwrap();
+        let frames = gray_pixels(&movie);
+        let bright: Vec<_> = frames.chunks_exact(64 * 64).map(|f| f[2080] > 128).collect();
+        assert_eq!(bright, [true, false, true, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn ranged_video_keeps_the_picture_held_across_a_seek() {
+        let assets = TemporaryAssets::create(&std::env::temp_dir().join("seek.mp4")).unwrap();
+        let source = assets.0.join("silent.mkv");
+        assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i",
+            "color=black:s=64x64:r=3:d=4,drawbox=color=white:t=fill:enable='eq(n,6)'",
+            "-c:v", "ffv1"]).arg(&source).status().unwrap().success());
+        let mut project = Project::sample();
+        project.width = 64;
+        project.height = 64;
+        project.frame_rate_num = 10;
+        project.frame_rate_den = 1;
+        let clip = Clip { kind: ClipKind::Video, ..image(1, 2, 40, &source) };
+        project.tracks = vec![test_track(1, TrackKind::Video, vec![clip])];
+        let movie = assets.0.join("range.mp4");
+        crate::scene_render::export(&project, 0, &movie, ExportSettings { video_bitrate_kbps: 1000, audio_bitrate_kbps: 64 },
+            &AtomicBool::new(false), Some(crate::export_range::FrameRange { start: 24, end: 27 }), |_| {}).unwrap();
+        let frames = gray_pixels(&movie);
+        let bright: Vec<_> = frames.chunks_exact(4096).map(|f| f[2080] > 128).collect();
+        assert_eq!(bright, [true, true, false]);
+    }
+
+    #[test]
+    fn ranged_still_combines_overlapping_fades_with_absolute_frame_keys() {
+        let assets = TemporaryAssets::create(&std::env::temp_dir().join("fade.mp4")).unwrap();
+        let mut project = Project::sample();
+        project.width = 64;
+        project.height = 64;
+        project.frame_rate_num = 10;
+        project.frame_rate_den = 1;
+        project.background_argb = 0xff000000;
+        let mut clip = crate::document::clip(1, "white", 100, 10, ClipKind::Image);
+        clip.shape = Some(Shape::default());
+        clip.fade = crate::document::ClipFade { in_seconds: 0.8, out_seconds: 0.8 };
+        clip.opacity_keyframes = [(100, 0.), (110, 100.)].map(|(frame, value)| crate::document::Keyframe {
+            frame, value, interpolation: crate::document::InterpolationMode::Linear,
+        }).to_vec();
+        project.tracks = vec![test_track(1, TrackKind::Video, vec![clip])];
+        let movie = assets.0.join("range.mp4");
+        crate::scene_render::export(&project, 0, &movie, ExportSettings { video_bitrate_kbps: 1000, audio_bitrate_kbps: 64 },
+            &AtomicBool::new(false), Some(crate::export_range::FrameRange { start: 104, end: 107 }), |_| {}).unwrap();
+        let frames = gray_pixels(&movie);
+        assert_eq!(frames.len(), 3 * 4096);
+        for (f, expected) in frames.chunks_exact(4096).zip([51, 80, 77]) {
+            assert!(f[2080].abs_diff(expected) < 5, "{} vs {expected}", f[2080]);
+        }
+    }
+
+    #[test]
+    fn animated_portraits_loop_and_resume_after_expression_in_preview_and_export() {
+        use crate::document::{PortraitClip, PortraitRole};
+        let assets = TemporaryAssets::create(&std::env::temp_dir().join("animated-portrait.mp4")).unwrap();
+        let mut project = Project::sample();
+        project.width = 64;
+        project.height = 64;
+        project.frame_rate_num = 10;
+        project.frame_rate_den = 1;
+        for (format, suffix) in [("gif", "gif"), ("apng", "png")] {
+            let source = assets.0.join(format!("pose.{suffix}"));
+            assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i",
+                "color=black:s=64x64:r=5,drawbox=color=white:t=fill:enable='eq(n,1)'",
+                "-frames:v", "2", "-threads", "1", "-f", format]).arg(&source).status().unwrap().success());
+            crate::portrait::read(&source).unwrap();
+            let mut base = image(1, 2, 10, &source);
+            let mut expression = image(2, 5, 3, &source);
+            for (clip, role) in [(&mut base, PortraitRole::Base), (&mut expression, PortraitRole::Expression)] {
+                clip.portrait = Some(PortraitClip { character: "A".into(), role, hide_when_no_speech: false });
+            }
+            project.tracks = vec![test_track(1, TrackKind::Video, vec![base]), test_track(2, TrackKind::Video, vec![expression])];
+            let movie = assets.0.join(format!("{format}.mp4"));
+            export_project(&project, &movie, ExportSettings { video_bitrate_kbps: 1000, audio_bitrate_kbps: 32 }).unwrap();
+            let pixels = gray_pixels(&movie);
+            for (frame, bright) in [(4, true), (5, false), (7, true), (8, true), (10, false)] {
+                let preview = assets.0.join(format!("{format}-{frame}.png"));
+                render_preview_frame_mode(&project, frame, &preview, StillOptions {
+                    full_size: true, preserve_alpha: false, usage: RenderUsage::Paused,
+                }).unwrap();
+                for value in [pixels[frame as usize * 4096 + 2080], gray_pixels(&preview)[2080]] {
+                    assert_eq!(value > 128, bright, "{format} frame {frame}: {value}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn animated_effect_channels_match_seek_and_change_visible_pixels() {
         use crate::document::{InterpolationMode, Keyframe};
         use ClipEffect::*;
@@ -4417,8 +5072,8 @@ mod tests {
         for (mut effect, ranges) in [
             (Shadow { x: 0., y: 0., opacity: 0., blur: 0., color_argb: 0xff0000ff },
                 vec![(-8., 7.), (0., 3.), (100., 60.), (0., 2.)]),
-            (Outline { thickness: 0., opacity: 0., outline_only: false, color_argb: 0xff00ff00 },
-                vec![(0., 5.), (90., 100.)]),
+            (Outline { thickness: 0., opacity: 0., x: 0., y: 0., outline_only: false, color_argb: 0xff00ff00 },
+                vec![(0., 5.), (90., 100.), (-4., 4.), (3., -3.)]),
             (Bloom { strength: 0., threshold: 100., blur: 0., fixed_size: false, colorize: false, color_argb: 0xffffffff },
                 vec![(0., 180.), (80., 0.), (0., 9.)]),
             (ChromaticAberration { strength: 0. }, vec![(0., 100.)]),
@@ -5589,7 +6244,7 @@ mod tests {
             item.effects = vec![
                 ClipEffect::Margin { left: 10., right: 0., top: 0., bottom: 0. },
                 ClipEffect::Crop { left: 10., right: 0., top: 0., bottom: 0., center: false },
-                ClipEffect::Outline { thickness: 4., opacity: 100., outline_only: false, color_argb: 0xff00ff00 },
+                ClipEffect::Outline { thickness: 4., opacity: 100., x: 0., y: 0., outline_only: false, color_argb: 0xff00ff00 },
                 ClipEffect::Shadow { x: 12., y: 0., blur: 0., opacity: 100., color_argb: 0xff0000ff },
             ];
             project.tracks = vec![test_track(1, TrackKind::Mixed, vec![item])];
@@ -5766,7 +6421,7 @@ mod tests {
                     .map(|s| i16::from_le_bytes([s[0],s[1]]).unsigned_abs()).max().unwrap();
                 assert!(peak(6000) > 1000 && peak(14000) < 50);
             }
-            if percent == -50. {
+            if !looped || percent == -50. {
                 let range = crate::export_range::FrameRange { start: 5, end: 9 };
                 let part = assets.0.join("part.mp4");
                 crate::scene_render::export(&project, 0, &part,
@@ -6764,7 +7419,7 @@ mod tests {
         let mut clip = crate::document::clip(1, "█", 0, 2, ClipKind::Text);
         clip.text_style = Some(TextStyle { font_size: 36, fill: 0xff0000, outline_width: 0, ..TextStyle::default() });
         clip.effects = vec![
-            ClipEffect::Outline { thickness: 6., opacity: 100., color_argb: 0xff00_ff00, outline_only: false },
+            ClipEffect::Outline { thickness: 6., opacity: 100., x: 0., y: 0., color_argb: 0xff00_ff00, outline_only: false },
             ClipEffect::Bloom { strength: 10., threshold: 20., blur: 3., fixed_size: false,
                 colorize: true, color_argb: 0xffff_9900 },
             ClipEffect::Shadow { x: 16., y: 0., opacity: 100., blur: 0., color_argb: 0xff00_00ff },

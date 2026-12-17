@@ -4,9 +4,14 @@ use serde_json::{Map, Value, json};
 const PREFIX: &str = "YukkuriMovieMaker.Project.Effects.NoiseParameters.";
 const ASSEMBLY: &str = ", YukkuriMovieMaker";
 
+fn supported_types() -> String {
+    TYPES.iter().zip(IDS).map(|(name, id)| format!("{name} ({id})")).collect::<Vec<_>>().join(", ")
+}
+
 fn index(value: &Value) -> Result<usize, String> {
     TYPES.iter().enumerate().position(|(i, name)| value.as_str() == Some(*name)
-        || value.as_u64() == Some(IDS[i] as u64)).ok_or_else(|| format!("invalid NoiseType {value}"))
+        || value.as_u64() == Some(IDS[i] as u64))
+        .ok_or_else(|| format!("invalid NoiseType {value}; expected one of {}", supported_types()))
 }
 
 fn native_key(kind: usize, key: &str) -> Option<&str> {
@@ -21,6 +26,10 @@ fn keys() -> impl Iterator<Item = &'static str> {
     super::MAP.iter().filter_map(|p| p.key.strip_prefix("NoiseParameter."))
 }
 
+fn supported_fields(kind: usize) -> String {
+    keys().filter_map(|key| native_key(kind, key)).collect::<Vec<_>>().join(", ")
+}
+
 pub(in crate::standard) fn decode(id: &str, fields: &mut Map<String, Value>) -> Result<(), String> {
     let selected = match fields.remove("NoiseType") {
         Some(value) => Some(index(&value).map_err(|e| format!("{id}: {e}"))?),
@@ -33,14 +42,14 @@ pub(in crate::standard) fn decode(id: &str, fields: &mut Map<String, Value>) -> 
         let type_name = ty.strip_prefix(PREFIX).and_then(|s| s.strip_suffix(ASSEMBLY))
             .ok_or_else(|| format!("{id}: invalid NoiseParameter type {ty}"))?;
         let nested = TYPES.iter().position(|&name| type_name.strip_suffix("NoiseParameter") == Some(name))
-            .ok_or_else(|| format!("{id}: unsupported NoiseParameter type {ty}"))?;
+            .ok_or_else(|| format!("{id}: unsupported NoiseParameter type {ty}; expected one of {}", supported_types()))?;
         if selected.is_some_and(|selected| selected != nested) {
             return Err(format!("{id}: NoiseType does not match NoiseParameter type"));
         }
         fields.insert("NoiseType".into(), json!(TYPES[nested]));
         for (key, value) in parameter {
             let flat = keys().find(|k| native_key(nested, k) == Some(key.as_str()))
-                .ok_or_else(|| format!("{id}: unsupported {type_name} field {key}"))?;
+                .ok_or_else(|| format!("{id}: unsupported {type_name} field {key}; expected one of {}", supported_fields(nested)))?;
             let flat = format!("NoiseParameter.{flat}");
             if fields.insert(flat.clone(), value).is_some() {
                 return Err(format!("{id}: duplicate field {flat}"));
@@ -107,5 +116,29 @@ mod tests {
             "NoiseParameter": {"$type": "YukkuriMovieMaker.Project.Effects.NoiseParameters.FractalNoiseParameter, YukkuriMovieMaker"}
         })).unwrap();
         assert!(decode("NoiseEffect", &mut fields).is_err());
+    }
+    #[test]
+    fn unsupported_type_diagnostic_lists_supported_noise_types() {
+        let mut fields = serde_json::from_value::<Map<String, Value>>(json!({
+            "NoiseParameter": {
+                "$type": "YukkuriMovieMaker.Project.Effects.NoiseParameters.ValueNoiseParameter, YukkuriMovieMaker"
+            }
+        })).unwrap();
+        let error = decode("NoiseEffect", &mut fields).unwrap_err();
+        assert!(error.contains("unsupported NoiseParameter type"));
+        assert!(error.contains("Perlin (101)"));
+        assert!(error.contains("Flow (107)"));
+    }
+    #[test]
+    fn unsupported_field_diagnostic_lists_fields_for_selected_type() {
+        let mut fields = serde_json::from_value::<Map<String, Value>>(json!({
+            "NoiseParameter": {
+                "$type": "YukkuriMovieMaker.Project.Effects.NoiseParameters.FractalNoiseParameter, YukkuriMovieMaker",
+                "OutputMode": "Difference"
+            }
+        })).unwrap();
+        let error = decode("NoiseEffect", &mut fields).unwrap_err();
+        assert!(error.contains("unsupported FractalNoiseParameter field OutputMode"));
+        assert!(error.contains("FractalMode"));
     }
 }

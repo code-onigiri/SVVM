@@ -57,7 +57,7 @@ impl Edit {
 enum Finish { Apply, Cancel }
 
 #[derive(Clone)]
-enum RowAction { Add(ClipEffect), Toggle(usize), Remove(usize), Swap(usize, usize), NextFadeEasing(usize), NextFadeMode(usize), NextDistortionMode(usize), NextMosaicShape(usize), NextSkewCenter(usize) }
+enum RowAction { Add(ClipEffect), Toggle(usize), Duplicate(usize), Remove(usize), Swap(usize, usize), NextFadeEasing(usize), NextFadeMode(usize), NextDistortionMode(usize), NextMosaicShape(usize), NextSkewCenter(usize) }
 
 #[derive(Clone, Copy)]
 enum ListAction { Up, Down, Duplicate, Remove, Toggle }
@@ -141,7 +141,7 @@ fn numeric_values(effect: &ClipEffect) -> Vec<f32> {
         ClipEffect::Binarization { threshold, .. } => vec![*threshold],
         ClipEffect::Bloom { strength, threshold, blur, .. } => vec![*strength, *threshold, *blur],
         ClipEffect::Shadow { x, y, opacity, blur, .. } => vec![*x, *y, *opacity, *blur],
-        ClipEffect::Outline { thickness, opacity, .. } => vec![*thickness, *opacity],
+        ClipEffect::Outline { thickness, opacity, x, y, .. } => vec![*thickness, *opacity, *x, *y],
         ClipEffect::BitCrusher { strength, bits } => vec![*strength, *bits as f32],
         ClipEffect::Distortion { strength, input_db, output_db, .. } => vec![*strength, *input_db, *output_db],
         ClipEffect::Compressor { ratio, threshold_db, makeup_gain_db, attack, release, min_amplitude_db }
@@ -323,7 +323,8 @@ fn set_numeric_values(effect: &mut ClipEffect, values: &[f32]) {
         ClipEffect::Shadow { x, y, opacity, blur, .. } => {
             (*x, *y, *opacity, *blur) = (values[0], values[1], values[2], values[3]);
         }
-        ClipEffect::Outline { thickness, opacity, .. } => (*thickness, *opacity) = (values[0], values[1]),
+        ClipEffect::Outline { thickness, opacity, x, y, .. } =>
+            (*thickness, *opacity, *x, *y) = (values[0], values[1], values[2], values[3]),
         ClipEffect::Gamma { gamma, red, green, blue } => {
             [gamma, red, green, blue].into_iter().zip(values).for_each(|(target, value)| *target = *value);
         }
@@ -489,7 +490,7 @@ fn finish(view: &mut Gallery, action: Finish, window: &mut Window, cx: &mut Cont
                 ClipEffect::RoundCorner { .. } => "角丸めの半径は 0 から 250 px、ぼかしは 0 から 100% の数値で入力してください。",
                 ClipEffect::Blur { .. } | ClipEffect::GaussianBlur { .. } => "ぼかし量は 0 から 250 の数値で入力してください。",
                 ClipEffect::Opacity { .. } => "不透明度は 0 から 100% の数値で入力してください。",
-                ClipEffect::Outline { .. } => "縁取りの太さは 0–500 px、不透明度は 0–100% の数値で入力してください。",
+                ClipEffect::Outline { .. } => "縁取りの太さは 0–500 px、不透明度は 0–100%、X・Y は ±100000 px の数値で入力してください。",
                 ClipEffect::Shadow { .. } => "影の位置は ±100000 px、不透明度は 0–100%、ぼかしは 0–250 px で入力してください。",
                 ClipEffect::BitCrusher { .. } => "強さは 0–100%、ビット深度は 1–32 の整数で入力してください。",
                 ClipEffect::Distortion { .. } => "強さは 0–100%、入力・出力ゲインは -60 から 60 dB で入力してください。",
@@ -534,6 +535,16 @@ fn row_action(view: &mut Gallery, action: RowAction, window: &mut Window, cx: &m
     match action {
         RowAction::Add(effect) => edit.rows.push(make_row(effect, view.theme, edit.frame, window, cx)),
         RowAction::Toggle(i) => edit.rows[i].enabled = !edit.rows[i].enabled,
+        RowAction::Duplicate(i) => {
+            let source = &edit.rows[i];
+            let effect = source.effect.clone().with_options(source.enabled, source.remark.clone());
+            let values = source.values.iter().map(|(field, _)| field.read(cx).text().to_owned()).collect::<Vec<_>>();
+            let duplicate = make_row(effect, view.theme, edit.frame, window, cx);
+            for ((field, _), value) in duplicate.values.iter().zip(values) {
+                field.update(cx, |field, cx| field.set_text(value, cx));
+            }
+            edit.rows.insert(i + 1, duplicate);
+        }
         RowAction::Remove(i) => { edit.rows.remove(i); }
         RowAction::Swap(i, j) => edit.rows.swap(i, j),
 
@@ -617,7 +628,7 @@ const VISUAL_EFFECTS: &[(&str, ClipEffect)] = &[
         ("彩度を追加", ClipEffect::Saturation { amount: 0.0 }),
         ("ガンマ補正を追加", ClipEffect::Gamma { gamma: 1.0, red: 1.0, green: 1.0, blue: 1.0 }),
         ("色味調整を追加", ClipEffect::Tint { color_argb: 0xffff_ffff }),
-        ("縁取りを追加", ClipEffect::Outline { color_argb: u32::MAX, thickness: 3., opacity: 100., outline_only: false }),
+        ("縁取りを追加", ClipEffect::Outline { color_argb: u32::MAX, thickness: 3., opacity: 100., x: 0., y: 0., outline_only: false }),
         ("影を追加", ClipEffect::Shadow { color_argb: u32::MAX, x: 0., y: 0., opacity: 50., blur: 3. }),
         ("発光を追加", ClipEffect::Bloom { strength: 100., threshold: 50., blur: 50., fixed_size: false, colorize: false, color_argb: u32::MAX }),
         ("ぼかし（ガウス）を追加", ClipEffect::GaussianBlur { blur: 10.0, hard_border: false }),
@@ -631,6 +642,10 @@ const VISUAL_EFFECTS: &[(&str, ClipEffect)] = &[
         ("クリッピング（切り抜き）を追加", ClipEffect::Crop { left: 0., right: 0., top: 0., bottom: 0., center: true }),
         ("プレビュー時にのみ表示を追加", ClipEffect::PreviewOnly { playing: true, paused: false }),
 ];
+
+pub(super) fn builtin_effects() -> impl Iterator<Item = &'static ClipEffect> {
+    VISUAL_EFFECTS.iter().chain(AUDIO_EFFECTS).map(|(_, effect)| effect)
+}
 
 pub(super) fn effect_named(name: &str, audio: bool) -> Option<ClipEffect> {
     let choices = if audio { AUDIO_EFFECTS } else { VISUAL_EFFECTS };
@@ -921,6 +936,12 @@ fn mesh_controls(clip_id: u64, index: usize, size: [usize; 2], point: usize, pal
 fn audio_effects(effects: &[ClipEffect]) -> impl Iterator<Item = &ClipEffect> {
     effects.iter().filter_map(ClipEffect::active).filter(|effect| effect.is_audio())
 }
+fn set_effects_enabled(effects: &mut [ClipEffect], audio: bool, enabled: bool) {
+    for effect in effects.iter_mut().filter(|effect| effect.is_audio() == audio && effect.enabled() != enabled) {
+        *effect = effect.configured().clone().with_options(enabled, effect.remark().to_owned());
+    }
+}
+
 
 fn apply_effect_list(view: &mut Gallery, clip_id: u64, effects: Vec<ClipEffect>, cx: &mut Context<Gallery>) {
     let Some((_, clip)) = selected_clip_in_project(view).filter(|(_, clip)| clip.id == clip_id) else { return };
@@ -949,6 +970,13 @@ fn swap_effect(effects: &mut [ClipEffect], index: usize, up: bool) {
     if let Some(other) = other {
         effects.swap(index, other);
     }
+}
+
+fn set_stack_enabled(view: &mut Gallery, clip_id: u64, audio: bool, enabled: bool, cx: &mut Context<Gallery>) {
+    let Some((_, clip)) = selected_clip_in_project(view).filter(|(_, clip)| clip.id == clip_id) else { return };
+    let mut effects = clip.effect_stack(view.transition_effect_side).clone();
+    set_effects_enabled(&mut effects, audio, enabled);
+    apply_effect_list(view, clip_id, effects, cx);
 }
 
 fn list_action(view: &mut Gallery, clip_id: u64, index: usize, row: usize, action: ListAction, cx: &mut Context<Gallery>) {
@@ -1007,6 +1035,28 @@ mod tests {
         assert_eq!(project.tracks[0].clips[0].effects, [audio]);
         history.undo(&mut project).unwrap();
         assert!(project.tracks[0].clips[0].voice_face.is_none());
+    }
+
+    #[test]
+    fn bulk_enable_preserves_effect_settings_and_other_categories() {
+        let keyframes = vec![
+            Keyframe { frame: 0, value: 1., interpolation: InterpolationMode::Linear },
+            Keyframe { frame: 10, value: 9., interpolation: InterpolationMode::Linear },
+        ];
+        let mut visual = ClipEffect::GaussianBlur { blur: 3., hard_border: true };
+        visual.set_channel(0, keyframes.clone());
+        let visual = visual.with_options(false, "soft".into());
+        let audio = ClipEffect::Gain { db: 4. }.with_options(false, "audio".into());
+        let mut effects = vec![visual.clone(), audio.clone()];
+        set_effects_enabled(&mut effects, false, true);
+        assert_eq!(effects[0], visual.configured().clone().with_options(true, "soft".into()));
+        assert_eq!(effects[1], audio);
+        set_effects_enabled(&mut effects, true, true);
+        assert_eq!(effects[1], audio.configured().clone().with_options(true, "audio".into()));
+        set_effects_enabled(&mut effects, false, false);
+        assert_eq!(effects[0], visual);
+        assert_eq!(effects[0].channel(0), keyframes);
+        assert!(effects[1].enabled());
     }
 
     #[test]
@@ -1522,7 +1572,7 @@ fn slider_range(effect: &ClipEffect, parameter: usize) -> Option<(f32, f32, usiz
             let p = data.param(i)?;
             Some((p.slider.0, p.slider.1, if p.slider.1-p.slider.0 <= 10. { 3 } else { 2 }, ""))
         }
-        (ClipEffect::Shadow { .. }, 0 | 1) => Some((-100_000., 100_000., 1, " px")),
+        (ClipEffect::Outline { .. }, 2 | 3) | (ClipEffect::Shadow { .. }, 0 | 1) => Some((-100_000., 100_000., 1, " px")),
         (ClipEffect::Skew { .. }, 0 | 1) => Some((-90., 90., 1, "°")),
         (ClipEffect::Skew { .. }, 2 | 3) => Some((-500., 500., 1, " px")),
         (ClipEffect::Crop { .. }, _) => Some((0., 500., 1, " px")),
@@ -1672,6 +1722,13 @@ pub(super) fn property(view: &Gallery, clip: &Clip, audio: bool, palette: Palett
         .child(div().relative().h(px(182.)).flex_shrink_0().flex().mx(px(INSPECTOR_PADDING))
             .child(measure)
             .child(list).child(toolbar))
+        .when(count > 0, |panel| panel.child(div().flex().justify_end().gap(px(4.)).mx(px(INSPECTOR_PADDING))
+            .child(file_button("すべて有効", "enable-all-effects", palette, cx.listener(move |view, _, _, cx| {
+                set_stack_enabled(view, clip_id, audio, true, cx);
+            })))
+            .child(file_button("すべて無効", "disable-all-effects", palette, cx.listener(move |view, _, _, cx| {
+                set_stack_enabled(view, clip_id, audio, false, cx);
+            })))))
         .when_some(current, |panel, (index, effect)| {
             let item = effect;
             let effect = item.base();
@@ -1869,7 +1926,7 @@ fn field_labels(effect: &ClipEffect) -> &'static [(&'static str, &'static str)] 
         ClipEffect::Bloom { .. } => &[("色", "#RRGGBB / #AARRGGBB"), ("強度", "0–100000%"), ("閾値", "0–100%"), ("ぼかし", "0–250 px")],
         ClipEffect::Shadow { .. } => &[("色", "#RRGGBB / #AARRGGBB"), ("X", "±100000 px"), ("Y", "±100000 px"),
             ("不透明度", "0–100%"), ("ぼかし", "0–250 px")],
-        ClipEffect::Outline { .. } => &[("色", "#RRGGBB / #AARRGGBB"), ("太さ", "0–500 px"), ("不透明度", "0–100%")],
+        ClipEffect::Outline { .. } => &[("色", "#RRGGBB / #AARRGGBB"), ("太さ", "0–500 px"), ("不透明度", "0–100%"), ("X", "±100000 px"), ("Y", "±100000 px")],
                     ClipEffect::LowPass { .. } | ClipEffect::HighPass { .. }
                     | ClipEffect::BandPass { .. } | ClipEffect::Notch { .. } => &[("周波数", "0 < Hz < 24000"), ("Q", "0.001–1000")],
                     ClipEffect::Peak { .. } | ClipEffect::LowShelf { .. } | ClipEffect::HighShelf { .. } => &[
@@ -1938,6 +1995,7 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                     .child(div().flex().items_center().gap(px(4.))
                         .child(div().flex_1().child(label(&row.effect)))
                         .child(action_button(if row.enabled { "無効化" } else { "有効化" }, "toggle-row", palette, cx, RowAction::Toggle(index), true))
+                        .child(action_button("複製", "duplicate-row", palette, cx, RowAction::Duplicate(index), true))
                         .child(action_button("↑", "up-row", palette, cx, RowAction::Swap(index, index.saturating_sub(1)), index > 0))
                         .child(action_button("↓", "down-row", palette, cx, RowAction::Swap(index, index + 1), index + 1 < edit.rows.len()))
                         .child(action_button("削除", "remove-row", palette, cx, RowAction::Remove(index), true)))

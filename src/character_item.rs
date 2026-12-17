@@ -25,7 +25,7 @@ pub(super) fn create(
     }
     if item.source.is_none() {
         let dir = profile.portrait().ok_or_else(|| format!("{character} のキャラクター設定で立ち絵フォルダーを指定してください。"))?;
-        item.source = Some(Path::new(dir).join("closed.png").to_string_lossy().into_owned());
+        item.source = Some(crate::lipsync::pose_path(Path::new(dir), "closed.png").to_string_lossy().into_owned());
     }
     if let Some(path) = &item.source && !Path::new(path).is_file() {
         return Err(format!("立ち絵画像が見つかりません: {path}"));

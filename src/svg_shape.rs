@@ -202,7 +202,7 @@ fn path_data(data: &str) -> Result<tiny_skia::Path, String> {
         let c = (-(command) as i32) as u8 as char;
         let relative = c.is_ascii_lowercase();
         let upper = c.to_ascii_uppercase();
-        let n = match upper { 'M' | 'L' | 'T' => 2, 'H' | 'V' => 1, 'C' => 6, 'S' | 'Q' => 4, 'Z' => 0, _ => return Err(format!("SVG path command {upper} is unsupported")) };
+        let n = match upper { 'M' | 'L' | 'T' => 2, 'H' | 'V' => 1, 'C' => 6, 'S' | 'Q' => 4, 'A' => 7, 'Z' => 0, _ => return Err(format!("SVG path command {upper} is unsupported")) };
         if upper == 'Z' { builder.close(); point = start; command = 0.; continue; }
         let values = take(&tokens, &mut i, n)?;
         let xy = |x: f32, y: f32| if relative { (point.0 + x, point.1 + y) } else { (x, y) };
@@ -212,6 +212,69 @@ fn path_data(data: &str) -> Result<tiny_skia::Path, String> {
             'H' => { point = if relative { (point.0 + values[0], point.1) } else { (values[0], point.1) }; builder.line_to(point.0, point.1); }
             'V' => { point = if relative { (point.0, point.1 + values[0]) } else { (point.0, values[0]) }; builder.line_to(point.0, point.1); }
             'C' => { let a = xy(values[0], values[1]); let b = xy(values[2], values[3]); point = xy(values[4], values[5]); builder.cubic_to(a.0, a.1, b.0, b.1, point.0, point.1); }
+            'A' => {
+                let end = xy(values[5], values[6]);
+                if values[3] != 0. && values[3] != 1. || values[4] != 0. && values[4] != 1. {
+                    return Err("SVG arc flags must be 0 or 1".into());
+                }
+                let (mut rx, mut ry) = (values[0].abs() as f64, values[1].abs() as f64);
+                if point != end {
+                    if rx == 0. || ry == 0. {
+                        builder.line_to(end.0, end.1);
+                    } else {
+                        let phi = (values[2] as f64).to_radians();
+                        let (sin_phi, cos_phi) = phi.sin_cos();
+                        let (x0, y0) = (point.0 as f64, point.1 as f64);
+                        let (x, y) = (end.0 as f64, end.1 as f64);
+                        let dx = (x0 - x) / 2.;
+                        let dy = (y0 - y) / 2.;
+                        let x1 = cos_phi * dx + sin_phi * dy;
+                        let y1 = -sin_phi * dx + cos_phi * dy;
+                        let radii_scale = (x1 * x1 / (rx * rx) + y1 * y1 / (ry * ry)).sqrt().max(1.);
+                        rx *= radii_scale;
+                        ry *= radii_scale;
+                        let denominator = rx * rx * y1 * y1 + ry * ry * x1 * x1;
+                        let numerator = (rx * rx * ry * ry - denominator).max(0.);
+                        let sign = if values[3] == values[4] { -1. } else { 1. };
+                        let factor = sign * (numerator / denominator).sqrt();
+                        let cx1 = factor * rx * y1 / ry;
+                        let cy1 = factor * -ry * x1 / rx;
+                        let cx = cos_phi * cx1 - sin_phi * cy1 + (x0 + x) / 2.;
+                        let cy = sin_phi * cx1 + cos_phi * cy1 + (y0 + y) / 2.;
+                        let ux = (x1 - cx1) / rx;
+                        let uy = (y1 - cy1) / ry;
+                        let vx = (-x1 - cx1) / rx;
+                        let vy = (-y1 - cy1) / ry;
+                        let start_angle = uy.atan2(ux);
+                        let mut sweep_angle = (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
+                        if values[4] == 0. && sweep_angle > 0. { sweep_angle -= 2. * std::f64::consts::PI; }
+                        if values[4] == 1. && sweep_angle < 0. { sweep_angle += 2. * std::f64::consts::PI; }
+                        let segments = (sweep_angle.abs() / (std::f64::consts::PI / 2.)).ceil() as usize;
+                        for segment in 0..segments {
+                            let angle0 = start_angle + sweep_angle * segment as f64 / segments as f64;
+                            let angle1 = start_angle + sweep_angle * (segment + 1) as f64 / segments as f64;
+                            let delta = angle1 - angle0;
+                            let k = 4. / 3. * (delta / 4.).tan();
+                            let (sin0, cos0) = angle0.sin_cos();
+                            let (sin1, cos1) = angle1.sin_cos();
+                            let p0 = if segment == 0 {
+                                (x0, y0)
+                            } else {
+                                (cx + cos_phi * rx * cos0 - sin_phi * ry * sin0, cy + sin_phi * rx * cos0 + cos_phi * ry * sin0)
+                            };
+                            let p3 = if segment + 1 == segments {
+                                (x, y)
+                            } else {
+                                (cx + cos_phi * rx * cos1 - sin_phi * ry * sin1, cy + sin_phi * rx * cos1 + cos_phi * ry * sin1)
+                            };
+                            let d0 = (-cos_phi * rx * sin0 - sin_phi * ry * cos0, -sin_phi * rx * sin0 + cos_phi * ry * cos0);
+                            let d1 = (-cos_phi * rx * sin1 - sin_phi * ry * cos1, -sin_phi * rx * sin1 + cos_phi * ry * cos1);
+                            builder.cubic_to((p0.0 + k * d0.0) as f32, (p0.1 + k * d0.1) as f32, (p3.0 - k * d1.0) as f32, (p3.1 - k * d1.1) as f32, p3.0 as f32, p3.1 as f32);
+                        }
+                    }
+                }
+                point = end;
+            }
             'Q' => { let a = xy(values[0], values[1]); point = xy(values[2], values[3]); builder.quad_to(a.0, a.1, point.0, point.1); }
             'S' => { let a = xy(values[0], values[1]); point = xy(values[2], values[3]); builder.quad_to(a.0, a.1, point.0, point.1); }
             _ => unreachable!(),
@@ -278,5 +341,12 @@ mod tests {
         let source = parameter_source(&item, "test").unwrap().unwrap();
         assert!(is_source(&source));
         assert!(render(&source).unwrap().data().iter().any(|a| *a != 0));
+    }
+
+    #[test]
+    fn parses_elliptical_arc_command() {
+        let path = path_data("M10 50A40 25 0 0 1 90 50").unwrap();
+        let bounds = path.compute_tight_bounds().unwrap();
+        assert!(bounds.width() > 79. && bounds.height() > 24.);
     }
 }

@@ -1,3 +1,5 @@
+pub(crate) mod mcp;
+
 use crate::document::ClipPlayback;
 use crate::document::{
     Clip, ClipAudio, ClipEcho, ClipEffect, ClipFade, ClipKind, DistortionMode, EditCommand, FadeEasing, FadeMode,
@@ -10,11 +12,13 @@ use std::collections::BTreeSet;
 
 const USAGE: &str = "Usage:
   svvm [PROJECT.json|PROJECT.ymmp]             Open the editor
+  svvm --mcp [WORKSPACE]                     Serve MCP tools over stdio (default: current directory)
+  svvm --mcp-gui WORKSPACE [PROJECT.json]    Open an MCP-controlled editor (project relative to workspace)
   svvm --inspect-ymmp INPUT.ymmp              Print a read-only compatibility report
   svvm --import-ymmp INPUT.ymmp OUTPUT.json   Convert supported items to native SVVM JSON
   svvm --set-ymmp-text INPUT.ymmp OUTPUT.ymmp SCENE ITEM TEXT
-  svvm --import-srt PROJECT SUBTITLES OUTPUT  Add .srt, .sub or .sbv subtitles on new text tracks
-  svvm --export-srt PROJECT OUTPUT           Export visible text as .srt, .sub or .sbv by extension
+  svvm --import-srt PROJECT SUBTITLES OUTPUT  Add .srt, .sub, .sbv or .vtt subtitles on new text tracks
+  svvm --export-srt PROJECT OUTPUT           Export visible text as .srt, .sub, .sbv or .vtt by extension
   svvm --export-mp4 PROJECT OUTPUT.mp4 [SCENE] [--frames FIRST LAST] [--subtitles] [--voice-subtitles [--no-speaker-names]] [--materials] [--voice-list]
   svvm --export-wav PROJECT OUTPUT.wav [SCENE] [--frames FIRST LAST]
   svvm --waveform AUDIO BUCKETS              Print normalized audio peaks as JSON
@@ -49,7 +53,7 @@ const USAGE: &str = "Usage:
   svvm --add-effect PROJECT OUTPUT CLIP gaussian-blur BLUR_PX HARD_BORDER
   svvm --add-effect PROJECT OUTPUT CLIP chroma-key COLOR TOLERANCE_PERCENT FEATHER INVERT
   svvm --add-effect PROJECT OUTPUT CLIP monocolorization COLOR STRENGTH_PERCENT KEEP_BRIGHTNESS
-  svvm --add-effect PROJECT OUTPUT CLIP outline COLOR THICKNESS_PX OPACITY_PERCENT [OUTLINE_ONLY]
+  svvm --add-effect PROJECT OUTPUT CLIP outline COLOR THICKNESS_PX OPACITY_PERCENT [OUTLINE_ONLY [X_PX Y_PX]]
   svvm --add-effect PROJECT OUTPUT CLIP monaural LR_RATIO_PERCENT
   svvm --add-effect PROJECT OUTPUT CLIP delay STRENGTH_PERCENT DELAY_MS FEEDBACK_PERCENT
   svvm --add-effect PROJECT OUTPUT CLIP audio-fade SECONDS VOLUME FADE_IN FADE_OUT EASING(linear|sine|quad|cubic|quart|quint|expo|circ|back|elastic|bounce|jump) MODE(in|out|in_out|out_in)
@@ -113,6 +117,8 @@ const USAGE: &str = "Usage:
 pub fn run(arguments: &[OsString]) -> Result<(), String> {
     match arguments {
         [flag] if flag == "--help" || flag == "-h" => print!("{USAGE}"),
+        [flag] if flag == "--mcp" => return mcp::run(Path::new(".")),
+        [flag, root] if flag == "--mcp" => return mcp::run(Path::new(root)),
         [flag, input] if flag == "--inspect-ymmp" => {
             let report = ymmp::inspect(Path::new(input))?;
             println!(
@@ -636,14 +642,18 @@ pub fn run(arguments: &[OsString]) -> Result<(), String> {
                     color_argb: argb(color)?, strength: real(strength, "monocolorization strength")?,
                     keep_brightness: flag(keep, "Keep brightness")?,
                 },
-                (Some("outline"), [color, thickness, opacity]) => ClipEffect::Outline {
-                    color_argb: argb(color)?, thickness: real(thickness, "outline thickness")?,
-                    opacity: real(opacity, "outline opacity")?, outline_only: false,
-                },
-                (Some("outline"), [color, thickness, opacity, only]) => ClipEffect::Outline {
-                    color_argb: argb(color)?, thickness: real(thickness, "outline thickness")?,
-                    opacity: real(opacity, "outline opacity")?, outline_only: flag(only, "Outline only")?,
-                },
+                (Some("outline"), [color, thickness, opacity, options @ ..]) => {
+                    let (outline_only, x, y) = match options {
+                        [] => (false, 0., 0.),
+                        [only] => (flag(only, "Outline only")?, 0., 0.),
+                        [only, x, y] => (flag(only, "Outline only")?, real(x, "outline X")?, real(y, "outline Y")?),
+                        _ => return Err("Expected [OUTLINE_ONLY [X_PX Y_PX]]".into()),
+                    };
+                    ClipEffect::Outline {
+                        color_argb: argb(color)?, thickness: real(thickness, "outline thickness")?,
+                        opacity: real(opacity, "outline opacity")?, outline_only, x, y,
+                    }
+                }
                 (Some("monaural"), [ratio]) => ClipEffect::Monaural { ratio: real(ratio, "left/right ratio")? },
                 (Some("delay"), [strength, delay, feedback]) => ClipEffect::Delay {
                     strength: real(strength, "delay strength")?, delay_ms: real(delay, "delay time")?,

@@ -12,7 +12,7 @@ pub struct Cue {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Format { Srt, Sub, Sbv }
+enum Format { Srt, Sub, Sbv, WebVtt }
 
 impl Format {
     fn for_path(path: &Path) -> Option<Self> {
@@ -20,6 +20,7 @@ impl Format {
         if extension.eq_ignore_ascii_case("srt") { Some(Self::Srt) }
         else if extension.eq_ignore_ascii_case("sub") { Some(Self::Sub) }
         else if extension.eq_ignore_ascii_case("sbv") { Some(Self::Sbv) }
+        else if extension.eq_ignore_ascii_case("vtt") { Some(Self::WebVtt) }
         else { None }
     }
 }
@@ -50,12 +51,28 @@ fn parse<T>(path: &Path, cue: impl Fn(u64, u64, String) -> Option<T>) -> Result<
     let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
     let mut cues = Vec::new();
     let mut lines = content.lines().peekable();
+    if format == Format::WebVtt {
+        if !lines.next().is_some_and(|line| line.split([' ', '\t']).next() == Some("WEBVTT") && !line.contains("-->")) {
+            return Err(format!("{}: expected WEBVTT header", path.display()));
+        }
+    }
     let mut cue_number = 0usize;
     while let Some(line) = lines.next() {
         if line.trim().is_empty() { continue; }
+        if format == Format::WebVtt && line.split([' ', '\t']).next() == Some("NOTE") {
+            for line in lines.by_ref() { if line.trim().is_empty() { break; } }
+            continue;
+        }
         cue_number += 1;
         let context = format!("{}: cue {cue_number}", path.display());
-        let timestamp = if format != Format::Srt || line.contains("-->") {
+        let timestamp = if format == Format::WebVtt && !line.contains("-->") {
+            let id = line;
+            let timestamp = lines.next().ok_or_else(|| format!("{context}: cue ID {id:?} has no timestamp"))?;
+            if timestamp.trim().is_empty() || !timestamp.contains("-->") {
+                return Err(format!("{context}: expected timestamp after cue ID {id:?}"));
+            }
+            timestamp
+        } else if format != Format::Srt || line.contains("-->") {
             line
         } else {
             if line.trim().parse::<u64>().is_err() {
@@ -63,11 +80,23 @@ fn parse<T>(path: &Path, cue: impl Fn(u64, u64, String) -> Option<T>) -> Result<
             }
             lines.next().ok_or_else(|| format!("{context}: missing timestamp"))?
         };
-        let separator = if format == Format::Srt { "-->" } else { "," };
+        let separator = if matches!(format, Format::Srt | Format::WebVtt) { "-->" } else { "," };
         let (start, end) = timestamp.split_once(separator)
             .ok_or_else(|| format!("{context}: malformed timestamp line {timestamp:?}"))?;
-        let start = parse_timestamp(start.trim(), format).ok_or_else(|| format!("{context}: invalid start timestamp"))?;
-        let end = parse_timestamp(end.trim(), format).ok_or_else(|| format!("{context}: invalid end timestamp"))?;
+        let start = start.trim();
+        let end = if format == Format::WebVtt {
+            let mut fields = end.trim().split(char::is_whitespace);
+            let end = fields.next().unwrap_or_default();
+            validate_webvtt_settings(fields).map_err(|error| format!("{context}: {error}"))?;
+            end
+        } else {
+            end.trim()
+        };
+        if format == Format::WebVtt && start.contains(char::is_whitespace) {
+            return Err(format!("{context}: WebVTT cue settings are unsupported"));
+        }
+        let start = parse_timestamp(start, format).ok_or_else(|| format!("{context}: invalid start timestamp"))?;
+        let end = parse_timestamp(end, format).ok_or_else(|| format!("{context}: invalid end timestamp"))?;
         if end <= start { return Err(format!("{context}: end timestamp must follow start")); }
         let mut text = Vec::new();
         while let Some(next) = lines.peek() {
@@ -75,7 +104,9 @@ fn parse<T>(path: &Path, cue: impl Fn(u64, u64, String) -> Option<T>) -> Result<
             text.push(lines.next().unwrap());
         }
         if text.is_empty() { return Err(format!("{context}: cue has no text")); }
-        cues.push(cue(start, end, text.join("\n")).ok_or_else(|| format!("{context}: frame overflow"))?);
+        let text = text.join("\n");
+        let text = if format == Format::WebVtt { decode_webvtt_text(&text).map_err(|error| format!("{context}: {error}"))? } else { text };
+        cues.push(cue(start, end, text).ok_or_else(|| format!("{context}: frame overflow"))?);
     }
     Ok(cues)
 }
@@ -87,18 +118,22 @@ fn parse_timestamp(s: &str, format: Format) -> Option<u64> {
     fn number(s: &str) -> Option<u64> {
         s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok())?
     }
-    let mut parts = s.split(':');
-    let hours = parts.next()?;
+    let (clock, seconds) = s.rsplit_once(':')?;
+    let (hours, minutes) = match clock.split_once(':') {
+        Some(pair) => pair,
+        None if format == Format::WebVtt => ("00", clock),
+        None => return None,
+    };
+    if format == Format::WebVtt && (hours.len() < 2 || minutes.len() != 2 || seconds.len() != 6) { return None; }
     let h = if let Some((days, hours)) = hours.split_once('.') {
         let hours = number(hours)?;
-        if format == Format::Srt || hours >= 24 { return None; }
+        if matches!(format, Format::Srt | Format::WebVtt) || hours >= 24 { return None; }
         number(days)?.checked_mul(24)?.checked_add(hours)?
     } else { number(hours)? };
-    let m = number(parts.next()?)?;
-    let seconds = parts.next()?;
-    if parts.next().is_some() || m >= 60 { return None; }
-    let (seconds, fraction) = if format == Format::Srt {
-        let (seconds, millis) = seconds.split_once(',')?;
+    let m = number(minutes)?;
+    if m >= 60 { return None; }
+    let (seconds, fraction) = if matches!(format, Format::Srt | Format::WebVtt) {
+        let (seconds, millis) = seconds.split_once(if format == Format::Srt { ',' } else { '.' })?;
         if millis.len() != 3 { return None; }
         (seconds, number(millis)? * 10_000)
     } else if let Some((seconds, digits)) = seconds.split_once('.') {
@@ -126,6 +161,7 @@ fn frame_timestamp(frame: u64, fps_num: u32, fps_den: u32, format: Format) -> Op
     Some(match format {
         Format::Srt => format!("{hours:02}:{m:02}:{s:02},{:03}", fraction / 10_000),
         Format::Sbv => format!("{hours}:{m:02}:{s:02}.{:03}", fraction / 10_000),
+        Format::WebVtt => format!("{hours:02}:{m:02}:{s:02}.{:03}", fraction / 10_000),
         Format::Sub => {
             if ticks > i64::MAX as u64 { return None; }
             crate::voice_list::timeline_time(frame, fps_num, fps_den)
@@ -245,7 +281,7 @@ impl Export {
         if range.is_some_and(|range| range.start >= range.end) {
             return Err("export range must be non-empty".into());
         }
-        let mut content = String::new();
+        let mut content = if format == Format::WebVtt { String::from("WEBVTT\n\n") } else { String::new() };
         let mut index = 0;
         for cue in &self.cues {
             if range.is_some_and(|range| !range.intersects(cue.start_frame, cue.duration_frames)) {
@@ -277,7 +313,10 @@ impl Export {
             }
             index += 1;
             use std::fmt::Write;
-            if format == Format::Srt {
+            if format == Format::WebVtt {
+                let text = escape_webvtt_text(&text);
+                writeln!(content, "{start} --> {end}\n{text}\n").unwrap();
+            } else if format == Format::Srt {
                 writeln!(content, "{index}\n{start} --> {end}\n{text}\n").unwrap();
             } else {
                 writeln!(content, "{start},{end}\n{text}\n").unwrap();
@@ -302,6 +341,108 @@ impl Export {
         if result.is_err() { let _ = fs::remove_file(&temp); }
         result
     }
+}
+
+fn validate_webvtt_settings<'a>(settings: impl Iterator<Item = &'a str>) -> Result<(), &'static str> {
+    let mut seen = [false; 5];
+    for setting in settings {
+        let (name, value) = setting.split_once(':').ok_or("unsupported WebVTT cue settings")?;
+        let index = match name {
+            "line" => 0,
+            "position" => 1,
+            "size" => 2,
+            "align" => 3,
+            "vertical" => 4,
+            _ => return Err("unsupported WebVTT cue settings"),
+        };
+        if std::mem::replace(&mut seen[index], true) {
+            return Err("unsupported WebVTT cue settings");
+        }
+        let valid_percent = |value: &str| value.strip_suffix('%')
+            .and_then(|value| value.parse::<u8>().ok()).is_some_and(|value| value <= 100);
+        let valid_align = |value: &str| matches!(value, "start" | "center" | "end");
+        let valid_position_align = |value: &str| matches!(value, "line-left" | "center" | "line-right");
+        let valid = match name {
+            "line" => {
+                let (value, align) = value.split_once(',').map_or((value, None), |(value, align)| (value, Some(align)));
+                (value == "auto" || value.parse::<i32>().is_ok() || valid_percent(value))
+                    && align.is_none_or(valid_align)
+            }
+            "position" => {
+                let (value, align) = value.split_once(',').map_or((value, None), |(value, align)| (value, Some(align)));
+                valid_percent(value) && align.is_none_or(valid_position_align)
+            }
+            "size" => valid_percent(value),
+            "align" => matches!(value, "start" | "center" | "middle" | "end" | "left" | "right"),
+            "vertical" => matches!(value, "rl" | "lr"),
+            _ => false,
+        };
+        if !valid { return Err("unsupported WebVTT cue settings"); }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WebVttTag { Bold, Italic, Underline, Class, Voice, Language }
+
+fn escape_webvtt_text(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn decode_webvtt_text(text: &str) -> Result<String, &'static str> {
+    let mut decoded = String::with_capacity(text.len());
+    let mut stack = Vec::new();
+    let mut pos = 0;
+    while pos < text.len() {
+        match text.as_bytes()[pos] {
+            b'<' => {
+                let end = text[pos + 1..].find('>').ok_or("unterminated WebVTT markup")?;
+                let raw = &text[pos + 1..pos + 1 + end];
+                let closing = raw.strip_prefix('/');
+                let raw = closing.unwrap_or(raw).trim();
+                let (name, attributes) = raw.find(char::is_whitespace).map_or((raw, ""), |index| (&raw[..index], raw[index..].trim()));
+                let valid_classes = |classes: &str| !classes.is_empty() && classes.split('.')
+                    .all(|class| !class.is_empty() && class.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')));
+                let tag = match name {
+                    "b" if attributes.is_empty() => WebVttTag::Bold,
+                    "i" if attributes.is_empty() => WebVttTag::Italic,
+                    "u" if attributes.is_empty() => WebVttTag::Underline,
+                    "c" if attributes.is_empty() => WebVttTag::Class,
+                    name if name.strip_prefix("c.").is_some_and(valid_classes) && attributes.is_empty() => WebVttTag::Class,
+                    "v" if (closing.is_none() && !attributes.is_empty()) || (closing.is_some() && attributes.is_empty()) => WebVttTag::Voice,
+                    "lang" if (closing.is_none() && !attributes.is_empty()) || (closing.is_some() && attributes.is_empty()) => WebVttTag::Language,
+                    "br" if closing.is_none() && attributes.is_empty() => {
+                        decoded.push('\n');
+                        pos += end + 2;
+                        continue;
+                    }
+                    _ => return Err("WebVTT markup is unsupported"),
+                };
+                if closing.is_some() {
+                    if stack.pop() != Some(tag) { return Err("invalid WebVTT markup nesting"); }
+                } else {
+                    stack.push(tag);
+                }
+                pos += end + 2;
+            }
+            b'&' => {
+                let end = text[pos + 1..].find(';').ok_or("unsupported WebVTT entity")?;
+                let value = match &text[pos + 1..pos + 1 + end] {
+                    "amp" => '&', "lt" => '<', "gt" => '>', "lrm" => '\u{200e}',
+                    "rlm" => '\u{200f}', "nbsp" => '\u{00a0}',
+                    _ => return Err("unsupported WebVTT entity"),
+                };
+                decoded.push(value);
+                pos += end + 2;
+            }
+            _ => {
+                let next = text[pos..].char_indices().nth(1).map_or(text.len(), |(index, _)| pos + index);
+                decoded.push_str(&text[pos..next]);
+                pos = next;
+            }
+        }
+    }
+    if stack.is_empty() { Ok(decoded) } else { Err("unclosed WebVTT markup") }
 }
 
 /// Renders visible text clips as SubRip, optionally clipped and rebased to a frame range.
@@ -431,6 +572,43 @@ mod export_tests {
         write(&project(), &path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(),
             "1\n00:00:00,000 --> 00:00:00,500\nこんにちは\n世界\n\n2\n00:00:00,500 --> 00:00:01,001\n二行目\n\n");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn webvtt_roundtrips_text_and_rational_frame_timing() {
+        let mut p = project();
+        p.tracks[0].clips = vec![clip(2, "Fish & <chips>\n続き", 15, 15, ClipKind::Text)];
+        let path = std::env::temp_dir().join(format!("svvm-vtt-{}.vtt", std::process::id()));
+        Export::new(&p).write(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "WEBVTT\n\n00:00:00.500 --> 00:00:01.001\nFish &amp; &lt;chips&gt;\n続き\n\n");
+        assert_eq!(read(&path, 30000, 1001).unwrap(), [Cue {
+            text: "Fish & <chips>\n続き".into(), start_frame: 15, end_frame: 30,
+        }]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn webvtt_accepts_common_settings_and_inline_markup() {
+        let path = std::env::temp_dir().join(format!("svvm-vtt-markup-{}.vtt", std::process::id()));
+        fs::write(&path, "WEBVTT\n\n00:00.000 --> 00:01.000 align:start line:0 position:50% size:80%\n<b>bold</b><br><c.yellow>text</c>\n").unwrap();
+        assert_eq!(read(&path, 30, 1).unwrap(), [Cue {
+            text: "bold\ntext".into(), start_frame: 0, end_frame: 30,
+        }]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn webvtt_rejects_unsupported_settings_markup_and_entities() {
+        let path = std::env::temp_dir().join(format!("svvm-vtt-invalid-{}.vtt", std::process::id()));
+        for (body, expected) in [
+            ("00:00.000 --> 00:01.000 foo:bar\ntext\n", "cue settings"),
+            ("00:00.000 --> 00:01.000\n<ruby>text</ruby>\n", "markup"),
+            ("00:00.000 --> 00:01.000\n&unknown;text\n", "entity"),
+        ] {
+            fs::write(&path, format!("WEBVTT\n\n{body}")).unwrap();
+            assert!(read(&path, 30, 1).unwrap_err().contains(expected));
+        }
         fs::remove_file(path).unwrap();
     }
 

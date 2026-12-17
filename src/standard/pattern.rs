@@ -171,7 +171,11 @@ pub(super) fn decode(id: &str, fields: &mut Map<String, Value>) -> Result<(), St
     if matches!(id, "NoiseDisplacementMapEffect" | "NoiseColorShiftEffect") {
         if let Some(value) = fields.remove("Transform") {
             let Value::Object(mut transform) = value else { return Err(format!("{id}: Transform must be an object")) };
-            let ty = transform.remove("$type").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+            let ty = match transform.remove("$type") {
+                Some(Value::String(ty)) => ty,
+                None => return Err(format!("{id}: Transform.$type is missing")),
+                Some(value) => return Err(format!("{id}: Transform.$type must be text, got {value}")),
+            };
             let (mode, keys): (&str, &[&str]) = if ty.ends_with("DisplacementMapMoveTransform, YukkuriMovieMaker") {
                 ("Move", &["XScale", "YScale"])
             } else if ty.ends_with("DisplacementMapScaleTransform, YukkuriMovieMaker") {
@@ -179,21 +183,34 @@ pub(super) fn decode(id: &str, fields: &mut Map<String, Value>) -> Result<(), St
             } else if ty.ends_with("DisplacementMapRotateTransform, YukkuriMovieMaker") {
                 ("Rotate", &["Angle"])
             } else {
-                return Err(format!("{id}: unsupported Transform type"));
+                return Err(format!("{id}: unsupported Transform type {ty}"));
             };
+            let mode_index = match mode {
+                "Move" => 0.,
+                "Scale" => 1.,
+                _ => 2.,
+            };
+            if let Some(value) = fields.get("Mode") {
+                let matches = value.as_str() == Some(mode) || value.as_f64() == Some(mode_index);
+                if !matches {
+                    return Err(format!("{id}: Transform type {ty} does not match Mode {value}"));
+                }
+            }
             fields.entry("Mode").or_insert_with(|| json!(mode));
             for (index, key) in keys.iter().enumerate() {
                 if let Some(value) = transform.remove(*key) {
                     fields.insert(if index == 0 { "XScale" } else { "YScale" }.into(), value);
                 }
             }
-            for key in ["CenterX", "CenterY"] {
-                if let Some(value) = transform.remove(key) {
-                    fields.insert(key.into(), value);
+            if mode != "Move" {
+                for key in ["CenterX", "CenterY"] {
+                    if let Some(value) = transform.remove(key) {
+                        fields.insert(key.into(), value);
+                    }
                 }
             }
             if let Some(key) = transform.keys().next() {
-                return Err(format!("{id}: unsupported Transform field {key}"));
+                return Err(format!("{id}: Transform type {ty} has unsupported field {key}"));
             }
         }
     }
@@ -311,6 +328,41 @@ fn gradient_stops_keep_offsets_alpha_and_hard_edges() {
     let data = stop_text(&stops);
     assert_eq!(gradient_stops(&data, stops[0].1, stops[3].1).unwrap(), stops);
     assert!(read_stops(&json!([{"Offset":0.5,"Color":"#FFFFFF;bad"},{"Offset":1,"Color":"#FFFFFF"}])).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn displacement_transform_diagnostics_identify_unsupported_parts() {
+    let mut fields = Map::new();
+    fields.insert(
+        "Transform".into(),
+        json!({"$type":"YukkuriMovieMaker.Project.Effects.DisplacementMapSkewTransform, YukkuriMovieMaker"}),
+    );
+    assert_eq!(
+        decode("NoiseDisplacementMapEffect", &mut fields).unwrap_err(),
+        "NoiseDisplacementMapEffect: unsupported Transform type YukkuriMovieMaker.Project.Effects.DisplacementMapSkewTransform, YukkuriMovieMaker",
+    );
+
+    let mut fields = Map::new();
+    fields.insert("Transform".into(), json!({
+        "$type":"YukkuriMovieMaker.Project.Effects.DisplacementMapMoveTransform, YukkuriMovieMaker",
+        "CenterX": 10,
+    }));
+    assert_eq!(
+        decode("NoiseDisplacementMapEffect", &mut fields).unwrap_err(),
+        "NoiseDisplacementMapEffect: Transform type YukkuriMovieMaker.Project.Effects.DisplacementMapMoveTransform, YukkuriMovieMaker has unsupported field CenterX",
+    );
+
+    let mut fields = Map::new();
+    fields.insert("Mode".into(), json!("Scale"));
+    fields.insert(
+        "Transform".into(),
+        json!({"$type":"YukkuriMovieMaker.Project.Effects.DisplacementMapMoveTransform, YukkuriMovieMaker"}),
+    );
+    assert_eq!(
+        decode("NoiseDisplacementMapEffect", &mut fields).unwrap_err(),
+        "NoiseDisplacementMapEffect: Transform type YukkuriMovieMaker.Project.Effects.DisplacementMapMoveTransform, YukkuriMovieMaker does not match Mode \"Scale\"",
+    );
 }
 
 fn lab_delta_expr(kr: f32, kg: f32, kb: f32) -> String {

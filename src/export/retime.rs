@@ -10,6 +10,14 @@ pub(super) fn source_timestamp(position: f64, project: &Project, from_end: bool)
         if from_end { (timestamp - 0.000002).max(0.) } else { timestamp }
     })
 }
+pub(super) fn timeline_local_range(
+    start: u64,
+    duration: u64,
+    timeline: std::ops::Range<u64>,
+) -> std::ops::Range<u64> {
+    let local = |frame: u64| frame.saturating_sub(start).min(duration);
+    local(timeline.start)..local(timeline.end)
+}
 
 // Decode only the samples needed by the timeline, in bounded chunks; repeated and
 // reversed samples become ordinary lossless frames for the existing compositor.
@@ -17,6 +25,7 @@ pub(super) fn prepare(
     source: &Path,
     clip: &Clip,
     project: &Project,
+    timeline: std::ops::Range<u64>,
     assets: &Path,
     cancel: &AtomicBool,
     scene: Option<&crate::scene_render::SceneTiming>,
@@ -30,15 +39,17 @@ pub(super) fn prepare(
     let length = duration / frame_seconds;
     let map = crate::speed::Map::new(clip)?;
     let fps = format!("{}/{}", project.frame_rate_num, project.frame_rate_den);
-    let count = clip.duration_frames;
+    let range = timeline_local_range(clip.start_frame, clip.duration_frames, timeline);
     let mut concat = String::from("ffconcat version 1.0\n");
-    let mut first = 0;
-    while first < count {
+    let mut first = range.start;
+    while first < range.end {
         if cancel.load(Ordering::Relaxed) { return Err(EXPORT_CANCELLED.into()); }
-        let n = (count - first).min(16);
+        let n = (range.end - first).min(16);
         let mut command = Command::new("ffmpeg");
         command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-threads", "2", "-filter_complex_threads", "1"]);
         let mut filters = Vec::with_capacity(n as usize);
+        let mut inputs = std::collections::HashMap::<String, usize>::new();
+        let mut input_count = 0;
         let (source_length, source_frame_seconds, source_scale) = scene.map_or(
             (length, frame_seconds, 1.),
             |timing| (
@@ -58,8 +69,15 @@ pub(super) fn prepare(
                 let frame = if clip.playback.looped { frame % child.frames } else { frame };
                 if (frame as f64) < source_length {
                     let seek = (frame as f64 * source_frame_seconds * 1000.).round() / 1000.;
-                    command.args(["-threads", "1", "-ss"]).arg(format!("{seek:.12}")).arg("-i").arg(source);
-                    filters.push(format!("[{}:v]trim=end_frame=1,setpts=PTS-STARTPTS,format=rgba[{label}]", filters.len()));
+                    let key = format!("scene:{seek:.12}");
+                    let input = if let Some(&input) = inputs.get(&key) { input } else {
+                        let input = input_count;
+                        input_count += 1;
+                        inputs.insert(key, input);
+                        command.args(["-threads", "1", "-ss"]).arg(format!("{seek:.12}")).arg("-i").arg(source);
+                        input
+                    };
+                    filters.push(format!("[{input}:v]trim=end_frame=1,setpts=PTS-STARTPTS,format=rgba[{label}]"));
                     continue;
                 }
             }
@@ -67,17 +85,26 @@ pub(super) fn prepare(
                 // Sample the last presentation timestamp at or before the cursor.
                 // Accurate input seeking alone chooses the next frame instead.
                 let seek = (target - 2.).max(0.);
-                command.args(["-threads", "1", "-ss"]).arg(format!("{seek:.12}")).args(["-noaccurate_seek", "-i"]).arg(source);
+                let key = format!("media:{seek:.12}");
+                let input = if let Some(&input) = inputs.get(&key) { input } else {
+                    let input = input_count;
+                    input_count += 1;
+                    inputs.insert(key, input);
+                    command.args(["-threads", "1", "-ss"]).arg(format!("{seek:.12}")).args(["-noaccurate_seek", "-i"]).arg(source);
+                    input
+                };
                 let end = target - seek;
-                filters.push(format!("[{}:v]settb=AVTB,setpts=PTS-round({end:.9}/TB)-1,tpad=stop_mode=clone:stop=1,fps=fps={fps}:start_time=0:round=up,trim=end_frame=1,setpts=PTS-STARTPTS,format=rgba[{label}]", filters.len()));
+                filters.push(format!("[{input}:v]settb=AVTB,setpts=PTS-round({end:.9}/TB)-1,tpad=stop_mode=clone:stop=1,fps=fps={fps}:start_time=0:round=up,trim=end_frame=1,setpts=PTS-STARTPTS,format=rgba[{label}]"));
             } else {
+                let input = input_count;
+                input_count += 1;
                 command.args(["-f", "lavfi", "-i"])
                     .arg(format!("color=c=black@0:s={width}x{height}:r={fps}:d=1,format=rgba"));
-                filters.push(format!("[{}:v]trim=end_frame=1,setpts=PTS-STARTPTS[{label}]", filters.len()));
+                filters.push(format!("[{input}:v]trim=end_frame=1,setpts=PTS-STARTPTS[{label}]"));
             }
         }
-        let inputs = (0..n).map(|i| format!("[sample{i}]")).collect::<String>();
-        filters.push(format!("{inputs}concat=n={n}:v=1:a=0,settb={}/{},setpts=N[out]", project.frame_rate_den, project.frame_rate_num));
+        let samples = (0..n).map(|i| format!("[sample{i}]")).collect::<String>();
+        filters.push(format!("{samples}concat=n={n}:v=1:a=0,settb={}/{},setpts=N[out]", project.frame_rate_den, project.frame_rate_num));
         let chunk = format!("retime-{}-{first}.nut", clip.id);
         command.args(["-filter_complex", &filters.join(";")])
             .args(["-map", "[out]", "-an", "-c:v", "ffv1", "-pix_fmt", "bgra", "-r", &fps, "-threads", "2"]);
@@ -89,4 +116,17 @@ pub(super) fn prepare(
     fs::write(&path, concat).map_err(|error| format!("Could not write retimed video list: {error}"))?;
 
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timeline_local_range;
+
+    #[test]
+    fn timeline_range_maps_to_clip_local_frames() {
+        assert_eq!(timeline_local_range(100, 50, 120..140), 20..40);
+        assert_eq!(timeline_local_range(100, 50, 0..120), 0..20);
+        assert_eq!(timeline_local_range(100, 50, 160..180), 50..50);
+        assert_eq!(timeline_local_range(100, 50, 0..90), 0..0);
+    }
 }

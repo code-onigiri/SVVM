@@ -53,6 +53,7 @@ const OUTLINE: &str = "YukkuriMovieMaker.Project.Effects.OutlineEffect, YukkuriM
 const CHROMATIC_ABERRATION: &str = "YukkuriMovieMaker.Project.Effects.ChromaticAberrationEffect, YukkuriMovieMaker";
 const FILL_FOREGROUND: &str = "YukkuriMovieMaker.Project.Effects.FillForegroundEffect, YukkuriMovieMaker";
 const FILL_BACKGROUND: &str = "YukkuriMovieMaker.Project.Effects.FillBackgroundEffect, YukkuriMovieMaker";
+const COLOR_CORRECTION: &str = "YukkuriMovieMaker.Plugin.Community.Effect.Video.ColorCorrection.ColorCorrectionEffect, YukkuriMovieMaker.Plugin.Community";
 
 #[cfg(test)]
 pub(crate) fn decode(item: &Value, kind: ClipKind, label: &str) -> Result<Vec<ClipEffect>, String> {
@@ -198,7 +199,7 @@ fn decode_effect(effect: &Value, start: u64, duration: u64, fps: u32, markers: &
         POSTERIZE => 3,
         ROUND_CORNER => 2,
         LINEAR_TRANSFER => 8,
-        SHADOW => 4, BLOOM => 3, OUTLINE => 2, MOSAIC => 1,
+        SHADOW => 4, BLOOM => 3, OUTLINE => 4, MOSAIC => 1,
         SEPIA | SHARPEN => 2,
         EXPOSURE | MONOCOLORIZATION | CHROMA_KEY | BINARIZATION | CHROMATIC_ABERRATION => 1,
         FILL_FOREGROUND => 1,
@@ -208,7 +209,7 @@ fn decode_effect(effect: &Value, start: u64, duration: u64, fps: u32, markers: &
         VOLUME | DECIBEL_VOLUME | PAN => 1,
         _ => 0,
     };
-        let mut channels = vec![Vec::new(); channel_count];
+    let mut channels = vec![Vec::new(); channel_count];
     let mut channel = |index: usize, value: Option<&Value>, default, min, max| -> Result<f32, String> {
         let (base, keys) = crate::ymmp_animation::decode(value, markers, start, duration, fps, default)
             .map_err(|error| format!("animation: {error}"))?;
@@ -559,7 +560,7 @@ fn decode_effect(effect: &Value, start: u64, duration: u64, fps: u32, markers: &
         OUTLINE => {
             for (key, default) in [
                 ("Quality", 64.0), ("Blur", 0.0), ("Smoothness", 100.0),
-                ("X", 0.0), ("Y", 0.0), ("Rotation", 0.0), ("Zoom", 100.0),
+                ("Rotation", 0.0), ("Zoom", 100.0),
             ] {
                 if constant(effect.get(key), default).map_err(|error| format!("{key}: {error}"))? != default {
                     return Err(format!("{key}: nondefault settings are unsupported"));
@@ -572,6 +573,8 @@ fn decode_effect(effect: &Value, start: u64, duration: u64, fps: u32, markers: &
                 color_argb: effect_color(effect, "StrokeBrush", "StrokeColor")?,
                 thickness: channel(0, effect.get("StrokeThickness"), 3., 0., 500.)?,
                 opacity: channel(1, effect.get("Opacity"), 100., 0., 100.)?,
+                x: channel(2, effect.get("X"), 0., -100_000., 100_000.)?,
+                y: channel(3, effect.get("Y"), 0., -100_000., 100_000.)?,
                 outline_only: boolean("IsOutlineOnly", false)?,
             }
         },
@@ -715,6 +718,18 @@ pub(crate) fn encode_for_clip(
                 return Ok(value(base));
             }
             crate::ymmp_animation::encode(effect.channel(channel), base, start, duration, markers, fps, default)
+                .map_err(|error| format!("{label} VideoEffects[{index}] {name}: {error}"))?
+                .ok_or_else(|| format!("{label} VideoEffects[{index}] {name}: animation is not representable"))
+        };
+        let mapped_parameter = |channel: usize, base: f32, default: f32, name: &str, map: &dyn Fn(f32) -> f32|
+            -> Result<Value, String> {
+            if effect.channel(channel).is_empty() {
+                return Ok(value(map(base)));
+            }
+            let keys = effect.channel(channel).iter().map(|key| crate::document::Keyframe {
+                value: map(key.value), ..*key
+            }).collect::<Vec<_>>();
+            crate::ymmp_animation::encode(&keys, map(base), start, duration, markers, fps, default)
                 .map_err(|error| format!("{label} VideoEffects[{index}] {name}: {error}"))?
                 .ok_or_else(|| format!("{label} VideoEffects[{index}] {name}: animation is not representable"))
         };
@@ -938,19 +953,26 @@ pub(crate) fn encode_for_clip(
                 "$type":MONOCOLORIZATION, "Color":"#FFFFFFFF",
                 "Strength":value(100.), "KeepBrightness":true
             }),
-            ClipEffect::Saturation { amount } if amount <= 0.0 => json!({
-                "$type":MONOCOLORIZATION, "Color":"#FFFFFFFF",
-                "Strength":value(-100. * amount), "KeepBrightness":true
+            ClipEffect::Brightness { amount } => json!({
+                "$type":COLOR_CORRECTION,
+                "Lightness":mapped_parameter(0, amount, 100., "Lightness", &|value| 100. + 100. * value)?,
+                "Contrast":value(100.), "HueRotation":value(0.), "Brightness":value(100.), "Saturation":value(100.)
             }),
-            ClipEffect::Brightness { .. } | ClipEffect::Saturation { .. } =>
-                return Err(format!("{label} effect {index}: Brightness and Saturation have no supported YMM4 effect")),
-            ClipEffect::Outline { color_argb, thickness, opacity, outline_only } => json!({
+            ClipEffect::Saturation { amount } => json!({
+                "$type":COLOR_CORRECTION,
+                "Lightness":value(100.), "Contrast":value(100.), "HueRotation":value(0.),
+                "Brightness":value(100.),
+                "Saturation":mapped_parameter(0, amount, 100., "Saturation", &|value| 100. + 100. * value)?
+            }),
+            ClipEffect::Outline { color_argb, thickness, opacity, x, y, outline_only } => json!({
                 "$type":OUTLINE,
                 "StrokeThickness":parameter(0, thickness, 3., "StrokeThickness")?,
                 "Opacity":parameter(1, opacity, 100., "Opacity")?,
+                "X":parameter(2, x, 0., "X")?,
+                "Y":parameter(3, y, 0., "Y")?,
                 "StrokeBrush":solid_brush(color_argb), "IsOutlineOnly":outline_only,
                 "Quality":value(64.), "Blur":value(0.), "Smoothness":value(100.),
-                "X":value(0.), "Y":value(0.), "Rotation":value(0.), "Zoom":value(100.),
+                "Rotation":value(0.), "Zoom":value(100.),
                 "IsAngular":false
             }),
             _ => return Err(format!("{label} effect {index}: unsupported effect for YMMP export")),
@@ -1094,21 +1116,23 @@ mod tests {
     #[test]
     fn outline_round_trips_static_brush_values_and_rejects_unsupported_parameters() {
         let defaults = [ClipEffect::Outline {
-            color_argb: u32::MAX, thickness: 3., opacity: 100., outline_only: false,
+            color_argb: u32::MAX, thickness: 3., opacity: 100., x: 0., y: 0., outline_only: false,
         }];
         assert_eq!(decode(&json!({"VideoEffects":[{"$type":OUTLINE}]}),
             ClipKind::Image, "image").unwrap(), defaults);
 
         let effects = [ClipEffect::Outline {
-            color_argb: 0x8044_5566, thickness: 3.5, opacity: 75., outline_only: true,
+            color_argb: 0x8044_5566, thickness: 3.5, opacity: 75., x: -12., y: 25., outline_only: true,
         }.with_options(false, "outlined".into())];
         let (_, video) = encode(&effects, "image").unwrap();
         assert_eq!(video[0]["StrokeThickness"]["Values"][0]["Value"], 3.5);
         assert_eq!(video[0]["Opacity"]["Values"][0]["Value"], 75.);
+        assert_eq!(video[0]["X"]["Values"][0]["Value"], -12.);
+        assert_eq!(video[0]["Y"]["Values"][0]["Value"], 25.);
         assert_eq!(video[0]["StrokeBrush"], solid_brush(0x8044_5566));
         for (key, expected) in [
             ("Quality", 64.), ("Blur", 0.), ("Smoothness", 100.),
-            ("X", 0.), ("Y", 0.), ("Rotation", 0.), ("Zoom", 100.),
+            ("Rotation", 0.), ("Zoom", 100.),
         ] {
             assert_eq!(video[0][key]["Values"][0]["Value"], expected);
         }
@@ -1124,8 +1148,8 @@ mod tests {
             json!({"$type":OUTLINE,"Quality":{"Values":[{"Value":32}]}}),
             json!({"$type":OUTLINE,"Blur":{"Values":[{"Value":1}]}}),
             json!({"$type":OUTLINE,"Smoothness":{"Values":[{"Value":99}]}}),
-            json!({"$type":OUTLINE,"X":{"Values":[{"Value":1}]}}),
-            json!({"$type":OUTLINE,"Y":{"Values":[{"Value":1}]}}),
+            json!({"$type":OUTLINE,"X":{"Values":[{"Value":100001}]}}),
+            json!({"$type":OUTLINE,"Y":{"Values":[{"Value":-100001}]}}),
             json!({"$type":OUTLINE,"Rotation":{"Values":[{"Value":1}]}}),
             json!({"$type":OUTLINE,"Zoom":{"Values":[{"Value":99}]}}),
             json!({"$type":OUTLINE,"IsAngular":true}),
@@ -1979,7 +2003,8 @@ mod tests {
              "IsEnabled":false,"Remark":"shadow"},
             {"$type":BLOOM,"Strength":animated([20.,40.,60.]),"Threshold":{"Values":[{"Value":75}]},
              "Blur":animated([10.,20.,30.]),"IsFixedSizeEnabled":true},
-            {"$type":OUTLINE,"StrokeThickness":animated([1.,3.,5.]),"Opacity":animated([30.,60.,90.])},
+            {"$type":OUTLINE,"StrokeThickness":animated([1.,3.,5.]),"Opacity":animated([30.,60.,90.]),
+             "X":animated([-12.,0.,12.]),"Y":animated([5.,0.,-5.])},
             {"$type":MOSAIC,"MosaicParameter":{"$type":RECTANGLE_MOSAIC,"Size":animated([2.,8.,16.])}},
             {"$type":EXPOSURE,"Value":animated([-20.,0.,20.])},
             {"$type":MONOCOLORIZATION,"Strength":animated([10.,50.,90.])},
@@ -1996,8 +2021,10 @@ mod tests {
         assert_eq!(effects[0].channel(3).len(), 0);
         assert_eq!(effects[2].channel(0).len(), 3);
         assert_eq!(effects[2].channel(1).len(), 3);
+        assert_eq!(effects[2].channel(2).len(), 3);
+        assert_eq!(effects[2].channel(3).len(), 3);
         assert_eq!(effects[2].base(), &ClipEffect::Outline {
-            color_argb: u32::MAX, thickness: 1., opacity: 30., outline_only: false,
+            color_argb: u32::MAX, thickness: 1., opacity: 30., x: -12., y: 5., outline_only: false,
         });
 
         let (audio, video) = encode_for_clip(&effects, "image", 20, 10, &[5], 30).unwrap();
@@ -2009,6 +2036,8 @@ mod tests {
         assert_eq!(video[1]["Threshold"]["Values"][0]["Value"], 75.);
         assert_eq!(video[2]["StrokeThickness"]["Values"][1]["Value"], 3.);
         assert_eq!(video[2]["Opacity"]["Values"][1]["Value"], 60.);
+        assert_eq!(video[2]["X"]["Values"][1]["Value"], 0.);
+        assert_eq!(video[2]["Y"]["Values"][1]["Value"], 0.);
         assert_eq!(video[3]["MosaicParameter"]["Size"]["Values"][1]["Value"], 8.);
         assert_eq!(video[4]["Value"]["Values"][1]["Value"], 0.);
         assert_eq!(video[5]["Strength"]["Values"][1]["Value"], 50.);
@@ -2026,13 +2055,26 @@ mod tests {
                 "image", 20, 10, 30, &[5]).is_err());
         }
 
-        let unsupported = [
-            ClipEffect::Brightness { amount: 1. }.with_options(true, String::new()),
-            ClipEffect::Saturation { amount: 1. },
+        let effects = [
+            ClipEffect::Brightness { amount: 0.25 },
+            ClipEffect::Saturation { amount: -0.5 },
+            ClipEffect::Animated {
+                effect: Box::new(ClipEffect::Brightness { amount: 0. }),
+                channels: vec![vec![
+                    crate::document::Keyframe { frame: 0, value: -0.5, interpolation: crate::document::InterpolationMode::Linear },
+                    crate::document::Keyframe { frame: 1, value: 0.5, interpolation: crate::document::InterpolationMode::Linear },
+                ]],
+            },
         ];
-        for effect in unsupported {
-            assert!(encode(std::slice::from_ref(&effect), "image").unwrap_err().contains("no supported YMM4 effect"));
-        }
+        let (_, video) = encode(&effects, "image").unwrap();
+        assert!(video.iter().all(|effect| effect["$type"] == COLOR_CORRECTION));
+        assert_eq!(video[0]["Lightness"]["Values"][0]["Value"], 125.);
+        assert_eq!(video[1]["Saturation"]["Values"][0]["Value"], 50.);
+        assert_eq!(video[2]["Lightness"]["Values"][0]["Value"], 50.);
+        assert_eq!(video[2]["Lightness"]["Values"][1]["Value"], 150.);
+        let round_trip = decode(&json!({"VideoEffects":video}), ClipKind::Image, "image").unwrap();
+        let (_, encoded) = encode(&round_trip, "image").unwrap();
+        assert_eq!(encoded, video);
     }
 
     #[test]

@@ -55,7 +55,7 @@ impl Edit {
 enum Finish { Apply, Cancel }
 
 #[derive(Clone)]
-enum RowAction { Add, Remove(usize) }
+enum RowAction { Add, Duplicate(usize), Remove(usize) }
 
 pub(super) fn open(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
     open_kind(view, Kind::Character, None, window, cx);
@@ -311,7 +311,7 @@ fn choose_folder(view: &mut Gallery, field: Entity<TextInput>, window: &mut Wind
             Ok(Ok(Some(mut paths))) => cx.background_executor().spawn(async move {
                 let Some(path) = paths.pop() else { return Ok(None) };
                 crate::lipsync::Images::from_directory(&path, fps.0, fps.1)
-                    .map_err(|_| "立ち絵を読み込めません。closed.png・open.png と、まばたき用画像の組を確認してください。")?;
+                    .map_err(|_| "立ち絵を読み込めません。closed・open とまばたき画像の組（png / apng / gif）を確認してください。")?;
                 path.into_os_string().into_string().map(Some).map_err(|_| "フォルダー名がUTF-8ではありません。")
             }).await,
             Ok(Ok(None)) => Ok(None),
@@ -347,7 +347,7 @@ fn import_zundamon(view: &mut Gallery, key: usize, window: &mut Window, cx: &mut
     let parent = parent.to_owned();
     window.focus(&focus);
     let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
-        files: true, directories: false, multiple: false, prompt: Some("ずんだもん2.3 の ZIP または PSD を選択".into()),
+        files: true, directories: false, multiple: false, prompt: Some("立ち絵の PSD または ZIP を選択".into()),
     });
     cx.notify();
     cx.spawn_in(window, async move |this, cx| {
@@ -356,7 +356,7 @@ fn import_zundamon(view: &mut Gallery, key: usize, window: &mut Window, cx: &mut
                 if let Some(source) = paths.pop() {
                     cx.background_executor().spawn(async move {
                         crate::portrait::import_zundamon(&source, &parent)
-                            .map_err(|_| "ずんだもん素材を取り込めません。nix develop で起動し、素材 2.3 の ZIP または PSD を指定してください。")
+                            .map_err(|_| "取り込めません。nix develop で起動し、口の差分がある PSD または ZIP を指定してください。")
                             .and_then(|path| path.into_os_string().into_string().map_err(|_| "フォルダー名がUTF-8ではありません。"))
                     }).await.map(Some)
                 } else {
@@ -444,6 +444,19 @@ fn set_default(view: &mut Gallery, index: usize, part: Part, source: Option<u64>
     cx.notify();
 }
 
+fn unique_copy_name(name: &str, exists: impl Fn(&str) -> bool) -> String {
+    let base = if name.trim().is_empty() { "新しいキャラクター".into() } else { format!("{name} のコピー") };
+    if !exists(&base) { return base; }
+    (2..).map(|n| format!("{base} {n}")).find(|candidate| !exists(candidate)).unwrap()
+}
+
+#[test]
+fn copied_character_names_skip_existing_names() {
+    let names = ["A のコピー", "A のコピー 2", "A のコピー 4"];
+    assert_eq!(unique_copy_name("A", |name| names.contains(&name)), "A のコピー 3");
+    assert_eq!(unique_copy_name("", |_| false), "新しいキャラクター");
+}
+
 fn row_action(view: &mut Gallery, action: RowAction, window: &mut Window, cx: &mut Context<Gallery>) {
     let Some(edit) = &mut view.character_edit else { return };
     edit.picker = None;
@@ -457,6 +470,26 @@ fn row_action(view: &mut Gallery, action: RowAction, window: &mut Window, cx: &m
             window.focus(&row.name.0.read(cx).focus_handle(cx));
             edit.rows.push(row);
         },
+        RowAction::Duplicate(index) => {
+            if edit.kind != Kind::Character || edit.is_composing(cx) { return; }
+            let source = &edit.rows[index];
+            let name = unique_copy_name(source.name.0.read(cx).text(), |candidate|
+                edit.rows.iter().any(|row| row.name.0.read(cx).text() == candidate));
+            let style = source.style.0.read(cx).text().to_owned();
+            let mut row = make_row(edit.next_key, &name, &style, Some(&VoiceProfile::Style(0)), view.theme, window, cx);
+            edit.next_key += 1;
+            row.defaults = source.defaults.clone();
+            if let Some(defaults) = &mut row.defaults { defaults.shortcut = None; }
+            fn fields(row: &Row) -> impl Iterator<Item = &Field> {
+                row.layer.iter().chain(&row.color).chain(row.settings.iter().flatten())
+            }
+            for (target, original) in fields(&row).zip(fields(source)) {
+                let text = original.0.read(cx).text().to_owned();
+                target.0.update(cx, |field, cx| field.set_text(text, cx));
+            }
+            window.focus(&row.name.0.read(cx).focus_handle(cx));
+            edit.rows.insert(index + 1, row);
+        }
         RowAction::Remove(index) => { edit.rows.remove(index); }
     }
     edit.error = None;
@@ -489,7 +522,8 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                     .when(edit.kind == Kind::Character, |header| header
                         .child(div().w(px(76.)).child("レイヤー"))
                         .child(div().w(px(60.)))
-                        .children(["話速", "音高", "抑揚", "音量"].map(|label| div().w(px(76.)).child(label))))
+                        .children(["話速", "音高", "抑揚", "音量"].map(|label| div().w(px(76.)).child(label)))
+                        .child(div().w(px(60.))))
                     .child(div().w(px(60.))))
                 .child(div().id("character-rows").flex().flex_col().gap(px(6.)).max_h(px(280.)).overflow_y_scroll()
                     .children(edit.rows.iter().enumerate().map(|(index, row)| {
@@ -504,6 +538,8 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                                         "pick-character", palette, cx.listener(move |view, _, _, cx| toggle_picker(view, key, cx))).w(px(60.)))
                                 })
                                 .children(row.settings.iter().flatten().take(4).map(|field| div().w(px(76.)).child(field.0.clone())))
+                                .when(edit.kind == Kind::Character, |buttons| buttons.child(action_button(
+                                    "複製", "character-duplicate", palette, cx, RowAction::Duplicate(index)).w(px(60.))))
                                 .child(action_button("削除", "character-remove", palette, cx, RowAction::Remove(index)).w(px(60.))))
                             .children(row.settings.as_ref().map(|fields| div().flex().flex_col().gap(px(4.))
                                 .when_some(row.color.as_ref(), |body, field| {

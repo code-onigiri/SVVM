@@ -98,13 +98,12 @@ pub(crate) fn is_pose_name(name: &str) -> bool {
 }
 
 pub(crate) fn pose_name(source: &Path) -> Option<&'static str> {
-    let file = source.file_name()?.to_str()?;
-    match file {
+    match crate::lipsync::pose_file(source)? {
         "open.png" => Some("Mouth open"),
         "closed.png" => Some("Mouth closed"),
         "blink-open.png" => Some("Blink (mouth open)"),
         "blink-closed.png" => Some("Blink (mouth closed)"),
-        _ => crate::lipsync::VOWEL_POSES.iter().find_map(|(normal_file, normal_pose, blink_file, blink_pose)| {
+        file => crate::lipsync::VOWEL_POSES.iter().find_map(|(normal_file, normal_pose, blink_file, blink_pose)| {
             (file == *normal_file).then_some(*normal_pose)
                 .or_else(|| (file == *blink_file).then_some(*blink_pose))
         }),
@@ -112,10 +111,9 @@ pub(crate) fn pose_name(source: &Path) -> Option<&'static str> {
 }
 
 pub(crate) fn pose_matches(source: &Path, name: &str) -> bool {
-    let Some(file) = source.file_name().and_then(|file| file.to_str()) else { return false };
-    pose_name(source) == Some(name) || crate::lipsync::VOWEL_POSES.iter().any(|(normal, pose, blink, blink_pose)| {
-        (name == *pose && (file == *normal || file == "open.png"))
-            || (name == *blink_pose && (file == *blink || file == "blink-open.png"))
+    let Some(actual) = pose_name(source) else { return false };
+    actual == name || crate::lipsync::VOWEL_POSES.iter().any(|(_, pose, _, blink_pose)| {
+        (name == *pose && actual == "Mouth open") || (name == *blink_pose && actual == "Blink (mouth open)")
     })
 }
 
@@ -315,7 +313,8 @@ pub(crate) fn replacement(project: &Project, voice_id: u64, mut generated: Vec<T
             let character = &insert[0].1.voice.as_ref().unwrap().character;
             base.name.clone_from(character);
             base.portrait.as_mut().unwrap().character.clone_from(character);
-            base.source = pose.source.as_deref().map(|path| Path::new(path).with_file_name("closed.png").to_string_lossy().into_owned());
+            base.source = pose.source.as_deref().and_then(|path| Path::new(path).parent())
+                .map(|folder| crate::lipsync::pose_path(folder, "closed.png").to_string_lossy().into_owned());
             insert.push((track, base));
         }
     } else if let Some((track, base)) = extended_base {

@@ -976,6 +976,9 @@ pub struct Clip {
     // Render-only source interval before mouth or face substitution.
     #[serde(skip)]
     pub(crate) portrait_fade_span: Option<(u64, u64)>,
+    // A substituted face starts its animation independently of the base's fades.
+    #[serde(skip)]
+    pub(crate) face_start: Option<u64>,
     pub id: u64,
     pub name: String,
     pub start_frame: u64,
@@ -1296,6 +1299,7 @@ impl Clip {
                 self.transition.is_some() && matches!(self.transition_style, TransitionStyle::RandomLine { .. }),
             TransformProperty::TransitionTolerance =>
                 self.transition.is_some() && matches!(self.transition_style, TransitionStyle::RuleImage { .. }),
+            TransformProperty::PositionZ => true,
             _ => !matches!(self.kind, ClipKind::Audio),
         }
     }
@@ -1356,7 +1360,6 @@ impl Clip {
             || matches!(self.kind, ClipKind::Audio)
                 && property.is_transform()
                 && !property.is_transition_property()
-                && property != TransformProperty::PositionZ
         {
             Ok(())
         } else { Err("このアイテムには指定したプロパティを設定できません。".into()) }
@@ -2136,7 +2139,14 @@ pub enum ClipEffect {
     Sepia { strength: f32, intensity: f32 },
     LinearTransfer { slope: [f32; 4], intercept: [f32; 4] },
     Posterize { red: f32, green: f32, blue: f32 },
-    Outline { color_argb: u32, thickness: f32, opacity: f32, outline_only: bool },
+    Outline {
+        color_argb: u32, thickness: f32, opacity: f32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        x: f32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        y: f32,
+        outline_only: bool,
+    },
     Binarization { threshold: f32, inverted: bool, keep_color: bool },
     Bloom { strength: f32, threshold: f32, blur: f32, fixed_size: bool, colorize: bool, color_argb: u32 },
     Tint { color_argb: u32 },
@@ -2224,6 +2234,7 @@ impl ClipEffect {
             (Self::Bloom { .. }, 2) => (0., 250.),
             (Self::Outline { .. }, 0) => (0., 500.),
             (Self::Outline { .. }, 1) => (0., 100.),
+            (Self::Outline { .. }, 2 | 3) => (-100_000., 100_000.),
             (Self::Mosaic { .. }, 0) => (0., 2000.),
             (Self::Crop { .. } | Self::Margin { .. }, 0..=3) => (0., 100_000.),
             (Self::Skew { .. }, 0..=3) => (-100_000., 100_000.),
@@ -2318,7 +2329,7 @@ impl ClipEffect {
             Self::Crop { left, right, top, bottom, .. } | Self::Margin { left, right, top, bottom } =>
                 [left, right, top, bottom].into_iter().nth(p).unwrap(),
             Self::RoundCorner { radius, blur } => [radius, blur].into_iter().nth(p).unwrap(),
-            Self::Outline { thickness, opacity, .. } => [thickness, opacity].into_iter().nth(p).unwrap(),
+            Self::Outline { thickness, opacity, x, y, .. } => [thickness, opacity, x, y].into_iter().nth(p).unwrap(),
             Self::Sharpen { sharpness, threshold } => [sharpness, threshold].into_iter().nth(p).unwrap(),
             Self::Sepia { strength, intensity } => [strength, intensity].into_iter().nth(p).unwrap(),
             Self::Bloom { strength, threshold, blur, .. } => [strength, threshold, blur].into_iter().nth(p).unwrap(),
@@ -2463,8 +2474,9 @@ impl ClipEffect {
                 slope.iter().chain(intercept).all(|value| (-100_000.0..=100_000.0).contains(value)),
             Self::Posterize { red, green, blue } =>
                 [red, green, blue].into_iter().all(|value| (2.0..=16.0).contains(value)),
-            Self::Outline { thickness, opacity, .. } =>
-                (0.0..=500.0).contains(thickness) && (0.0..=100.0).contains(opacity),
+            Self::Outline { thickness, opacity, x, y, .. } =>
+                (0.0..=500.0).contains(thickness) && (0.0..=100.0).contains(opacity)
+                    && (-100_000.0..=100_000.0).contains(x) && (-100_000.0..=100_000.0).contains(y),
             Self::Binarization { threshold, .. } => (0.0..=100.0).contains(threshold),
             Self::Bloom { strength, threshold, blur, .. } => (0.0..=100_000.).contains(strength)
                 && (0.0..=100.).contains(threshold) && (0.0..=250.).contains(blur),
@@ -3582,10 +3594,12 @@ impl Project {
             .map_err(|error| format!("Invalid project file: {error}"))?;
         for scene in std::iter::once(&mut project.tracks).chain(project.additional_scenes.iter_mut().map(|s| &mut s.tracks)) {
             for effect in scene.iter_mut().flat_map(|t| &mut t.clips).flat_map(Clip::all_effects_mut) {
-                if let ClipEffect::Animated { effect, channels } = effect.configured_mut()
-                    && let ClipEffect::Standard(data) = effect.as_ref()
-                    && !data.entry.audio() && crate::standard::noise::legacy(data.entry.spec.id, channels.len()) {
-                    channels.resize_with(data.values.len(), Vec::new);
+                let ClipEffect::Animated { effect, channels } = effect.configured_mut() else { continue };
+                match effect.as_ref() {
+                    ClipEffect::Outline { .. } if channels.len() == 2 => channels.resize_with(4, Vec::new),
+                    ClipEffect::Standard(data) if !data.entry.audio() && crate::standard::noise::legacy(data.entry.spec.id, channels.len()) =>
+                        channels.resize_with(data.values.len(), Vec::new),
+                    _ => {}
                 }
             }
         }
@@ -4607,9 +4621,6 @@ impl Project {
                     return Err("Clip depth must be between -100000 and 100000".into());
                 }
                 let clip = self.drawable_mut(clip_id)?;
-                if matches!(clip.kind, ClipKind::Audio) && depth != ClipDepth::default() {
-                    return Err("Audio clips cannot have depth settings".into());
-                }
                 Ok(EditCommand::SetClipDepth { clip_id, depth: std::mem::replace(&mut clip.depth, depth) })
             }
             EditCommand::SetClipBlend { clip_id, blend } => {
@@ -4631,9 +4642,6 @@ impl Project {
             }
             EditCommand::SetClipClipping { clip_id, clipping } => {
                 let clip = self.drawable_mut(clip_id)?;
-                if clipping && matches!(clip.kind, ClipKind::Audio) {
-                    return Err("Audio clips cannot be clipped".into());
-                }
                 Ok(EditCommand::SetClipClipping {
                     clip_id,
                     clipping: std::mem::replace(&mut clip.clipping, clipping),
@@ -6191,16 +6199,11 @@ pub(crate) fn validate_clip(clip: &Clip) -> Result<(), String> {
     }) || clip.has_text_animation() && !clip.is_caption() {
         return Err(format!("Invalid text style for clip {}", clip.id));
     }
-    if !clip.depth.validate()
-        || matches!(clip.kind, ClipKind::Audio) && (clip.depth != ClipDepth::default() || !clip.z_keyframes.is_empty())
-    {
+    if !clip.depth.validate() {
         return Err(format!("Invalid depth settings for clip {}", clip.id));
     }
     if clip.always_on_top && matches!(clip.kind, ClipKind::Audio) {
         return Err(format!("Audio clip {} cannot be always on top", clip.id));
-    }
-    if clip.clipping && matches!(clip.kind, ClipKind::Audio) {
-        return Err(format!("Audio clip {} cannot be clipped", clip.id));
     }
     if clip.flip_horizontal && matches!(clip.kind, ClipKind::Audio) {
         return Err(format!("Audio clip {} cannot be flipped", clip.id));
@@ -6342,6 +6345,7 @@ pub(crate) fn clip(id: u64, name: impl Into<String>, start_frame: u64, duration_
     follow_expressions: false,
     single_dialogue: false,
     portrait_fade_span: None,
+    face_start: None,
     native_image_size: false,
     transition: None,
     transition_style: TransitionStyle::Fade,
@@ -6692,6 +6696,29 @@ mod tests {
     }
 
     #[test]
+    fn legacy_outline_keeps_thickness_keys_when_adding_position_channels() {
+        let mut project = Project::sample();
+        let keys = [0, 30].map(|frame| Keyframe {
+            frame, value: 2. + frame as f32, interpolation: InterpolationMode::Linear,
+        }).to_vec();
+        project.tracks[0].clips[0].effects.push(ClipEffect::Animated {
+            effect: Box::new(ClipEffect::Outline {
+                color_argb: u32::MAX, thickness: 2., opacity: 100., x: 0., y: 0., outline_only: false,
+            }),
+            channels: vec![keys.clone(), vec![]],
+        });
+        let dir = crate::export::TemporaryAssets::create(&std::env::temp_dir().join("legacy.json")).unwrap();
+        let file = dir.0.join("legacy.json");
+        fs::write(&file, serde_json::to_vec(&project).unwrap()).unwrap();
+        let mut loaded = Project::load(&file).unwrap();
+        let outline = &mut loaded.tracks[0].clips[0].effects[0];
+        outline.set_channel(3, keys.clone());
+        assert_eq!(outline.channel(0), keys);
+        assert_eq!(outline.channel(3), keys);
+        loaded.validate().unwrap();
+    }
+
+    #[test]
     fn project_save_does_not_overwrite_a_sibling_with_tmp_extension() {
         let sequence = SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let directory = std::env::temp_dir()
@@ -6792,7 +6819,7 @@ mod tests {
     }
 
     #[test]
-    fn clip_depth_rejects_invalid_values_and_audio_settings() {
+    fn clip_depth_rejects_invalid_values_and_accepts_audio_settings() {
         let mut project = Project::sample();
         let clip_id = project.tracks[0].clips[0].id;
         for z in [f32::NAN, f32::INFINITY, 100_001.0, -100_001.0] {
@@ -6804,14 +6831,14 @@ mod tests {
             .find(|clip| matches!(clip.kind, ClipKind::Audio)).unwrap().id;
         assert!(project.execute(EditCommand::SetClipDepth {
             clip_id: audio_id, depth: ClipDepth { z: 1.0, ordered: false },
-        }).is_err());
+        }).is_ok());
         let mut audio = clip(99, "Audio", 0, 1, ClipKind::Audio);
         audio.depth.ordered = true;
-        assert!(validate_clip(&audio).is_err());
+        assert!(validate_clip(&audio).is_ok());
     }
 
     #[test]
-    fn clipping_defaults_and_rejects_audio_clips() {
+    fn clipping_defaults_and_accepts_audio_clips() {
         let mut project = Project::sample();
         let mut legacy = serde_json::to_value(&project).unwrap();
         legacy["tracks"][0]["clips"][0].as_object_mut().unwrap().remove("clipping");
@@ -6825,10 +6852,10 @@ mod tests {
         assert!(validate_clip(&video).is_ok());
         let mut audio = clip(11, "Audio", 0, 1, ClipKind::Audio);
         audio.clipping = true;
-        assert!(validate_clip(&audio).is_err());
+        assert!(validate_clip(&audio).is_ok());
         let clip_id = project.tracks.iter().flat_map(|track| &track.clips)
             .find(|clip| matches!(clip.kind, ClipKind::Audio)).unwrap().id;
-        assert!(project.execute(EditCommand::SetClipClipping { clip_id, clipping: true }).is_err());
+        assert!(project.execute(EditCommand::SetClipClipping { clip_id, clipping: true }).is_ok());
     }
     #[test]
     fn audio_cannot_be_always_on_top() {
@@ -9646,8 +9673,8 @@ mod tests {
         audio.z_keyframes.push(Keyframe {
             frame: 1, value: 1., interpolation: InterpolationMode::Linear,
         });
-        assert!(validate_clip(&audio).is_err());
-        assert!(audio.check_property(TransformProperty::PositionZ).is_err());
+        assert!(validate_clip(&audio).is_ok());
+        assert!(audio.check_property(TransformProperty::PositionZ).is_ok());
     }
 
     #[test]

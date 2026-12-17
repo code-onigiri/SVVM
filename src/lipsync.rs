@@ -103,6 +103,31 @@ pub fn prepare(
     Ok(track)
 }
 
+// Keep existing projects stable when an alternate animation is added alongside a PNG.
+pub(crate) fn pose_path(folder: &Path, png: &str) -> PathBuf {
+    let mut path = folder.join(png);
+    for ext in ["png", "apng", "gif"] {
+        path.set_extension(ext);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return path,
+        }
+    }
+    path.set_extension("png");
+    path
+}
+
+pub(crate) fn pose_files() -> impl Iterator<Item = &'static str> {
+    ["closed.png", "open.png", "blink-closed.png", "blink-open.png"].into_iter()
+        .chain(VOWEL_POSES.into_iter().flat_map(|(normal, _, blink, _)| [normal, blink]))
+}
+
+pub(crate) fn pose_file(path: &Path) -> Option<&'static str> {
+    if !matches!(path.extension()?.to_str()?, "png" | "apng" | "gif") { return None; }
+    let stem = path.file_stem()?.to_str()?;
+    pose_files().find(|file| file.strip_suffix(".png") == Some(stem))
+}
+
 pub(crate) const VOWEL_POSES: [(&str, &str, &str, &str); 5] = [
     ("a.png", "Mouth a", "blink-a.png", "Blink (mouth a)"),
     ("i.png", "Mouth i", "blink-i.png", "Blink (mouth i)"),
@@ -131,9 +156,9 @@ pub(crate) fn expression_directories(parent: &Path, current: &Path, require_blin
         })
         .filter(|path| path.as_path() != current)
         .filter(|path| {
-            let closed_blink = path.join("blink-closed.png").is_file();
-            let open_blink = path.join("blink-open.png").is_file();
-            path.join("closed.png").is_file() && path.join("open.png").is_file()
+            let closed_blink = pose_path(path, "blink-closed.png").is_file();
+            let open_blink = pose_path(path, "blink-open.png").is_file();
+            pose_path(path, "closed.png").is_file() && pose_path(path, "open.png").is_file()
                 && closed_blink == open_blink && (!require_blink || closed_blink)
         })
         .collect::<Vec<_>>();
@@ -157,17 +182,16 @@ impl Images {
     }
 
     pub fn from_directory(path: &Path, num: u32, den: u32) -> Result<Self, String> {
-        let closed_mouth = path.join("blink-closed.png");
-        let open_mouth = path.join("blink-open.png");
-        let blink = (closed_mouth.try_exists().map_err(|e| e.to_string())?
-            || open_mouth.try_exists().map_err(|e| e.to_string())?).then_some(Blink {
-                closed_mouth, open_mouth, interval_seconds: 3.0, duration_seconds: 0.15,
-            });
-        let mut images = Self::load(&path.join("closed.png"), &path.join("open.png"), blink, num, den, true)?;
+        let closed_mouth = pose_path(path, "blink-closed.png");
+        let open_mouth = pose_path(path, "blink-open.png");
+        let blink = (closed_mouth.symlink_metadata().is_ok() || open_mouth.symlink_metadata().is_ok()).then_some(Blink {
+            closed_mouth, open_mouth, interval_seconds: 3.0, duration_seconds: 0.15,
+        });
+        let mut images = Self::load(&pose_path(path, "closed.png"), &pose_path(path, "open.png"), blink, num, den, true)?;
         for (i, (normal, _, blinking, _)) in VOWEL_POSES.into_iter().enumerate() {
             for (eye, file) in [normal, blinking].into_iter().enumerate() {
                 if eye == 1 && images.blink.is_none() { continue; }
-                let file = path.join(file);
+                let file = pose_path(path, file);
                 match file.symlink_metadata() {
                     Ok(meta) if meta.is_file() => images.vowels[i][eye] = Some(portrait::read(&file)?),
                     Ok(_) => return Err(format!("通常の画像ファイルを指定してください: {}", file.display())),
@@ -402,6 +426,25 @@ fn pose_clips(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_pose_formats_keep_grouping_and_fallbacks() {
+        let root = crate::export::TemporaryAssets::create(&std::env::temp_dir().join("mixed-poses.png")).unwrap();
+        let dir = &root.0;
+        for file in ["closed.gif", "open.apng", "blink-open.gif", "blink-closed.png", "a.gif"] {
+            std::fs::write(dir.join(file), []).unwrap();
+        }
+        assert_eq!(crate::ymmp::portrait_source(dir).unwrap(), dir.join("closed.gif"));
+        assert_eq!(pose_path(dir, "open.png"), dir.join("open.apng"));
+        assert!(crate::regenerate::pose_matches(&dir.join("a.gif"), "Mouth a"));
+        assert!(crate::regenerate::pose_matches(&dir.join("blink-open.gif"), "Blink (mouth open)"));
+        assert!(!crate::regenerate::pose_matches(&dir.join("open.apng"), "Blink (mouth open)"));
+        assert!(!crate::regenerate::pose_matches(&dir.join("a.mp4"), "Mouth a"));
+        std::fs::write(dir.join("closed.png"), []).unwrap();
+        assert_eq!(pose_path(dir, "closed.png"), dir.join("closed.png"));
+        std::fs::remove_file(dir.join("blink-closed.png")).unwrap();
+        assert!(crate::ymmp::portrait_source(dir).is_err());
+    }
 
     #[test]
     fn expression_choices_preserve_required_blink_images() {

@@ -2888,13 +2888,13 @@ impl Gallery {
                     div().flex().flex_col().children(frame_image_commands(palette.theme(), cx))))
                 .child(section(file_menu::Section::Subtitles, "字幕",
                     div().flex().flex_col()
-                        .child(editor_menu_command("字幕を読み込む（SRT・SUB・SBV）…", None, false, true, palette.theme(), cx, srt_actions::import)
+                        .child(editor_menu_command("字幕を読み込む（SRT・SUB・SBV・VTT）…", None, false, true, palette.theme(), cx, srt_actions::import)
                             .menu_icon(Icon::AddText, palette.theme(), true))
                         .child(editor_menu_command("字幕から音声を生成…", None, false, !self.dialogue_busy, palette.theme(), cx,
                             |view, _, cx| srt_actions::import_voice(view, false, cx)))
                         .child(editor_menu_command("YMMPのセリフを時刻どおりに再合成…", None, false, !self.dialogue_busy, palette.theme(), cx,
                             |view, _, cx| srt_actions::import_voice(view, true, cx)))
-                        .child(editor_menu_command("字幕を書き出す（SRT・SUB・SBV）…", None, false, true, palette.theme(), cx, srt_actions::export)
+                        .child(editor_menu_command("字幕を書き出す（SRT・SUB・SBV・VTT）…", None, false, true, palette.theme(), cx, srt_actions::export)
                             .menu_icon(Icon::Export, palette.theme(), true))))
                 .child(section(file_menu::Section::Templates, "テンプレート",
                     div().flex().flex_col()
@@ -9120,7 +9120,14 @@ fn schedule_autosave(gallery: &mut Gallery, cx: &mut Context<Gallery>) {
 
 fn main() {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let live = arguments.first().is_some_and(|flag| flag == "--mcp-gui");
     let startup_path = match arguments.as_slice() {
+        [_, root, rest @ ..] if live && rest.len() <= 1 => {
+            match cli::mcp::startup(Path::new(root), rest.first().map(Path::new)) {
+                Ok(path) => path,
+                Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+            }
+        }
         [path] if ymmp::is_ymmp(Path::new(path)) ||
             Path::new(path).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("json")) => {
             Some(std::path::PathBuf::from(path))
@@ -9308,6 +9315,9 @@ fn main() {
             });
             if startup_is_ymmp {
                 view.update(cx, schedule_autosave);
+            }
+            if live {
+                view.update(cx, |view, cx| cli::mcp::attach(view, window, cx));
             }
             view
         })

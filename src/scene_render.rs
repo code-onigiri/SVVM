@@ -5,7 +5,7 @@ use crate::{
     export::{self, ExportSettings},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -146,12 +146,19 @@ fn export_frames(original: &Project, project: &Project, scene: usize, output: &P
         .map_err(|e| format!("Could not start video encoder: {e}"))?;
     let mut input = child.stdin.take().unwrap();
     let mode = export::StillOptions { full_size: true, preserve_alpha: false, usage: export::RenderUsage::Export };
+    let mut cache = HashMap::new();
+    let mut previous_used = HashSet::new();
     let result = (frames.start..frames.end).try_for_each(|frame| {
         check_cancel(cancel)?;
-        let mut cache = HashMap::new();
-        let png = preview_frame(project, scene, frame, None, &assets.0, &mut cache, 0, mode)?;
-        std::io::copy(&mut fs::File::open(png).map_err(|e| e.to_string())?, &mut input).map_err(|e| e.to_string())?;
-        for path in cache.into_values() { fs::remove_file(path).map_err(|e| e.to_string())?; }
+        let mut used = HashSet::new();
+        let png = preview_frame(project, scene, frame, None, &assets.0, &mut cache, &mut used, true, 0, mode)?;
+        std::io::copy(&mut fs::File::open(&png).map_err(|e| e.to_string())?, &mut input).map_err(|e| e.to_string())?;
+        fs::remove_file(png).map_err(|error| error.to_string())?;
+        let mut keep = std::mem::replace(&mut previous_used, used);
+        keep.extend(previous_used.iter().copied());
+        cache.retain(|key, path| {
+            if keep.contains(key) { true } else { let _ = fs::remove_file(path); false }
+        });
         progress(frame + 1 - frames.start);
         check_cancel(cancel)
     });
@@ -177,7 +184,7 @@ pub fn preview(project: &Project, scene: usize, frame: u64, output: &Path, playi
     }
     let directory = TemporaryDirectory(create_temp_directory(output)?);
     let mut cache = HashMap::new();
-    let image = preview_frame(project, scene, frame, None, &directory.0, &mut cache, 0, export::StillOptions::preview(playing))?;
+    let image = preview_frame(project, scene, frame, None, &directory.0, &mut cache, &mut HashSet::new(), true, 0, export::StillOptions::preview(playing))?;
     fs::rename(image, output).map_err(|error| format!("Could not save scene preview: {error}"))
 }
 
@@ -223,7 +230,7 @@ pub(crate) fn with_snapshot(
     project.scene(scene).ok_or_else(|| format!("Scene index {scene} is out of range"))?;
     let directory = TemporaryDirectory(create_temp_directory(temporary_near)?);
     let mode = export::StillOptions { full_size: true, preserve_alpha: alpha, usage: export::RenderUsage::Export };
-    let image = preview_frame(project, scene, frame, None, &directory.0, &mut HashMap::new(), 0, mode)?;
+    let image = preview_frame(project, scene, frame, None, &directory.0, &mut HashMap::new(), &mut HashSet::new(), true, 0, mode)?;
     publish(&image)
 }
 
@@ -234,13 +241,14 @@ fn prepare_transitions(
     directory: &Path, cache: &mut Stills, cancel: &AtomicBool,
 ) -> Result<(), String> {
     let mode = export::StillOptions { full_size: true, preserve_alpha: false, usage: export::RenderUsage::Export };
+    let mut used = HashSet::new();
     for (layer, track) in flat.tracks.iter_mut().enumerate().filter(|(_, t)| t.visible) {
         for clip in &mut track.clips {
             if clip.hidden || clip.transition.is_none() || range.is_some_and(|r| !r.intersects(clip.start_frame, clip.duration_frames)) {
                 continue;
             }
             check_cancel(cancel)?;
-            prepare_fade(project, index, layer, clip, directory, cache, 0, mode)?;
+            prepare_fade(project, index, layer, clip, directory, cache, &mut used, 0, mode)?;
         }
     }
     Ok(())
@@ -248,12 +256,13 @@ fn prepare_transitions(
 
 fn prepare_fade(
     project: &Project, index: usize, layer: usize, clip: &mut crate::document::Clip,
-    directory: &Path, cache: &mut Stills, depth: u8, mode: export::StillOptions,
+    directory: &Path, cache: &mut Stills, used: &mut HashSet<(usize, u64, Option<usize>, bool)>,
+    depth: u8, mode: export::StillOptions,
 ) -> Result<(), String> {
     // The outgoing layers are frozen at the last frame before the transition.
     let scope = if clip.start_frame == 0 { 0 } else { layer };
     let path = preview_frame(project, index, clip.start_frame.saturating_sub(1), Some(scope),
-        directory, cache, depth + 1, export::StillOptions { preserve_alpha: true, ..mode })?;
+        directory, cache, used, false, depth + 1, export::StillOptions { preserve_alpha: true, ..mode })?;
     clip.source = Some(path.to_string_lossy().into_owned());
     Ok(())
 }
@@ -265,11 +274,16 @@ fn preview_frame(
     upper_layers: Option<usize>,
     directory: &Path,
     cache: &mut Stills,
+    used: &mut HashSet<(usize, u64, Option<usize>, bool)>,
+    root: bool,
     depth: u8,
     mode: export::StillOptions,
 ) -> Result<PathBuf, String> {
     let key = (index, frame, upper_layers, mode.preserve_alpha);
-    if let Some(path) = cache.get(&key) { return Ok(path.clone()); }
+    if !root {
+        used.insert(key);
+        if let Some(path) = cache.get(&key) { return Ok(path.clone()); }
+    }
     if depth >= 64 { return Err("Scene preview is nested more than 64 levels".into()); }
     let scene = project.scene(index).ok_or_else(|| format!("Scene index {index} is out of range"))?;
     let mut flat = scene.clone();
@@ -282,7 +296,7 @@ fn preview_frame(
         }
         for clip in &mut track.clips {
             if !clip.hidden && clip.transition.is_some() && (clip.start_frame..clip.start_frame + clip.duration_frames).contains(&frame) {
-                prepare_fade(project, index, layer, clip, directory, cache, depth, mode)?;
+                prepare_fade(project, index, layer, clip, directory, cache, used, depth, mode)?;
                 continue;
             }
             let Some(reference) = clip.scene_ref.take() else { continue };
@@ -293,7 +307,7 @@ fn preview_frame(
             let child_frame = active.then(|| crate::speed::scene_frame(clip, frame - clip.start_frame, scene, target));
             clear_playback(clip);
             let Some(child_frame) = child_frame.filter(|&f| f < timeline_end(target)) else { continue };
-            let path = preview_frame(project, reference, child_frame, None, directory, cache, depth + 1,
+            let path = preview_frame(project, reference, child_frame, None, directory, cache, used, false, depth + 1,
                 export::StillOptions { preserve_alpha: true, ..mode })?;
             clip.kind = ClipKind::Image;
             clip.sound = Default::default();
@@ -303,9 +317,10 @@ fn preview_frame(
             clip.source_start_frame = 0;
         }
     }
-    let path = directory.join(format!("preview-{}.png", cache.len()));
+    let path = directory.join(format!("preview-{index}-{frame}-{}-{}.png",
+        upper_layers.map_or_else(|| "all".to_owned(), |limit| limit.to_string()), mode.preserve_alpha));
     export::render_transition_preview_frame_mode(&flat, frame, &path, mode)?;
-    cache.insert(key, path.clone());
+    if !root { cache.insert(key, path.clone()); }
     Ok(path)
 }
 
@@ -449,6 +464,40 @@ fn create_temp_directory(output: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::{Project, scale_frames};
+
+    #[test]
+    fn held_nested_frame_is_reused_across_output_frames() {
+        use super::*;
+        use crate::document::{clip, track, ClipPlayback, TrackKind};
+        let directory = TemporaryDirectory(create_temp_directory(&std::env::temp_dir().join("held-frame")).unwrap());
+        let still = directory.0.join("still.ppm");
+        fs::write(&still, b"P3\n1 1\n255\n255 0 0\n").unwrap();
+        let mut parent = Project::sample();
+        parent.width = 16;
+        parent.height = 16;
+        let mut child = parent.clone();
+        child.tracks = vec![track(1, "image", TrackKind::Mixed, vec![{
+            let mut image = clip(1, "still", 0, 3, ClipKind::Image);
+            image.source = Some(still.to_string_lossy().into_owned());
+            image
+        }])];
+        let mut reference = clip(2, "held", 0, 3, ClipKind::Video);
+        reference.scene_ref = Some(1);
+        reference.playback = ClipPlayback { percent: 0., ..Default::default() };
+        parent.tracks = vec![track(2, "child", TrackKind::Mixed, vec![reference])];
+        parent.additional_scenes.push(child);
+
+        let mut cache = HashMap::new();
+        let mut used = HashSet::new();
+        let mode = export::StillOptions { full_size: true, preserve_alpha: false, usage: export::RenderUsage::Export };
+        for frame in 0..2 {
+            let root = preview_frame(&parent, 0, frame, None, &directory.0, &mut cache, &mut used, true, 0, mode).unwrap();
+            assert!(root.exists());
+            let child_frame = cache.get(&(1, 0, None, true)).unwrap();
+            assert!(child_frame.exists());
+        }
+        assert_eq!(cache.len(), 1);
+    }
 
     #[test]
     fn converts_frames_between_rational_rates_by_elapsed_time() {

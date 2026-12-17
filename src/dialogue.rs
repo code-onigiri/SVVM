@@ -576,7 +576,7 @@ fn face_source(project: &Project, clip: &Clip) -> Option<(String, bool)> {
                 && pose.start_frame >= clip.start_frame && pose.start_frame < clip.start_frame + clip.duration_frames)
     {
         let path = Path::new(pose.source.as_deref()?);
-        return Some((if pose.manual_pose { path.to_owned() } else { path.with_file_name("closed.png") }
+        return Some((if pose.manual_pose { path.to_owned() } else { crate::lipsync::pose_path(path.parent()?, "closed.png") }
             .to_string_lossy().into_owned(), !pose.manual_pose));
     }
     project.tracks.iter().rev().filter(|t| t.visible).flat_map(|t| &t.clips)
@@ -584,7 +584,7 @@ fn face_source(project: &Project, clip: &Clip) -> Option<(String, bool)> {
             && clip.start_frame < base.start_frame + base.duration_frames
             && base.portrait.as_ref().is_some_and(|p| p.character == *name && p.role == document::PortraitRole::Base))
         .and_then(|base| base.source.clone())
-        .or_else(|| Some(Path::new(project.voice_characters.get(name)?.portrait()?).join("closed.png").to_string_lossy().into_owned()))
+        .or_else(|| Some(crate::lipsync::pose_path(Path::new(project.voice_characters.get(name)?.portrait()?), "closed.png").to_string_lossy().into_owned()))
         .map(|source| (source, false))
 }
 

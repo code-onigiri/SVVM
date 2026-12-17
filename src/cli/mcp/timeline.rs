@@ -1,0 +1,309 @@
+use super::*;
+use crate::document::Track;
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+pub(super) fn register(list: &mut Vec<Value>) {
+    add(
+        list,
+        "svvm_add_track",
+        "Add a mixed track.",
+        &["project", "output", "scene?", "name"],
+    );
+    add(
+        list,
+        "svvm_set_track",
+        "Rename or change track color and volume.",
+        &["project", "output", "scene?", "track_id", "name", "color", "volume"],
+    );
+    add(
+        list,
+        "svvm_set_track_flags",
+        "Set track visibility and mute state.",
+        &["project", "output", "scene?", "track_id", "visible", "muted"],
+    );
+    add(
+        list,
+        "svvm_remove_track",
+        "Remove a track and its clips.",
+        &["project", "output", "scene?", "track_id"],
+    );
+    add(
+        list,
+        "svvm_delete_clip",
+        "Delete a clip.",
+        &["project", "output", "scene?", "track_id", "clip_id"],
+    );
+    add(
+        list,
+        "svvm_trim_clip",
+        "Set a clip's end by duration in frames.",
+        &["project", "output", "scene?", "track_id", "clip_id", "duration"],
+    );
+    add(
+        list,
+        "svvm_trim_clip_start",
+        "Trim a clip's start to an absolute frame.",
+        &["project", "output", "scene?", "track_id", "clip_id", "frame"],
+    );
+    add(
+        list,
+        "svvm_duplicate_clip",
+        "Duplicate a clip on the nearest free layer at the same time.",
+        &["project", "output", "scene?", "track_id", "clip_id"],
+    );
+    add(
+        list,
+        "svvm_group_clips",
+        "Group two or more clips by ID.",
+        &["project", "output", "scene?", "ids"],
+    );
+    add(
+        list,
+        "svvm_ungroup_clips",
+        "Ungroup clips by ID.",
+        &["project", "output", "scene?", "ids"],
+    );
+    add(
+        list,
+        "svvm_move_clip_track",
+        "Move a clip to another track.",
+        &["project", "output", "scene?", "clip_id", "track_id"],
+    );
+    add(
+        list,
+        "svvm_set_clip_remark",
+        "Set a clip remark.",
+        &["project", "output", "scene?", "clip_id", "remark"],
+    );
+    add(
+        list,
+        "svvm_set_video",
+        "Change scene dimensions, fps/fps_den and background (#RRGGBB or #AARRGGBB). Retimes existing clips.",
+        &[
+            "project",
+            "output",
+            "scene?",
+            "width",
+            "height",
+            "fps",
+            "fps_den?",
+            "background",
+        ],
+    );
+    add(
+        list,
+        "svvm_add_scene",
+        "Add a blank scene after the given scene.",
+        &["project", "output", "scene?", "title?"],
+    );
+    add(
+        list,
+        "svvm_rename_scene",
+        "Rename a scene.",
+        &["project", "output", "scene?", "title"],
+    );
+    add(
+        list,
+        "svvm_delete_scene",
+        "Delete a scene.",
+        &["project", "output", "scene?"],
+    );
+    add(
+        list,
+        "svvm_add_scene_clip",
+        "Add a clip that references another scene.",
+        &[
+            "project",
+            "output",
+            "scene?",
+            "track_id",
+            "frame",
+            "duration",
+            "source_scene",
+        ],
+    );
+}
+
+pub(super) fn call(name: &str, _root: &Path, args: &Value, project: &mut Project) -> Result<Value, String> {
+    let index = args["scene"].as_u64().unwrap_or(0) as usize;
+    if index > project.additional_scenes.len() {
+        return Err("Scene not found".into());
+    }
+    let command = match name {
+        "svvm_add_track" => {
+            let mut track = Track::empty_layer(next_track_id(scene_mut(project, args)?)?);
+            track.name = text(args, "name").into();
+            EditCommand::AddTracks { tracks: vec![track] }
+        }
+        "svvm_set_track" => EditCommand::SetTrackSettings {
+            track_id: super::number(args, "track_id"),
+            name: super::text(args, "name").into(),
+            color_argb: color(args, "color")?,
+            volume: args["volume"].as_f64().ok_or("Invalid volume")?,
+        },
+        "svvm_set_track_flags" => EditCommand::SetTrackFlags {
+            track_id: super::number(args, "track_id"),
+            visible: args["visible"].as_bool().unwrap(),
+            muted: args["muted"].as_bool().unwrap(),
+        },
+        "svvm_remove_track" => EditCommand::RemoveTracks {
+            track_ids: BTreeSet::from([super::number(args, "track_id")]),
+        },
+        "svvm_delete_clip" => EditCommand::RemoveClip {
+            track_id: super::number(args, "track_id"),
+            clip_id: super::number(args, "clip_id"),
+        },
+        "svvm_trim_clip" => EditCommand::TrimClip {
+            track_id: super::number(args, "track_id"),
+            clip_id: super::number(args, "clip_id"),
+            duration_frames: super::number(args, "duration"),
+        },
+        "svvm_trim_clip_start" => EditCommand::TrimClipStart {
+            track_id: super::number(args, "track_id"),
+            clip_id: super::number(args, "clip_id"),
+            start_frame: super::number(args, "frame"),
+        },
+        "svvm_duplicate_clip" => {
+            let track_id = super::number(args, "track_id");
+            let clip_id = super::number(args, "clip_id");
+            let scene = super::scene_mut(project, args)?;
+            if !scene
+                .tracks
+                .iter()
+                .any(|t| t.id == track_id && t.clips.iter().any(|c| c.id == clip_id))
+            {
+                return Err("Clip not found".into());
+            }
+            let ids = crate::item_duplicate::edit(
+                scene,
+                &mut Default::default(),
+                &BTreeSet::from([clip_id]),
+                Some(clip_id),
+            )?;
+            return Ok(json!({"clip_id":ids[0]}));
+        }
+        "svvm_group_clips" | "svvm_ungroup_clips" => {
+            let ids = args["ids"]
+                .as_array()
+                .ok_or("Expected clip ID array")?
+                .iter()
+                .map(|v| v.as_u64().ok_or("Invalid clip ID"))
+                .collect::<Result<Vec<_>, _>>()?;
+            if name == "svvm_group_clips" && ids.len() < 2 {
+                return Err("Select at least two clips".into());
+            }
+            let group = if name == "svvm_group_clips" {
+                Some(
+                    super::scene_mut(project, args)?
+                        .tracks
+                        .iter()
+                        .flat_map(|t| &t.clips)
+                        .filter_map(|c| c.group_id)
+                        .max()
+                        .unwrap_or(0)
+                        .checked_add(1)
+                        .ok_or("No group IDs available")?,
+                )
+            } else {
+                None
+            };
+            EditCommand::SetClipGroups {
+                groups: ids.into_iter().map(|id| (id, group)).collect(),
+            }
+        }
+        "svvm_move_clip_track" => EditCommand::MoveClipToTrack {
+            clip_id: super::number(args, "clip_id"),
+            track_id: super::number(args, "track_id"),
+        },
+        "svvm_set_clip_remark" => EditCommand::SetClipRemark {
+            clip_id: super::number(args, "clip_id"),
+            remark: super::text(args, "remark").into(),
+        },
+        "svvm_set_video" => {
+            let scene = scene_mut(project, args)?;
+            let (size, rate, background) = projects::video(args)?;
+            if let Some(edit) = scene.timeline_video_edit(size, rate, background, scene.audio_sample_rate)? {
+                scene.execute(edit)?;
+            }
+            return Ok(json!({"scene":index}));
+        }
+        "svvm_rename_scene" => {
+            project.execute(EditCommand::RenameScene {
+                index,
+                title: super::text(args, "title").into(),
+            })?;
+            return Ok(serde_json::json!({"scene":index}));
+        }
+        "svvm_add_scene" => {
+            project.selected_timeline_index = index;
+            crate::restore_active_scene(project);
+            let template = crate::empty_timeline(
+                args["title"].as_str().unwrap_or("Scene").into(),
+                [project.width, project.height],
+                [project.frame_rate_num, project.frame_rate_den],
+                project.background_argb,
+                project.audio_sample_rate,
+            );
+            project.execute(EditCommand::InsertSceneTemplate {
+                index: index + 1,
+                scenes: vec![template],
+            })?;
+            crate::switch_project_scene(project, index + 1, 0);
+            return Ok(json!({"scene":index+1}));
+        }
+        "svvm_delete_scene" => {
+            let select = index.saturating_sub(1);
+            crate::restore_active_scene(project);
+            project.execute(EditCommand::DeleteScene { index, select })?;
+            crate::switch_project_scene(project, select, 0);
+            return Ok(json!({"scene":select}));
+        }
+        "svvm_add_scene_clip" => {
+            let track_id = super::number(args, "track_id");
+            let target = super::number(args, "source_scene") as usize;
+            let title = project.scene(target).ok_or("Source scene not found")?.title.clone();
+            let scene = scene_mut(project, args)?;
+            let mut clip = document::clip(
+                next_clip_id(scene)?,
+                title,
+                number(args, "frame"),
+                number(args, "duration"),
+                ClipKind::Video,
+            );
+            clip.scene_ref = Some(target);
+            EditCommand::AddClip { track_id, clip }
+        }
+        _ => return Err("Unknown timeline tool".into()),
+    };
+    let result = match &command {
+        EditCommand::AddTracks { tracks } => json!({"track_id":tracks[0].id}),
+        EditCommand::AddClip { clip, .. } => json!({"clip_id":clip.id}),
+        _ => json!({}),
+    };
+    scene_mut(project, args)?.execute(command)?;
+    Ok(result)
+}
+
+fn color(args: &Value, key: &str) -> Result<u32, String> {
+    ymmp::parse_argb_hex(text(args, key)).ok_or_else(|| format!("Expected #RRGGBB or #AARRGGBB for {key}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_track_id_handles_empty_tracks_and_overflow() {
+        let mut project = crate::empty_timeline(
+            "test".into(),
+            [1920, 1080],
+            [30, 1],
+            0xff000000,
+            crate::document::DEFAULT_AUDIO_SAMPLE_RATE,
+        );
+        assert_eq!(next_track_id(&project).unwrap(), 2);
+        project.tracks[0].id = u64::MAX;
+        assert!(next_track_id(&project).is_err());
+    }
+}

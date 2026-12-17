@@ -160,12 +160,21 @@ pub(super) fn render(out: &mut String, v: &Video<'_>) -> bool {
                 write!(out, "format=rgba[pattern{id}];[plane{id}]nullsink;[pattern{id}]null,").unwrap();
                 return false;
             }
-            let (x, y) = match v.n(0) as u8 {
+            let mode = match v.n(0) {
+                0. => 0,
+                1. => 1,
+                2. => 2,
+                mode => {
+                    v.fail(format!("DisplacementMapEffect mode {mode} is unsupported"));
+                    return false;
+                }
+            };
+            let (x, y) = match mode {
                 1 => (v.p(7), v.p(8)),
                 2 => (v.p(11), String::new()),
                 _ => (v.px(1), v.px(2)),
             };
-            let [sx, sy] = coordinates(v.n(0) as u8, &x, &y, &v.px(9), &v.px(10));
+            let [sx, sy] = coordinates(mode, &x, &y, &v.px(9), &v.px(10));
             write!(out, "format=gray16le,split[xsrc{id}][ysrc{id}];").unwrap();
             for (axis, coord) in [("x", sx), ("y", sy)] {
                 write!(out,"[{axis}src{id}]geq=lum='st(9,(lum(X,Y)-32768)/32768);clip(round({coord}),0,65535)':i=nearest[{axis}map{id}];").unwrap();
@@ -231,14 +240,8 @@ pub(super) fn decode(id: &str, fields: &mut serde_json::Map<String, serde_json::
         fields.insert("ContentOffset".into(), serde_json::Value::from(seconds));
     }
     if id == "DisplacementMapEffect" {
+        let mode = displacement_mode(fields.get("Mode"))?;
         if let Some(transform) = fields.remove("Transform") {
-            let mode = match fields.get("Mode") {
-                Some(serde_json::Value::Number(n)) => ["Move", "Scale", "Rotate"]
-                    .get(n.as_u64().unwrap_or(3) as usize)
-                    .copied()
-                    .ok_or("Invalid map mode")?,
-                m => m.and_then(|v| v.as_str()).unwrap_or("Move"),
-            };
             let ty = nested_property(&transform, "$type").and_then(serde_json::Value::as_str).unwrap_or("");
             let keys: &[&str] = match mode {
                 "Move" if ty.contains("DisplacementMapMoveTransform") => &["XScale", "YScale"],
@@ -282,6 +285,25 @@ pub(super) fn decode(id: &str, fields: &mut serde_json::Map<String, serde_json::
         }
     }
     Ok(())
+}
+
+fn displacement_mode(value: Option<&serde_json::Value>) -> Result<&'static str, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok("Move"),
+        Some(serde_json::Value::Number(n)) => match n.as_u64() {
+            Some(0) => Ok("Move"),
+            Some(1) => Ok("Scale"),
+            Some(2) => Ok("Rotate"),
+            _ => Err(format!("DisplacementMapEffect mode {n} is unsupported")),
+        },
+        Some(serde_json::Value::String(mode)) => match mode.as_str() {
+            "Move" => Ok("Move"),
+            "Scale" => Ok("Scale"),
+            "Rotate" => Ok("Rotate"),
+            _ => Err(format!("DisplacementMapEffect mode {mode} is unsupported")),
+        },
+        Some(value) => Err(format!("DisplacementMapEffect mode {value} is unsupported")),
+    }
 }
 
 pub(super) fn encode(id: &str, fields: &mut serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
@@ -398,7 +420,7 @@ fn nested_property<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a se
 
 #[cfg(test)]
 mod tests {
-    use super::{format_timespan, parse_timespan};
+    use super::{decode, format_timespan, parse_timespan};
 
     #[test]
     fn content_offset_round_trips_days_and_negative_values() {
@@ -407,5 +429,12 @@ mod tests {
             let decoded = parse_timespan(&serde_json::Value::String(encoded)).unwrap();
             assert!((f64::from(decoded) - seconds).abs() < 0.000001);
         }
+    }
+
+    #[test]
+    fn displacement_map_rejects_unknown_modes() {
+        let mut fields = serde_json::Map::from_iter([("Mode".into(), serde_json::json!("Perspective"))]);
+        let error = decode("DisplacementMapEffect", &mut fields).unwrap_err();
+        assert_eq!(error, "DisplacementMapEffect mode Perspective is unsupported");
     }
 }
