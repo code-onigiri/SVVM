@@ -104,7 +104,7 @@ jobs:
           \`\`\`
 
           - glibc 2.35 以上、FreeType、Fontconfig、XCB、xkbcommon（X11 連携を含む）、Vulkan ドライバーが必要です。日本語フォントは Noto Sans CJK JP を推奨します。
-          - 動画の編集・再生には FFmpeg（\`ffmpeg\` / \`ffprobe\` / \`ffplay\`、\`drawtext\`・\`ass\` フィルター対応）、音声合成には \`curl\` と VOICEVOX ENGINE が別途必要です。
+          - 動画の編集・再生には FFmpeg（\`ffmpeg\` / \`ffprobe\` / \`ffplay\`、\`drawtext\`・\`ass\` フィルター対応）、音声合成には \`curl\` と利用する音声合成エンジンが別途必要です。
           - NixOS など標準の ELF ローダーがない環境では下の Nix 手順を利用してください。
 
           ### ソース版の起動方法
@@ -117,7 +117,7 @@ jobs:
           nix develop --command cargo run --locked -p svvm
           \`\`\`
 
-          音声合成には別端末で \`nix run .#voicevox\` を実行してください。立ち絵や音声モデルは同梱しません。
+          VOICEVOX を使う場合は別端末で \`nix run .#voicevox\` を実行してください。ほかのエンジンを使う場合は対応する API サーバーを起動してください。立ち絵や音声モデルは同梱しません。
 
           ### 主な機能・ドキュメント
           詳しい機能一覧と使い方は [README.md](https://github.com/${REPO}/blob/${TAG}/README.md) をご覧ください。
