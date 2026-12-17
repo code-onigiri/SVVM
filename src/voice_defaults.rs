@@ -397,7 +397,7 @@ fn restore_selected_voices_uses_each_profile_and_keeps_recordings_and_captions()
         let mut voice = clip(id, name, id * 20, 20, ClipKind::Audio);
         voice.source = Some(format!("{name}.wav"));
         voice.group_id = Some(id);
-        voice.voice = Some(VoiceLine { character: name.into(), text: "声".into(), spoken_text: "声".into(), speaker: 3,
+        voice.voice = Some(VoiceLine { source: Default::default(), character: name.into(), text: "声".into(), spoken_text: "声".into(), speaker: 3,
         timed_duration: None, custom_style: false, custom_reading: false, custom_tuning: Default::default(), tuning: None, pronounce: None });
         project.tracks[0].clips.push(voice.clone());
         let mut text = clip(id + 1, "字幕", id * 20, 20, ClipKind::Text);
@@ -408,7 +408,7 @@ fn restore_selected_voices_uses_each_profile_and_keeps_recordings_and_captions()
         text.position_x = volume;
         data.capture(Part::Audio, &voice).unwrap();
         data.capture(Part::Caption, &text).unwrap();
-        project.voice_characters.insert(name.into(), VoiceProfile::Configured {
+        project.voice_characters.insert(name.into(), VoiceProfile::Configured { source: Default::default(),
             style: 3, tuning: Default::default(), portrait: None, defaults: Some(Box::new(data)),
         });
     }

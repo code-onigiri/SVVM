@@ -1013,7 +1013,7 @@ mod tests {
         use crate::document::{History, Project, Track, VoiceLine, clip};
         let mut project = Project::sample();
         let mut voice = clip(1, "声", 5, 12, ClipKind::Audio);
-        voice.voice = Some(VoiceLine { character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
+        voice.voice = Some(VoiceLine { source: Default::default(), character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
         custom_style: false, custom_reading: false, custom_tuning: Default::default(),
         tuning: None, timed_duration: None, pronounce: None });
         let audio = ClipEffect::Gain { db: 3. };

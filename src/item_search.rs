@@ -298,7 +298,7 @@ mod tests {
     fn voice_face_hits_are_distinct_and_replace_together_without_changing_audio() {
         use crate::document::{ClipEffect, EditCommand, History, VoiceFace, VoiceLine};
         let mut voice = crate::document::clip(1, "声", 0, 30, ClipKind::Audio);
-        voice.voice = Some(VoiceLine { character: "A".into(), text: "声".into(), spoken_text: "声".into(), speaker: 3,
+        voice.voice = Some(VoiceLine { source: Default::default(), character: "A".into(), text: "声".into(), spoken_text: "声".into(), speaker: 3,
         custom_style: false, custom_reading: false, timed_duration: None, tuning: None, custom_tuning: Default::default(), pronounce: None });
         voice.source = Some("line.wav".into());
         voice.voice_face = Some(Box::new(VoiceFace {

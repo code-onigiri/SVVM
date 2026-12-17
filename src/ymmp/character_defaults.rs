@@ -78,6 +78,7 @@ pub(super) fn decode(character: &Value, fps: u32) -> Result<crate::voice_default
             let mut clip = crate::document::clip(3, "", 0, duration, ClipKind::Audio);
             clip.shared_keyframes = markers;
             clip.voice = Some(crate::document::VoiceLine {
+                source: crate::voice::Source::default(),
                 pronounce: None,
                 character: character["Name"].as_str().unwrap_or_default().into(),
                 text: "表情".into(), spoken_text: "表情".into(), custom_reading: false,

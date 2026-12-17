@@ -2734,7 +2734,7 @@ impl Gallery {
                                 files: true,
                                 directories: false,
                                 multiple: false,
-                                prompt: Some("VOICEVOXの話者設定を読み込む（JSON）".into()),
+                                prompt: Some("話者設定を読み込む（JSON）".into()),
                             });
                             let key = this.project_key.clone();
                             let generation = this.autosave_generation;
@@ -3892,7 +3892,7 @@ fn editor_menu_popup(
                     .when(matches!(pane, EditorPane::Preview), |row| row.track_focus(&view.edit_pane_focus))
             }))
             .child(controls::menu_separator(theme))
-            .child(controls::menu_group_label("VOICEVOX", theme))
+            .child(controls::menu_group_label("音声合成", theme))
             .child(editor_menu_command("キャラクター設定…", None, false, true, theme, cx, character_editor::open)
                 .menu_icon(Icon::AddPortrait, theme, true))
             .child(editor_menu_command("読み上げ辞書…", None, false, true, theme, cx, character_editor::open_pronunciation)
@@ -5067,6 +5067,7 @@ struct CaptionVoiceEdit {
     initial_timed: bool,
     timed: bool,
     style: gpui::Entity<TextInput>,
+    source: voice::Source,
     default_style: u32,
     styles: Vec<(u32, String)>,
     morph_base: Option<u32>,
@@ -5290,7 +5291,9 @@ fn begin_item_text_edit(view: &mut Gallery, target: ItemText, window: &mut Windo
     window.focus(&lines[0].0.read(cx).focus_handle(cx));
     let voice = pair.and_then(|(c, _)| c.voice.as_ref().map(|line| {
         let reading = dialogue_reading(line, &clip.name).into_owned();
-        let tuning = line.custom_tuning;
+        let profile = view.project.voice_characters.get(&line.character);
+        let source = profile.map_or(&line.source, document::VoiceProfile::source);
+        let tuning = if source == &line.source { line.custom_tuning } else { Default::default() };
         let mut input = |value: Option<f32>| cx.new(|cx| TextInput::new(
             value.map_or_else(String::new, |value| value.to_string()), view.theme, cx,
         ).with_height(22.));
@@ -5307,12 +5310,13 @@ fn begin_item_text_edit(view: &mut Gallery, target: ItemText, window: &mut Windo
             intonation: input(tuning.intonation),
             volume: input(tuning.volume),
             timing: [tuning.pre_phoneme_length, tuning.post_phoneme_length, tuning.pause_length_scale, tuning.additional_time].map(input),
-            default_style: view.project.voice_characters.get(&line.character).map_or(line.speaker, |p| p.settings().0),
+            source: source.clone(),
+            default_style: profile.map_or(line.speaker, |p| p.settings().0),
             styles: Vec::new(),
             morph_base: None,
             loading_styles: None,
             style: cx.new(|cx| TextInput::new(
-                if line.custom_style { line.speaker.to_string() } else { String::new() }, view.theme, cx,
+                if line.custom_style && source == &line.source { line.speaker.to_string() } else { String::new() }, view.theme, cx,
             ).with_height(22.)),
             morphing: [
                 cx.new(|cx| TextInput::new(tuning.morphing_style_id.map_or_else(String::new, |v| v.to_string()), view.theme, cx).with_height(22.)),
@@ -5525,7 +5529,7 @@ fn caption_dialog(edit: &CaptionEdit, project: &Project, palette: Palette, cx: &
                 ItemText::EffectColor2(_) => "終了色を編集",
                 ItemText::EffectText(_) => "エフェクトのデータを編集",
             }, palette.theme()))
-            .when(edit.generating, |panel| panel.child(div().p(px(12.)).child("VOICEVOXで音声を再生成中…")))
+            .when(edit.generating, |panel| panel.child(div().p(px(12.)).child("音声を再生成中…")))
             .when(!edit.generating && matches!(edit.target, ItemText::Caption), |panel| panel.child(caption_ranges::toolbar(edit, palette, cx)))
             .when(!edit.generating, |panel| panel.child(caption_fields(cx).id("caption-lines").gap(px(5.)).p(px(12.)).max_h(px(270.))
                 .overflow_y_scroll()
@@ -5582,7 +5586,7 @@ fn caption_dialog(edit: &CaptionEdit, project: &Project, palette: Palette, cx: &
                         "voice-style-list", palette, cx.listener(|view, _, _, cx| dialogue::toggle_styles(view, false, cx))))
                     .child(file_button("既定に戻す", "voice-style-reset", palette,
                         cx.listener(|view, _, window, cx| dialogue::select_style(view, false, String::new(), window, cx)))))
-                .child(div().flex().items_center().gap(px(5.)).pb(px(8.)).text_size(px(10.))
+                .when(voice.source.is_default(), |panel| panel.child(div().flex().items_center().gap(px(5.)).pb(px(8.)).text_size(px(10.))
                     .child("モーフィング先ID")
                     .child(div().flex_1().min_w_0().child(voice.morphing[0].clone()))
                     .child(file_button(if voice.morph_base.is_some() && voice.loading_styles.is_some() { "取得中…" }
@@ -5590,7 +5594,7 @@ fn caption_dialog(edit: &CaptionEdit, project: &Project, palette: Palette, cx: &
                         "voice-morph-list", palette, cx.listener(|view, _, _, cx| dialogue::toggle_styles(view, true, cx))))
                     .child(file_button("無効", "voice-morph-disable", palette,
                         cx.listener(|view, _, window, cx| dialogue::select_style(view, true, "-1".into(), window, cx))))
-                    .child("割合（％）").child(div().flex_1().min_w_0().child(voice.morphing[1].clone())))
+                    .child("割合（％）").child(div().flex_1().min_w_0().child(voice.morphing[1].clone()))))
                 .when(!voice.styles.is_empty(), |panel| {
                     let morphing = voice.morph_base.is_some();
                     let current = if morphing {
@@ -9572,7 +9576,7 @@ mod scene_placement_tests {
         clip.source = Some("0001.wav".into());
         assert_eq!(timeline_item_label(&project, &clip), "話者 (VOICEVOX 3)");
         assert_eq!(timeline_item_description(&project, &clip), "音声 / 0001.wav");
-        clip.voice = Some(document::VoiceLine {
+        clip.voice = Some(document::VoiceLine { source: Default::default(),
             pronounce: None,
             character: "話者".into(), speaker: 3, text: "明日\r\nまたね".into(), spoken_text: "あしたまたね".into(),
             custom_reading: true, custom_style: false, timed_duration: None, custom_tuning: Default::default(), tuning: None,
@@ -9598,7 +9602,7 @@ mod scene_placement_tests {
         let mut project = Project::sample();
         let mut voice = document::clip(1, "voice", 0, 30, ClipKind::Audio);
         voice.group_id = Some(7);
-        voice.voice = Some(document::VoiceLine {
+        voice.voice = Some(document::VoiceLine { source: Default::default(),
             pronounce: None,
             character: "ずんだもん".into(), speaker: 3, text: "こんにちは".into(), spoken_text: "こんにちは".into(),
             custom_reading: false, custom_style: false, timed_duration: None, custom_tuning: Default::default(), tuning: None,

@@ -92,7 +92,18 @@ pub(super) fn line(
     ambiguous_style: bool,
     recorded: bool,
 ) -> Result<Option<(VoiceLine, VoiceProfile)>, String> {
-    let speaker = crate::ymmp_voice::speaker(item)?.or_else(|| recorded.then_some(0));
+    let source: crate::voice::Source = item["SVVM"].get("Source")
+        .map(serde::Deserialize::deserialize)
+        .transpose()
+        .map_err(|error| format!("{label}: invalid Source: {error}"))?
+        .unwrap_or_default();
+    source.validate().map_err(|error| format!("{label}: {error}"))?;
+    let external = !source.is_default();
+    let speaker = if external {
+        item["SVVM"]["StyleID"].as_u64().and_then(|id| u32::try_from(id).ok())
+    } else {
+        crate::ymmp_voice::speaker(item)?.or_else(|| recorded.then_some(0))
+    };
     let Some(speaker) = speaker else {
         return Ok(None);
     };
@@ -110,7 +121,12 @@ pub(super) fn line(
     if character.is_empty() || text.trim().is_empty() {
         return Ok(None);
     }
-    let tuning = crate::ymmp_voice::tuning(item).map_err(|error| format!("{label}: {error}"))?;
+    let tuning = if external {
+        let tuning: crate::voice::VoiceTuning = serde::Deserialize::deserialize(&item["SVVM"]["Tuning"])
+            .map_err(|error| format!("{label}: invalid Tuning: {error}"))?;
+        tuning.validate()?;
+        tuning
+    } else { crate::ymmp_voice::tuning(item).map_err(|error| format!("{label}: {error}"))? };
     // Native VoiceParameter contains resolved values, not the fields pinned by the user.
     let custom_tuning = if let Some(value) = item["SVVM"].get("CustomTuning") {
         let custom: crate::voice::VoiceTuning = serde::Deserialize::deserialize(value)
@@ -118,20 +134,23 @@ pub(super) fn line(
         custom.validate().map_err(|error| format!("{label}: {error}"))?;
         custom
     } else { tuning };
-    let reading = (!recorded).then(|| crate::ymmp_voice::reading(item, text)).flatten();
+    let reading = if external {
+        item["SVVM"]["SpokenText"].as_str().map(str::to_owned)
+    } else { (!recorded).then(|| crate::ymmp_voice::reading(item, text)).flatten() };
     let custom_reading = reading.is_some() && item["SVVM"]["CustomReading"] != false;
     let timed_duration = item["SVVM"].get("TimedDuration").map(|duration| {
         duration.as_u64().filter(|&frames| frames > 0)
             .ok_or_else(|| format!("{label}: invalid TimedDuration"))
     }).transpose()?;
     let profile = VoiceProfile::Configured {
+        source: source.clone(),
         style: speaker,
         defaults: None,
         tuning: tuning.clone(),
         portrait: None,
     };
     Ok(Some((
-        VoiceLine { character: character.to_owned(),
+        VoiceLine { source, character: character.to_owned(),
         text: text.to_owned(),
         spoken_text: reading.unwrap_or_else(|| crate::caption_tags::spoken(text).into_owned()),
         custom_reading,
@@ -558,6 +577,15 @@ mod tests {
         assert_eq!((line.character.as_str(), line.text.as_str(), line.spoken_text.as_str(), line.speaker),
             ("録音", "収録音声", "収録音声", 0));
         assert_eq!(profile.settings().0, 0);
+        assert!(line.source.is_default());
+        let mut mixed = item.clone();
+        mixed["SVVM"] = json!({"Source":{"engine":"style_bert_vits2","model":"2","voice":"speaker"},
+            "StyleID":12, "SpokenText":"よみ", "Tuning":{"speed":1.5}});
+        let (restored, profile) = super::line(&mixed, "VoiceItem", None, false, true).unwrap().unwrap();
+        assert_eq!(restored.source, *profile.source());
+        assert_eq!(restored.source.engine, crate::voice::Engine::StyleBertVits2);
+        assert_eq!((restored.speaker, restored.spoken_text.as_str()), (12, "よみ"));
+        assert_eq!(profile.settings().1.speed, Some(1.5));
         assert_eq!(line.tuning, None);
         assert_eq!(fs::read(source_path.unwrap()).unwrap(), wav);
         fs::remove_dir_all(root).unwrap();

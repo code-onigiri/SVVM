@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    env,
     fs::{self, File, OpenOptions},
     io::Write,
     net::Ipv6Addr,
@@ -10,7 +9,11 @@ use std::{
 };
 
 
-const DEFAULT_BASE_URL: &str = "http://127.0.0.1:50021";
+mod coeiroink;
+mod engine;
+mod irodori;
+mod style_bert_vits2;
+pub(crate) use engine::{Engine, Source};
 const CURL_TIMEOUT: &str = "120";
 const STATUS_MARKER: &str = "\n__VOICEVOX_HTTP_STATUS__:";
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -128,27 +131,27 @@ impl VoiceTuning {
 
 pub(crate) struct Synthesis {
     pub(crate) intervals: Option<crate::lipsync::Intervals>,
-    pub(crate) pronounce: serde_json::Value,
+    pub(crate) pronounce: Option<serde_json::Value>,
 }
 
 pub(crate) fn synthesize(
-    text: &str, custom_reading: bool, speaker: u32, tuning: VoiceTuning, output: &Path,
+    source: &Source, text: &str, custom_reading: bool, speaker: u32, tuning: VoiceTuning, output: &Path,
     lipsync: bool, audio_query: Option<&serde_json::Value>,
 ) -> Result<Synthesis, String> {
-    with_synthesized_wav(text, custom_reading, speaker, tuning, output, audio_query, |temporary, query| {
+    with_synthesized_wav(source, text, custom_reading, speaker, tuning, output, audio_query, |temporary, query| {
         fs::hard_link(temporary, output)
             .map_err(|error| format!("Could not install synthesized audio without overwriting output: {error}"))?;
         Ok(Synthesis {
-            intervals: if lipsync { crate::lipsync::voicevox_intervals(&query.to_string()) } else { None },
-            pronounce: serde_json::json!({"AudioQuery":query}),
+            intervals: if lipsync { query.as_ref().and_then(|q| crate::lipsync::voicevox_intervals(&q.to_string())) } else { None },
+            pronounce: query.map(|q| serde_json::json!({"AudioQuery":q})),
         })
     })
 }
 
 pub(crate) fn audition(
-    text: &str, custom_reading: bool, speaker: u32, tuning: VoiceTuning, audio_query: Option<&serde_json::Value>,
+    source: &Source, text: &str, custom_reading: bool, speaker: u32, tuning: VoiceTuning, audio_query: Option<&serde_json::Value>,
 ) -> Result<File, String> {
-    with_synthesized_wav(text, custom_reading, speaker, tuning,
+    with_synthesized_wav(source, text, custom_reading, speaker, tuning,
         &std::env::temp_dir().join("svvm-preview.wav"), audio_query, |temporary, _| {
             File::open(temporary).map_err(|error| format!("試聴用の音声を開けません: {error}"))
         })
@@ -169,58 +172,96 @@ fn accent_kana(text: &str) -> Option<String> {
 
 
 fn with_synthesized_wav<T>(
-    text: &str, custom_reading: bool, speaker: u32, tuning: VoiceTuning, output: &Path, audio_query: Option<&serde_json::Value>,
-    consume: impl FnOnce(&Path, serde_json::Value) -> Result<T, String>,
+    source: &Source, text: &str, custom_reading: bool, speaker: u32, tuning: VoiceTuning,
+    output: &Path, audio_query: Option<&serde_json::Value>,
+    consume: impl FnOnce(&Path, Option<serde_json::Value>) -> Result<T, String>,
 ) -> Result<T, String> {
+    source.validate()?;
     tuning.validate()?;
-    let base_url = voicevox_base_url()?;
+    let engine = source.engine;
+    if engine != Engine::Voicevox && tuning.morphing_style_id.is_some_and(|id| id >= 0) {
+        return Err(format!("{} ではモーフィングを無効にしてください。", engine.label()));
+    }
+    let base = engine.base_url()?;
+    let (temporary, _file) = temporary_file(output)?;
+    let result = (|| {
+        let query = if engine.is_voicevox_api() {
+            compatible_synthesis(engine, &base, text, custom_reading, speaker, tuning, audio_query, &temporary)?
+        } else {
+            let run = match engine {
+                Engine::Coeiroink => coeiroink::synthesize,
+                Engine::StyleBertVits2 => style_bert_vits2::synthesize,
+                Engine::Irodori => irodori::synthesize,
+                _ => unreachable!(),
+            };
+            run(&base, source, speaker, text, tuning, &temporary)?;
+            None
+        };
+        parse_wav(&temporary)?;
+        consume(&temporary, query)
+    })();
+    let _ = fs::remove_file(&temporary);
+    result.map_err(|e| format!("{}: {e}", engine.label()))
+}
+
+fn compatible_synthesis(
+    engine: Engine, base_url: &str, text: &str, custom_reading: bool, speaker: u32, tuning: VoiceTuning,
+    audio_query: Option<&serde_json::Value>, output: &Path,
+) -> Result<Option<serde_json::Value>, String> {
+    // Aivis uses kana for ordinary text and supplies dummy, zero-duration moras.
+    let aivis = engine == Engine::AivisSpeech;
+    let audio_query = audio_query.filter(|_| !aivis);
     let mut data = if let Some(query) = audio_query {
         query.clone()
     } else {
-        let kana = custom_reading.then(|| accent_kana(text)).flatten();
+        let kana = (custom_reading && !aivis).then(|| accent_kana(text)).flatten();
         let url = format!("{base_url}/audio_query?text={}&speaker={speaker}",
             form_encode(if kana.is_some() { "" } else { text }));
         let response = curl("POST", &url, None, None)?;
         let (query, status) = response_status(&response)?;
-        ensure_success(status, "VOICEVOX audio query", query)?;
-        let mut data: serde_json::Value = serde_json::from_str(query).map_err(|e| format!("Invalid VOICEVOX audio query: {e}"))?;
+        ensure_success(status, "audio query", query)?;
+        let mut data: serde_json::Value = serde_json::from_str(query).map_err(|e| format!("Invalid audio query: {e}"))?;
         if let Some(kana) = kana {
             let url = format!("{base_url}/accent_phrases?text={}&speaker={speaker}&is_kana=true", form_encode(&kana));
             let response = curl("POST", &url, None, None)?;
             let (phrases, status) = response_status(&response)?;
-            ensure_success(status, "VOICEVOX accent phrases", phrases)?;
-            if !data.is_object() { return Err("Invalid VOICEVOX audio query".into()); }
+            ensure_success(status, "accent phrases", phrases)?;
+            if !data.is_object() { return Err("Invalid audio query".into()); }
             data["accent_phrases"] = serde_json::from_str(phrases).map_err(|e| format!("Invalid accent phrases: {e}"))?;
             data["kana"] = kana.into();
         }
         data
     };
-    crate::ymmp_voice::validate_query(&data)?;
+    if !aivis { crate::ymmp_voice::validate_query(&data)?; }
     apply_tuning(&mut data, tuning)?;
-    let query = data.to_string();
-    let (temporary, _file) = temporary_file(output)?;
-    let result = (|| {
-        let target = tuning.morphing_style_id.filter(|&id| id >= 0);
-        let url = if let Some(target) = target {
-            let rate = tuning.morphing_rate.unwrap_or(50.) / 100.;
-            format!("{base_url}/synthesis_morphing?base_speaker={speaker}&target_speaker={target}&morph_rate={rate}")
-        } else {
-            format!("{base_url}/synthesis?speaker={speaker}")
-        };
-        let status = curl("POST", &url, Some(&query), Some(&temporary))?;
-        let (_, status) = response_status(&status)?;
-        if !(200..300).contains(&status) {
-            let body = fs::read_to_string(&temporary).unwrap_or_default();
-            if let Some(target) = target {
-                return Err(format!("VOICEVOX モーフィング（{speaker} → {target}）に失敗しました。エンジンとスタイルの組み合わせを確認してください。HTTP {status}: {}", body.trim()));
-            }
-            ensure_success(status, "VOICEVOX synthesis", &body)?;
-        }
-        parse_wav(&temporary)?;
-        consume(&temporary, data)
-    })();
-    let _ = fs::remove_file(&temporary);
-    result
+    let target = tuning.morphing_style_id.filter(|&id| id >= 0);
+    let url = if let Some(target) = target {
+        let rate = tuning.morphing_rate.unwrap_or(50.) / 100.;
+        format!("{base_url}/synthesis_morphing?base_speaker={speaker}&target_speaker={target}&morph_rate={rate}")
+    } else {
+        format!("{base_url}/synthesis?speaker={speaker}")
+    };
+    request_wav(&url, Some(&data.to_string()), output).map_err(|e| match target {
+        Some(target) => format!("モーフィング（{speaker} → {target}）に失敗しました。スタイルの組み合わせを確認してください。{e}"),
+        None => e,
+    })?;
+    Ok((!aivis).then_some(data))
+}
+
+fn request_wav(url: &str, body: Option<&str>, output: &Path) -> Result<(), String> {
+    let response = curl("POST", url, body, Some(output))?;
+    let (_, status) = response_status(&response)?;
+    if !(200..300).contains(&status) {
+        ensure_success(status, "synthesis", &fs::read_to_string(output).unwrap_or_default())?;
+    }
+    Ok(())
+}
+
+fn get_json(url: &str) -> Result<serde_json::Value, String> {
+    let response = curl("GET", url, None, None)?;
+    let (body, status) = response_status(&response)?;
+    ensure_success(status, "話者一覧", body)?;
+    serde_json::from_str(body).map_err(|e| format!("話者一覧を読み込めません：{e}"))
 }
 
 pub fn duration_frames(path: &Path, fps_num: u32, fps_den: u32) -> Result<u64, String> {
@@ -241,20 +282,9 @@ pub fn duration_frames(path: &Path, fps_num: u32, fps_den: u32) -> Result<u64, S
     u64::try_from(frames).map_err(|_| "WAV duration exceeds frame range".into())
 }
 
-fn voicevox_base_url() -> Result<String, String> {
-    let base_url = match env::var("SVVM_VOICEVOX_URL") {
-        Ok(url) => url,
-        Err(env::VarError::NotPresent) => DEFAULT_BASE_URL.to_owned(),
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err("SVVM_VOICEVOX_URL must be valid UTF-8".into());
-        }
-    };
-    validate_voicevox_base_url(&base_url)
-}
-
-fn validate_voicevox_base_url(base_url: &str) -> Result<String, String> {
+fn validate_base_url(base_url: &str) -> Result<String, String> {
     let Some((scheme, rest)) = base_url.split_once("://") else {
-        return Err("SVVM_VOICEVOX_URL must be an absolute http:// or https:// URL".into());
+        return Err("must be an absolute http:// or https:// URL".into());
     };
     if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
         || rest.is_empty()
@@ -263,17 +293,17 @@ fn validate_voicevox_base_url(base_url: &str) -> Result<String, String> {
         || rest.contains('#')
         || rest.contains('@')
     {
-        return Err("SVVM_VOICEVOX_URL must be an absolute http:// or https:// URL without credentials, query, or fragment".into());
+        return Err("must be an absolute http:// or https:// URL without credentials, query, or fragment".into());
     }
     let authority = rest.split('/').next().unwrap_or_default();
     let host_port = if authority.starts_with('[') {
-        let end = authority.find(']').ok_or("SVVM_VOICEVOX_URL has an invalid IPv6 host")?;
+        let end = authority.find(']').ok_or("has an invalid IPv6 host")?;
         authority[1..end]
             .parse::<Ipv6Addr>()
-            .map_err(|_| "SVVM_VOICEVOX_URL has an invalid IPv6 host")?;
+            .map_err(|_| "has an invalid IPv6 host")?;
         let suffix = &authority[end + 1..];
         if !suffix.is_empty() && !suffix.starts_with(':') {
-            return Err("SVVM_VOICEVOX_URL has an invalid host".into());
+            return Err("has an invalid host".into());
         }
         suffix.strip_prefix(':')
     } else {
@@ -288,61 +318,79 @@ fn validate_voicevox_base_url(base_url: &str) -> Result<String, String> {
             })
             || parts.clone().count() > 1
         {
-            return Err("SVVM_VOICEVOX_URL has an invalid host".into());
+            return Err("has an invalid host".into());
         }
         parts.next()
     };
     if authority.is_empty() || host_port.is_some_and(|port| port.is_empty() || port.parse::<u16>().is_err()) {
-        return Err("SVVM_VOICEVOX_URL has an invalid host or port".into());
+        return Err("has an invalid host or port".into());
     }
     Ok(base_url.trim_end_matches('/').to_owned())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct Speaker {
+    #[serde(skip_deserializing)]
+    pub source: Source,
     pub name: String,
     pub styles: Vec<Style>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Style {
     pub id: u32,
     pub name: String,
+    #[serde(skip_serializing)]
     r#type: Option<String>,
 }
 
-pub(crate) fn speakers() -> Result<Vec<Speaker>, String> {
-    let response = curl("GET", &format!("{}/speakers", voicevox_base_url()?), None, None)?;
-    let (body, status) = response_status(&response)?;
-    ensure_success(status, "VOICEVOX 話者一覧", body)?;
-    parse_speakers(body)
+pub(crate) fn speakers(engine: Engine) -> Result<Vec<Speaker>, String> {
+    let base = engine.base_url()?;
+    let result = (|| match engine {
+        Engine::Coeiroink => coeiroink::speakers(&base),
+        Engine::StyleBertVits2 => style_bert_vits2::speakers(&base),
+        Engine::Irodori => irodori::speakers(&base),
+        _ => {
+            let response = curl("GET", &format!("{base}/speakers"), None, None)?;
+            let (body, status) = response_status(&response)?;
+            ensure_success(status, "話者一覧", body)?;
+            let mut speakers = parse_speakers(body)?;
+            for speaker in &mut speakers { speaker.source.engine = engine; }
+            Ok(speakers)
+        }
+    })();
+    result.map_err(|e| format!("{}: {e}", engine.label()))
 }
 
 fn parse_speakers(body: &str) -> Result<Vec<Speaker>, String> {
     let mut speakers: Vec<Speaker> = serde_json::from_str(body)
-        .map_err(|e| format!("VOICEVOXの話者一覧を読み込めません：{e}"))?;
+        .map_err(|e| format!("話者一覧を読み込めません：{e}"))?;
     for speaker in &mut speakers {
         speaker.styles.retain(|s| s.r#type.as_deref().is_none_or(|kind| kind == "talk"));
     }
     speakers.retain(|speaker| !speaker.styles.is_empty());
-    if speakers.is_empty() { return Err("VOICEVOXに読み上げ用の話者がありません。".into()); }
+    if speakers.is_empty() { return Err("読み上げ用の話者がありません。".into()); }
     Ok(speakers)
 }
 
-pub(crate) fn speaker_styles(style: u32) -> Result<Vec<(u32, String)>, String> {
-    let speaker = speakers()?.into_iter().find(|s| s.styles.iter().any(|v| v.id == style))
-        .ok_or_else(|| format!("VOICEVOXにスタイルID {style} の話者が見つかりません。"))?;
+pub(crate) fn speaker_styles(source: &Source, style: u32) -> Result<Vec<(u32, String)>, String> {
+    let speaker = speakers(source.engine)?.into_iter().find(|s| {
+        (source.voice.is_empty() || s.source.voice == source.voice)
+            && (source.engine != Engine::StyleBertVits2 || s.source.model == if source.model.is_empty() { "0" } else { &source.model })
+            && s.styles.iter().any(|v| v.id == style)
+    }).ok_or_else(|| format!("{} にスタイルID {style} の話者が見つかりません。", source.engine.label()))?;
     Ok(speaker.styles.into_iter().map(|s| {
         (s.id, format!("{} / {}（{}）", speaker.name, s.name, s.id))
     }).collect())
 }
 
-pub(crate) fn morphing_styles(base: u32) -> Result<Vec<(u32, String)>, String> {
-    let url = format!("{}/morphable_targets", voicevox_base_url()?);
+pub(crate) fn morphing_styles(source: &Source, base: u32) -> Result<Vec<(u32, String)>, String> {
+    if source.engine != Engine::Voicevox { return Err("モーフィングはVOICEVOX専用です。".into()); }
+    let url = format!("{}/morphable_targets", source.engine.base_url()?);
     let response = curl("POST", &url, Some(&format!("[{base}]")), None)?;
     let (body, status) = response_status(&response)?;
     ensure_success(status, "VOICEVOX モーフィング対象", body)?;
-    permitted_styles(body, speakers()?)
+    permitted_styles(body, speakers(source.engine)?)
 }
 
 fn permitted_styles(body: &str, speakers: Vec<Speaker>) -> Result<Vec<(u32, String)>, String> {
@@ -366,6 +414,7 @@ fn curl(method: &str, url: &str, body: Option<&str>, output: Option<&Path>) -> R
     let mut command = Command::new("curl");
     command.args([
         "--disable",
+        "--globoff",
         "--noproxy",
         "*",
         "--request",
@@ -401,13 +450,13 @@ fn curl(method: &str, url: &str, body: Option<&str>, output: Option<&Path>) -> R
             .take()
             .expect("curl stdin is piped")
             .write_all(body.as_bytes())
-            .map_err(|error| format!("Could not send request to VOICEVOX: {error}"))?;
+            .map_err(|error| format!("Could not send speech request: {error}"))?;
     }
     let result = child
         .wait_with_output()
-        .map_err(|error| format!("Could not wait for VOICEVOX response: {error}"))?;
+        .map_err(|error| format!("Could not wait for speech response: {error}"))?;
     if result.status.code() == Some(7) {
-        return Err(format!("Could not connect to VOICEVOX at {url}; check SVVM_VOICEVOX_URL and the engine status."));
+        return Err(format!("音声合成エンジンに接続できません。起動状態と接続先を確認してください: {}", url.split('?').next().unwrap()));
     }
     if !result.status.success() {
         return Err(format!(
@@ -419,17 +468,17 @@ fn curl(method: &str, url: &str, body: Option<&str>, output: Option<&Path>) -> R
             }
         ));
     }
-    String::from_utf8(result.stdout).map_err(|error| format!("VOICEVOX returned non-UTF-8 response: {error}"))
+    String::from_utf8(result.stdout).map_err(|error| format!("Engine returned non-UTF-8 response: {error}"))
 }
 
 fn response_status(response: &str) -> Result<(&str, u16), String> {
     let (body, status) = response
         .rsplit_once(STATUS_MARKER)
-        .ok_or_else(|| "VOICEVOX response did not include an HTTP status".to_owned())?;
+        .ok_or_else(|| "Response did not include an HTTP status".to_owned())?;
     let status = status
         .trim()
         .parse::<u16>()
-        .map_err(|_| "VOICEVOX returned an invalid HTTP status".to_owned())?;
+        .map_err(|_| "Engine returned an invalid HTTP status".to_owned())?;
     Ok((body, status))
 }
 
@@ -544,8 +593,9 @@ fn parse_wav(path: &Path) -> Result<(u64, u32), String> {
     let Some(data_size) = data else {
         return Err("Invalid WAV: missing data chunk".into());
     };
-    if encoding != 1 || channels == 0 || sample_rate == 0 || !matches!(bits, 8 | 16 | 24 | 32) {
-        return Err("Invalid WAV: expected integer PCM audio".into());
+    // scipy.io.wavfile (Style-Bert-VITS2) can return IEEE float audio.
+    if channels == 0 || sample_rate == 0 || !matches!((encoding, bits), (1, 8 | 16 | 24 | 32) | (3, 32)) {
+        return Err("Invalid WAV: expected PCM or float32 audio".into());
     }
     let expected_align = u32::from(channels) * u32::from(bits) / 8;
     let expected_byte_rate = sample_rate
@@ -629,14 +679,13 @@ mod tests {
     }
 
     #[test]
-    fn voicevox_base_url_defaults_and_validates_without_connecting() {
-        assert_eq!(validate_voicevox_base_url(DEFAULT_BASE_URL).unwrap(), DEFAULT_BASE_URL);
-        assert_eq!(validate_voicevox_base_url("https://voice.example:50021/api/").unwrap(), "https://voice.example:50021/api");
-        assert!(validate_voicevox_base_url("ftp://voice.example").is_err());
-        assert!(validate_voicevox_base_url("http://").is_err());
-        assert!(validate_voicevox_base_url("http://user@voice.example").is_err());
-        assert!(validate_voicevox_base_url("http://voice.example/path?query").is_err());
-        assert!(validate_voicevox_base_url("http://[not-ipv6]").is_err());
+    fn engine_base_url_validates_without_connecting() {
+        assert_eq!(validate_base_url("https://voice.example:50021/api/").unwrap(), "https://voice.example:50021/api");
+        assert!(validate_base_url("ftp://voice.example").is_err());
+        assert!(validate_base_url("http://").is_err());
+        assert!(validate_base_url("http://user@voice.example").is_err());
+        assert!(validate_base_url("http://voice.example/path?query").is_err());
+        assert!(validate_base_url("http://[not-ipv6]").is_err());
     }
 
     #[test]

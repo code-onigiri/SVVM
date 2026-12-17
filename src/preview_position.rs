@@ -422,7 +422,7 @@ mod tests {
             character: "A".into(), role: PortraitRole::Base, hide_when_no_speech: true,
         });
         let mut voice = clip(2, "voice", 10, 5, ClipKind::Audio);
-        voice.voice = Some(VoiceLine { character: "A".into(), speaker: 3, text: "a".into(), spoken_text: "a".into(),
+        voice.voice = Some(VoiceLine { source: Default::default(), character: "A".into(), speaker: 3, text: "a".into(), spoken_text: "a".into(),
         custom_reading: false, custom_style: false, timed_duration: None, custom_tuning: Default::default(), tuning: None, pronounce: None });
         project.tracks[0].clips = vec![voice];
         assert!(!has_preview_item(&project, &image, 9));

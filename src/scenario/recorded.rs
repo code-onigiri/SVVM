@@ -47,7 +47,7 @@ pub(crate) fn prepare(
         let audio_name = format!("{character}（録音）");
         let audio = Clip {
             portrait: None,
-            voice: Some(VoiceLine { character: character.clone(), text, spoken_text, custom_reading: false,
+            voice: Some(VoiceLine { source: profile.source().clone(), character: character.clone(), text, spoken_text, custom_reading: false,
             timed_duration: None, custom_tuning: Default::default(), speaker, custom_style: false,
             tuning: (tuning != Default::default()).then_some(tuning), pronounce: None }),
             recorded: true,

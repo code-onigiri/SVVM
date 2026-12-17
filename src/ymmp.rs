@@ -118,7 +118,7 @@ fn import_value(root: &Value, input: &Path, output: &Path) -> Result<Project, St
                     Ok(())
                 })?;
             }
-            project.voice_characters.insert(name.to_owned(), crate::document::VoiceProfile::Configured {
+            project.voice_characters.insert(name.to_owned(), crate::document::VoiceProfile::Configured { source: Default::default(),
                 style, tuning, portrait, defaults,
             });
         }
@@ -2790,7 +2790,7 @@ mod import_tests {
         let defaults = crate::voice::VoiceTuning {
             speed: Some(1.25), volume: Some(0.8), additional_time: Some(0.5), morphing_style_id: Some(1), ..Default::default()
         };
-        project.voice_characters.insert("A".into(), crate::document::VoiceProfile::Configured {
+        project.voice_characters.insert("A".into(), crate::document::VoiceProfile::Configured { source: Default::default(),
             style: 3, tuning: defaults, portrait: None, defaults: None,
         });
         let custom = crate::voice::VoiceTuning {

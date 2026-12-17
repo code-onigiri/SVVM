@@ -1766,7 +1766,7 @@ mod tests {
 
         let tuning = crate::voice::VoiceTuning::from_fields(["1.25", "-0.1", "0.8", ""]).unwrap()
             .with_timing(["0.25", "0.5", "1.25"]).unwrap().with_morphing(["1", "25"]).unwrap();
-        project.voice_characters.insert("Alice".into(), crate::document::VoiceProfile::Configured {
+        project.voice_characters.insert("Alice".into(), crate::document::VoiceProfile::Configured { source: Default::default(),
             style: 3, tuning, portrait: None, defaults: None,
         });
         let profiles = dir.join("profiles.ymmp");
@@ -2127,7 +2127,7 @@ mod tests {
         assert_eq!(character["TachieDefaultFaceParameter"]["Face"], format!("{PORTABLE_ROOT}eye.png"));
         let restored = crate::ymmp::import(&output, &native).unwrap();
         let mut audio = clip(1, "audio", 100, 80, ClipKind::Audio);
-        audio.voice = Some(VoiceLine { character: "A".into(), speaker: 3, text: "new".into(), spoken_text: "new".into(),
+        audio.voice = Some(VoiceLine { source: Default::default(), character: "A".into(), speaker: 3, text: "new".into(), spoken_text: "new".into(),
         custom_reading: false, custom_style: false, timed_duration: None,
         custom_tuning: Default::default(), tuning: None, pronounce: None });
         let mut text = clip(2, "new", 100, 80, ClipKind::Text);
@@ -2161,7 +2161,7 @@ mod tests {
         project.tracks.clear();
         let mut defaults = crate::voice_defaults::Defaults::default();
         let mut voice = crate::document::clip(1, "voice", 0, 30, ClipKind::Audio);
-        voice.voice = Some(crate::document::VoiceLine {
+        voice.voice = Some(crate::document::VoiceLine { source: Default::default(),
             pronounce: None,
             character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
             custom_reading: false, custom_style: false, timed_duration: None,
@@ -2172,7 +2172,7 @@ mod tests {
             effects: vec![crate::document::ClipEffect::Grayscale],
         }));
         defaults.capture(crate::voice_defaults::Part::Face, &voice).unwrap();
-        project.voice_characters.insert("A".into(), crate::document::VoiceProfile::Configured {
+        project.voice_characters.insert("A".into(), crate::document::VoiceProfile::Configured { source: Default::default(),
             style: 3, tuning: Default::default(), portrait: Some(folder.to_str().unwrap().into()),
             defaults: Some(Box::new(defaults)),
         });
@@ -2224,7 +2224,7 @@ mod tests {
         project.tracks = (1..=3).map(Track::empty_layer).collect();
         let mut audio = clip(1, "voice", 0, 20, ClipKind::Audio);
         audio.group_id = Some(1);
-        audio.voice = Some(VoiceLine { character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
+        audio.voice = Some(VoiceLine { source: Default::default(), character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
         custom_reading: false, custom_style: false, timed_duration: None, custom_tuning: Default::default(), tuning: None, pronounce: None });
         project.tracks[0].clips.push(audio);
         let mut caption = clip(2, "声", 0, 20, ClipKind::Text);
@@ -2306,7 +2306,7 @@ mod tests {
             hard_border: true,
         }];
         let mut voice = crate::document::clip(1, "voice", 20, 10, ClipKind::Audio);
-        voice.voice = Some(VoiceLine { character: "Character".into(), speaker: 3, text: "hello".into(), spoken_text: "hello".into(),
+        voice.voice = Some(VoiceLine { source: Default::default(), character: "Character".into(), speaker: 3, text: "hello".into(), spoken_text: "hello".into(),
         custom_reading: false, custom_style: false, timed_duration: None,
         custom_tuning: Default::default(), tuning: None, pronounce: None });
         voice.voice_face = Some(Box::new(crate::document::VoiceFace {
@@ -2349,7 +2349,7 @@ mod tests {
         let mut audio = clip(1, "voice", 0, 30, ClipKind::Audio);
         audio.group_id = Some(2);
         audio.shared_keyframes = vec![10];
-        audio.voice = Some(VoiceLine { character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "こえ".into(),
+        audio.voice = Some(VoiceLine { source: Default::default(), character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "こえ".into(),
         custom_reading: true, custom_style: false, timed_duration: None, custom_tuning: Default::default(), tuning: None, pronounce: None });
         let mut caption = clip(2, "声", 0, 30, ClipKind::Text);
         caption.group_id = audio.group_id;
@@ -2431,7 +2431,7 @@ mod tests {
     #[test]
     fn voice_items_export_echo_values_and_reject_invalid_ranges() {
         let mut clip = crate::document::clip(1, "voice", 0, 10, ClipKind::Audio);
-        clip.voice = Some(crate::document::VoiceLine {
+        clip.voice = Some(crate::document::VoiceLine { source: Default::default(),
             pronounce: None,
             character: "speaker".into(),
             speaker: 1,

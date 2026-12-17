@@ -41,6 +41,10 @@ fn add(list: &mut Vec<Value>, name: &str, description: &str, fields: &[&str]) {
             "ids" => json!({"type":"array","items":{"type":"integer","minimum":0},"minItems":1}),
             "steps" => json!({"type":"array","minItems":1,"maxItems":100,"items":{"type":"object","properties":{
                 "name":{"type":"string"},"arguments":{"type":"object"}},"required":["name","arguments"],"additionalProperties":false}}),
+            "engine" => json!({"type":"string","enum":voice::Engine::ALL}),
+            "source" if name == "svvm_synthesize_dialogue" => json!({"type":"object","required":["engine"],
+                "properties":{"engine":{"type":"string","enum":voice::Engine::ALL},"model":{"type":"string"},"voice":{"type":"string"}},
+                "additionalProperties":false}),
             "settings" | "style" | "parameters" | "tuning" | "effect" => json!({"type":"object"}),
             "interval" | "attenuation" | "blink_interval" | "blink_duration" => json!({"type":"number"}),
             "x" | "y" | "z" | "scale" | "opacity" | "rotation" | "volume" | "pan" | "speed" | "seconds"
@@ -554,6 +558,35 @@ pub(super) fn run(root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_tool_schemas_accept_optional_engine_and_source_objects() {
+        let tools = Tools::new();
+        let (speakers, _) = tools.find("svvm_voicevox_speakers").unwrap();
+        let (synthesize, _) = tools.find("svvm_synthesize_dialogue").unwrap();
+        let (import, _) = tools.find("svvm_import_zundamon").unwrap();
+        let speakers_args = json!({"engine":"coeiroink"});
+        let synthesize_args = json!({
+            "project":"a.json",
+            "output":"b.json",
+            "character":"speaker",
+            "text":"hello",
+            "frame":0,
+            "source":{"engine":"voicevox","model":"","voice":""}
+        });
+        validate(speakers, &speakers_args, false).unwrap();
+        validate(synthesize, &synthesize_args, false).unwrap();
+        assert_eq!(import["properties"]["source"]["type"], "string");
+        assert!(validate(speakers, &json!({"engine":4}), false).is_err());
+        assert!(validate(synthesize, &json!({
+            "project":"a.json",
+            "output":"b.json",
+            "character":"speaker",
+            "text":"hello",
+            "frame":0,
+            "source":[]
+        }), false).is_err());
+    }
 
     #[test]
     fn batch_commits_once_or_not_at_all() {

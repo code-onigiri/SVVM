@@ -30,7 +30,7 @@ struct Dialogue<'a> {
 fn dialogue(project: &Project, voice_id: u64) -> Result<Dialogue<'_>, String> {
     let all = || project.tracks.iter().flat_map(|track| track.clips.iter().map(move |clip| (track.id, clip)));
     let audio = all().find(|(_, clip)| clip.id == voice_id && matches!(clip.kind, ClipKind::Audio) && clip.voice.is_some())
-        .ok_or("再生成するVOICEVOX音声が見つかりません。")?;
+        .ok_or("再生成する音声が見つかりません。")?;
     let group = audio.1.group_id.ok_or("音声がグループ化されていません。")?;
     let audio_end = audio.1.start_frame.checked_add(audio.1.duration_frames).ok_or("音声範囲がタイムラインを超えています。")?;
     let mut caption = None;
@@ -357,7 +357,7 @@ fn ripple_retake_preserves_gaps_keys_and_history_without_splitting_groups() {
     let line = |duration| {
         let mut audio = Track::empty_layer(1);
         let mut text = Track::empty_layer(2);
-        audio.clips.push(Clip { portrait: None, voice: Some(VoiceLine { character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
+        audio.clips.push(Clip { portrait: None, voice: Some(VoiceLine { source: Default::default(), character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
             custom_reading: false, custom_style: false, timed_duration: None, custom_tuning: Default::default(), tuning: None, pronounce: None }),
         source: Some("voice.wav".into()), group_id: Some(1),
         ..clip(1, "A", 0, duration, ClipKind::Audio) });
@@ -421,7 +421,7 @@ fn ripple_retake_preserves_gaps_keys_and_history_without_splitting_groups() {
 fn portrait_folder_action_rejects_locked_or_ambiguous_groups() {
     use crate::document::{clip, VoiceLine};
     let voice = Clip { portrait: None, group_id: Some(9),
-    voice: Some(VoiceLine { character: "A".into(), text: "声".into(), spoken_text: "声".into(),
+    voice: Some(VoiceLine { source: Default::default(), character: "A".into(), text: "声".into(), spoken_text: "声".into(),
         custom_reading: false, custom_style: false, timed_duration: None, custom_tuning: Default::default(), speaker: 3, tuning: None, pronounce: None }),
     ..clip(1, "A", 0, 10, ClipKind::Audio) };
     let caption = Clip { portrait: None, group_id: Some(9), ..clip(2, "声", 0, 10, ClipKind::Text) };
@@ -529,7 +529,7 @@ fn portrait_folder_action_rejects_locked_or_ambiguous_groups() {
 fn character_switch_can_remove_portraits_and_undo() {
     use crate::document::{clip, History, VoiceLine};
 
-    let voice = |character: &str| VoiceLine { character: character.into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
+    let voice = |character: &str| VoiceLine { source: Default::default(), character: character.into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
     custom_reading: false, custom_style: false, timed_duration: None, custom_tuning: Default::default(), tuning: None, pronounce: None };
     let mut project = Project::sample();
     project.tracks = vec![Track::empty_layer(1), Track::empty_layer(2), Track::empty_layer(3)];
@@ -563,7 +563,7 @@ fn character_switch_can_remove_portraits_and_undo() {
 fn character_switch_appearance_uses_a_layer_free_after_ripple_and_undo() {
     use crate::document::{clip, History, VoiceLine};
 
-    let voice = |character: &str| VoiceLine { character: character.into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
+    let voice = |character: &str| VoiceLine { source: Default::default(), character: character.into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
     custom_reading: false, custom_style: false, timed_duration: None, custom_tuning: Default::default(), tuning: None, pronounce: None };
     let mut project = Project::sample();
     project.tracks = vec![Track::empty_layer(1), Track::empty_layer(2), Track::empty_layer(3), Track::empty_layer(4)];

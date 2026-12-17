@@ -62,7 +62,7 @@ mod tests {
 
         let mut defaults = crate::voice_defaults::Defaults::default();
         let mut sample = crate::document::clip(900, "", 10, 20, ClipKind::Audio);
-        sample.voice = Some(crate::document::VoiceLine {
+        sample.voice = Some(crate::document::VoiceLine { source: Default::default(),
             pronounce: None,
             character: "A".into(), speaker: 1, text: "声".into(), spoken_text: "声".into(),
             custom_style: false, custom_reading: false, custom_tuning: Default::default(),
@@ -71,7 +71,7 @@ mod tests {
         sample.voice_face = Some(Box::new(VoiceFace { source: Some(face.to_string_lossy().into_owned()), effects: Vec::new() }));
         sample.shared_keyframes.push(15);
         defaults.capture(crate::voice_defaults::Part::Face, &sample).unwrap();
-        let profile = VoiceProfile::Configured {
+        let profile = VoiceProfile::Configured { source: Default::default(),
             style: 1, tuning: Default::default(), portrait: Some(dir.to_string_lossy().into_owned()), defaults: Some(Box::new(defaults)),
         };
         let mut project = Project::sample();
@@ -90,7 +90,7 @@ mod tests {
     #[test]
     fn missing_portrait_image_is_an_error() {
         let dir = directory();
-        let profile = VoiceProfile::Configured {
+        let profile = VoiceProfile::Configured { source: Default::default(),
             style: 1, tuning: Default::default(), portrait: Some(dir.to_string_lossy().into_owned()), defaults: None,
         };
         assert!(create(&Project::sample(), "A", &profile, PortraitRole::Base).is_err());

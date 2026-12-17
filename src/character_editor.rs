@@ -3,6 +3,7 @@ use crate::{document::{EditCommand, VoiceProfile}, voice::VoiceTuning};
 use dynamic_aero2_for_gpui::{Palette, ThemeKind, controls, text_input::{TextInput, TextInputEvent}};
 use gpui::{App, Context, Entity, FocusHandle, Focusable, IntoElement, Subscription, Window, div, prelude::*, px, rgba};
 use std::{collections::BTreeMap, rc::Rc};
+use crate::voice::Engine;
 
 use crate::voice_defaults::{Defaults, Part};
 
@@ -18,6 +19,9 @@ struct Row {
     key: usize,
     name: Field,
     style: Field,
+    engine: crate::voice::Engine,
+    model: Field,
+    voice: Field,
     layer: Option<Field>,
     color: Option<Field>,
     shortcut: Option<Field>,
@@ -35,8 +39,10 @@ pub(super) struct Edit {
     pub(super) focus: FocusHandle,
     error: Option<&'static str>,
     speakers: Vec<crate::voice::Speaker>,
+    speakers_engine: Option<crate::voice::Engine>,
     loading: Option<gpui::Task<()>>,
     picker: Option<usize>,
+    engine_picker: Option<usize>,
     choosing_folder: bool,
     copy_from: Option<(u64, Option<u64>, bool)>,
 }
@@ -44,6 +50,7 @@ pub(super) struct Edit {
 impl Edit {
     pub(super) fn is_composing(&self, cx: &App) -> bool {
         self.rows.iter().any(|row| row.name.0.read(cx).is_composing() || row.style.0.read(cx).is_composing()
+            || row.model.0.read(cx).is_composing() || row.voice.0.read(cx).is_composing()
             || row.layer.iter().any(|field| field.0.read(cx).is_composing())
             || row.color.iter().any(|field| field.0.read(cx).is_composing())
             || row.shortcut.iter().any(|field| field.0.read(cx).is_composing())
@@ -69,7 +76,7 @@ fn synthesis_profile(line: &crate::document::VoiceLine, current: Option<&VoicePr
     let defaults = current.map_or_else(VoiceTuning::default, |profile| profile.settings().1);
     let tuning = line.custom_tuning.with_defaults(line.tuning.unwrap_or_default()).with_defaults(defaults);
     VoiceProfile::Configured {
-        style: line.speaker, tuning, portrait: current.and_then(VoiceProfile::portrait).map(str::to_owned),
+        source: line.source.clone(), style: line.speaker, tuning, portrait: current.and_then(VoiceProfile::portrait).map(str::to_owned),
         defaults: current.and_then(VoiceProfile::defaults).cloned().map(Box::new),
     }
 }
@@ -89,7 +96,8 @@ fn open_kind(view: &mut Gallery, kind: Kind, draft: Option<(String, VoiceProfile
     let theme = view.theme;
     let focus = cx.focus_handle();
     let mut edit = Edit { rows: Vec::new(), next_key: 0, kind, focus, error: None,
-        speakers: Vec::new(), loading: None, picker: None, choosing_folder: false, copy_from: None };
+        speakers: Vec::new(), speakers_engine: None, loading: None, picker: None, engine_picker: None,
+        choosing_folder: false, copy_from: None };
     if let Some((name, profile)) = &draft {
         edit.rows.push(make_row(0, name, &profile.settings().0.to_string(), Some(profile), theme, window, cx));
         edit.next_key = 1;
@@ -119,13 +127,14 @@ fn open_kind(view: &mut Gallery, kind: Kind, draft: Option<(String, VoiceProfile
 #[test]
 fn synthesis_defaults_preserve_portrait_and_override_only_specified_parameters() {
     let current = VoiceProfile::Configured {
-        style: 1, portrait: Some("/portrait".into()), defaults: None,
+        source: crate::voice::Source::default(), style: 1, portrait: Some("/portrait".into()), defaults: None,
         tuning: VoiceTuning { pitch: Some(0.1), speed: Some(0.9), ..Default::default() },
     };
     let line = crate::document::VoiceLine {
         pronounce: None,
         speaker: 3, character: "A".into(), text: "声".into(), spoken_text: "こえ".into(),
         custom_style: true, custom_reading: true, timed_duration: None,
+        source: Default::default(),
         tuning: Some(VoiceTuning { speed: Some(1.1), volume: Some(1.), ..Default::default() }),
         custom_tuning: VoiceTuning { volume: Some(0.), ..Default::default() },
     };
@@ -147,8 +156,10 @@ fn make_row(key: usize, name: &str, style: &str, profile: Option<&VoiceProfile>,
         });
         (input, subscription)
     };
+    let source = profile.map(VoiceProfile::source).cloned().unwrap_or_default();
     Row {
         key, name: make_input(name.to_owned(), window, cx), style: make_input(style.to_owned(), window, cx),
+        engine: source.engine, model: make_input(source.model, window, cx), voice: make_input(source.voice, window, cx),
         layer: profile.map(|profile| make_input(profile.defaults().map_or(0, |defaults| defaults.layer).to_string(), window, cx)),
         color: profile.map(|profile| make_input(profile.defaults().and_then(|defaults| defaults.color).map_or_else(String::new, |color| format!("#{color:08X}")), window, cx)),
         shortcut: profile.map(|profile| make_input(profile.defaults().and_then(|defaults| defaults.shortcut).map_or_else(String::new, |key| key.label()), window, cx)),
@@ -251,8 +262,18 @@ fn finish(view: &mut Gallery, action: Finish, window: &mut Window, cx: &mut Cont
                     }
                 }
                 let defaults = defaults.filter(|d| !d.is_empty());
-                let profile = if tuning == VoiceTuning::default() && portrait.is_none() && defaults.is_none() { VoiceProfile::Style(style) }
-                    else { VoiceProfile::Configured { style, tuning, portrait, defaults } };
+                let source = crate::voice::Source {
+                    engine: row.engine,
+                    model: row.model.0.read(cx).text().trim().to_owned(),
+                    voice: row.voice.0.read(cx).text().trim().to_owned(),
+                };
+                if source.validate().is_err() || (source.engine == Engine::Irodori && style != 0) {
+                    edit.error = Some("音声エンジンの設定を確認してください。");
+                    cx.notify();
+                    return;
+                }
+                let profile = if source.is_default() && tuning == VoiceTuning::default() && portrait.is_none() && defaults.is_none() { VoiceProfile::Style(style) }
+                    else { VoiceProfile::Configured { source, style, tuning, portrait, defaults } };
                 if characters.insert(name, profile).is_some() {
                     edit.error = Some("同じキャラクター名は登録できません。"); cx.notify(); return;
                 }
@@ -380,30 +401,50 @@ fn import_zundamon(view: &mut Gallery, key: usize, window: &mut Window, cx: &mut
     }).detach();
 }
 
-fn toggle_picker(view: &mut Gallery, key: usize, cx: &mut Context<Gallery>) {
+fn toggle_picker(view: &mut Gallery, key: usize, engine: Engine, cx: &mut Context<Gallery>) {
     let Some(edit) = &mut view.character_edit else { return };
     if edit.is_composing(cx) { return; }
     edit.error = None;
-    edit.picker = (edit.picker != Some(key)).then_some(key);
-    if edit.picker.is_none() {
-        edit.loading = None;
-    } else if edit.speakers.is_empty() && edit.loading.is_none() {
-        edit.loading = Some(cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async { crate::voice::speakers() }).await;
-            let _ = this.update(cx, |view, cx| {
-                let Some(edit) = &mut view.character_edit else { return };
-                edit.loading = None;
-                match result {
-                    Ok(speakers) => edit.speakers = speakers,
-                    Err(_) => {
-                        edit.picker = None;
-                        edit.error = Some("話者一覧を取得できません。VOICEVOXの起動と接続先を確認してください。");
+    edit.engine_picker = None;
+    // Dropping the task also cancels delivery of a stale catalog.
+    edit.loading = None;
+    if edit.picker == Some(key) {
+        edit.picker = None;
+    } else {
+        edit.picker = Some(key);
+        if edit.speakers_engine != Some(engine) {
+            edit.speakers.clear();
+            edit.loading = Some(cx.spawn(async move |this, cx| {
+                let result = cx.background_executor().spawn(async move { crate::voice::speakers(engine) }).await;
+                let _ = this.update(cx, |view, cx| {
+                    let Some(edit) = &mut view.character_edit else { return };
+                    edit.loading = None;
+                    match result {
+                        Ok(speakers) => {
+                            edit.speakers = speakers;
+                            edit.speakers_engine = Some(engine);
+                        }
+                        Err(_) => {
+                            edit.picker = None;
+                            edit.error = Some("話者一覧を取得できません。エンジンの起動と接続先を確認してください。");
+                        }
                     }
-                }
-                cx.notify();
-            });
-        }));
+                    cx.notify();
+                });
+            }));
+            edit.speakers_engine = None;
+        }
     }
+    cx.notify();
+}
+
+fn toggle_engines(view: &mut Gallery, key: usize, cx: &mut Context<Gallery>) {
+    let Some(edit) = &mut view.character_edit else { return };
+    if edit.is_composing(cx) { return; }
+    edit.loading = None;
+    edit.picker = None;
+    edit.engine_picker = (edit.engine_picker != Some(key)).then_some(key);
+    edit.error = None;
     cx.notify();
 }
 
@@ -413,20 +454,46 @@ fn choose_style(view: &mut Gallery, speaker: usize, style: usize, window: &mut W
     let Some(key) = edit.picker.take() else { return };
     let speaker = &edit.speakers[speaker];
     let id = speaker.styles[style].id;
-    if let Some(row) = edit.rows.iter().find(|row| row.key == key) {
+    let source = &speaker.source;
+    if let Some(row) = edit.rows.iter_mut().find(|row| row.key == key) {
+        row.engine = source.engine;
+        row.model.0.update(cx, |field, cx| field.set_text(source.model.clone(), cx));
+        row.voice.0.update(cx, |field, cx| field.set_text(source.voice.clone(), cx));
         row.style.0.update(cx, |field, cx| field.set_text(id.to_string(), cx));
         if row.name.0.read(cx).text().trim().is_empty() {
             row.name.0.update(cx, |field, cx| field.set_text(speaker.name.clone(), cx));
         }
         window.focus(&row.name.0.read(cx).focus_handle(cx));
     } else {
-        let row = make_row(key, &speaker.name, &id.to_string(), Some(&VoiceProfile::Style(id)), view.theme, window, cx);
+        let profile = VoiceProfile::Configured {
+            source: speaker.source.clone(), style: id, tuning: VoiceTuning::default(), portrait: None, defaults: None,
+        };
+        let row = make_row(key, &speaker.name, &id.to_string(), Some(&profile), view.theme, window, cx);
         edit.next_key += 1;
         window.focus(&row.name.0.read(cx).focus_handle(cx));
         edit.rows.push(row);
     }
     edit.error = None;
     cx.notify();
+}
+
+fn choose_engine(view: &mut Gallery, key: usize, engine: Engine, cx: &mut Context<Gallery>) {
+    let Some(edit) = &mut view.character_edit else { return };
+    if edit.is_composing(cx) { return; }
+    if key == edit.next_key { return toggle_picker(view, key, engine, cx); }
+    edit.engine_picker = None;
+    cx.notify();
+    let Some(row) = edit.rows.iter_mut().find(|row| row.key == key) else { return };
+    if row.engine == engine { return; }
+    row.engine = engine;
+    row.style.0.update(cx, |field, cx| field.set_text("0", cx));
+    if let Some(fields) = &row.settings {
+        for (input, _) in &fields[1..9] {
+            input.update(cx, |field, cx| field.set_text(String::new(), cx));
+        }
+    }
+    row.model.0.update(cx, |field, cx| field.set_text(if engine == Engine::StyleBertVits2 { "0" } else { "" }, cx));
+    row.voice.0.update(cx, |field, cx| field.set_text(if engine == Engine::Irodori { "none" } else { "" }, cx));
 }
 
 fn set_default(view: &mut Gallery, index: usize, part: Part, source: Option<u64>, cx: &mut Context<Gallery>) {
@@ -460,6 +527,7 @@ fn copied_character_names_skip_existing_names() {
 fn row_action(view: &mut Gallery, action: RowAction, window: &mut Window, cx: &mut Context<Gallery>) {
     let Some(edit) = &mut view.character_edit else { return };
     edit.picker = None;
+    edit.engine_picker = None;
     edit.loading = None;
     match action {
         RowAction::Add => {
@@ -476,7 +544,11 @@ fn row_action(view: &mut Gallery, action: RowAction, window: &mut Window, cx: &m
             let name = unique_copy_name(source.name.0.read(cx).text(), |candidate|
                 edit.rows.iter().any(|row| row.name.0.read(cx).text() == candidate));
             let style = source.style.0.read(cx).text().to_owned();
-            let mut row = make_row(edit.next_key, &name, &style, Some(&VoiceProfile::Style(0)), view.theme, window, cx);
+            let source_profile = VoiceProfile::Configured {
+                source: crate::voice::Source { engine: source.engine, model: source.model.0.read(cx).text().to_owned(), voice: source.voice.0.read(cx).text().to_owned() },
+                style: style.parse().unwrap_or_default(), tuning: VoiceTuning::default(), portrait: None, defaults: None,
+            };
+            let mut row = make_row(edit.next_key, &name, &style, Some(&source_profile), view.theme, window, cx);
             edit.next_key += 1;
             row.defaults = source.defaults.clone();
             if let Some(defaults) = &mut row.defaults { defaults.shortcut = None; }
@@ -506,7 +578,7 @@ fn action_button(label: &'static str, id: &'static str, palette: Palette, cx: &m
 pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -> impl IntoElement {
     let theme = palette.theme();
     let (title, name_label, value_label, help) = match edit.kind {
-        Kind::Character => ("キャラクター設定", "キャラクター名", "スタイルID", "空欄はVOICEVOXの既定値を使います。調整は新しいセリフと台本の音声にのみ反映されます。"),
+        Kind::Character => ("キャラクター設定", "キャラクター名", "スタイルID", "調声は空欄で既定値。エンジンを変更するとスタイルと話速・余韻以外の調声をリセットします。"),
         Kind::Pronunciation => ("単語の読み", "単語", "読み", "登録した単語の読みは、新しく生成する音声にのみ反映されます。字幕は変更されません。"),
     };
     div().absolute().inset_0().occlude().bg(rgba(0x00000050)).flex().items_center().justify_center().p(px(12.))
@@ -527,6 +599,8 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                     .child(div().w(px(60.))))
                 .child(div().id("character-rows").flex().flex_col().gap(px(6.)).max_h(px(280.)).overflow_y_scroll()
                     .children(edit.rows.iter().enumerate().map(|(index, row)| {
+                        let key = row.key;
+                        let engine = row.engine;
                         div().id(("character-row", row.key)).flex().flex_col().gap(px(4.)).flex_shrink_0()
                             .child(div().flex().items_center().gap(px(6.))
                                 .child(div().flex_1().child(row.name.0.clone()))
@@ -535,13 +609,25 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                                 .when(row.settings.is_some(), |fields| {
                                     let key = row.key;
                                     fields.child(file_button(if edit.picker == Some(key) { "閉じる" } else { "選択…" },
-                                        "pick-character", palette, cx.listener(move |view, _, _, cx| toggle_picker(view, key, cx))).w(px(60.)))
+                                        "pick-character", palette, cx.listener(move |view, _, _, cx| toggle_picker(view, key, engine, cx))).w(px(60.)))
                                 })
                                 .children(row.settings.iter().flatten().take(4).map(|field| div().w(px(76.)).child(field.0.clone())))
                                 .when(edit.kind == Kind::Character, |buttons| buttons.child(action_button(
                                     "複製", "character-duplicate", palette, cx, RowAction::Duplicate(index)).w(px(60.))))
                                 .child(action_button("削除", "character-remove", palette, cx, RowAction::Remove(index)).w(px(60.))))
                             .children(row.settings.as_ref().map(|fields| div().flex().flex_col().gap(px(4.))
+                                .child(div().flex().items_center().gap(px(6.))
+                                    .child(div().w(px(92.)).child("音声エンジン"))
+                                    .child(file_button(engine.label(), "character-engine", palette,
+                                        cx.listener(move |view, _, _, cx| toggle_engines(view, key, cx))).w(px(150.)))
+                                    .when(engine == Engine::StyleBertVits2, |bar| bar
+                                        .child("モデルID").child(div().w(px(75.)).child(row.model.0.clone()))
+                                        .child("話者名").child(div().flex_1().min_w_0().child(row.voice.0.clone())))
+                                    .when(engine == Engine::Irodori, |bar| bar
+                                        .child("音声名").child(div().w(px(120.)).child(row.voice.0.clone()))
+                                        .child("声質の説明（none のみ）").child(div().flex_1().min_w_0().child(row.model.0.clone())))
+                                    .when(engine == Engine::Coeiroink, |bar| bar
+                                        .child("話者UUID（任意）").child(div().flex_1().min_w_0().child(row.voice.0.clone()))))
                                 .when_some(row.color.as_ref(), |body, field| {
                                     let preview = crate::ymmp::parse_argb_hex(field.0.read(cx).text().trim());
                                     let input = field.0.clone();
@@ -611,11 +697,18 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                 .child(div().flex().gap(px(6.))
                     .child(action_button("追加", "character-add", palette, cx, RowAction::Add))
                     .when(edit.kind == Kind::Character, |buttons| buttons.child(file_button(
-                        if edit.picker == Some(edit.next_key) { "一覧を閉じる" } else { "VOICEVOXから追加…" },
-                        "add-voicevox-character", palette, cx.listener(|view, _, _, cx| {
-                            if let Some(edit) = &view.character_edit { toggle_picker(view, edit.next_key, cx); }
+                        if edit.engine_picker == Some(edit.next_key) { "閉じる" } else { "エンジンから追加…" },
+                        "add-engine-character", palette, cx.listener(|view, _, _, cx| {
+                            if let Some(edit) = &view.character_edit { toggle_engines(view, edit.next_key, cx); }
                         })))))
-                .when(edit.loading.is_some(), |body| body.child("VOICEVOXから話者一覧を取得中…"))
+                .when_some(edit.engine_picker, |panel, key| panel.child(div().flex().flex_wrap().gap(px(4.))
+                    .children(Engine::ALL.into_iter().map(|engine| {
+                        let choose: Rc<ButtonAction> = Rc::new(cx.listener(move |view, _, _, cx| choose_engine(view, key, engine, cx)));
+                        controls::button_with_state(("character-engine-option", engine as usize), engine.label(), theme,
+                            controls::ButtonState { selected: edit.rows.iter().any(|row| row.key == key && row.engine == engine), ..Default::default() })
+                            .focusable().tab_stop(true).on_click(button_click_handler(choose.clone())).on_key_down(button_key_handler(choose))
+                    }))))
+                .when(edit.loading.is_some(), |body| body.child("話者一覧を取得中…"))
                 .when(edit.picker.is_some() && !edit.speakers.is_empty(), |body| {
                     let target = edit.rows.iter().find(|r| Some(r.key) == edit.picker);
                     let current = target.and_then(|r| crate::normalize_number(r.style.0.read(cx).text()).parse::<u32>().ok());
@@ -624,12 +717,16 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                         .child(controls::combo_box_popup(theme).id("character-styles").max_h(px(180.)).overflow_y_scroll()
                             .children(edit.speakers.iter().enumerate().flat_map(|(i, speaker)| {
                                 speaker.styles.iter().enumerate().map(move |(j, style)| (i, speaker, j, style))
-                            }).map(|(i, speaker, j, style)| {
+                            }).enumerate().map(|(option, (i, speaker, j, style))| {
                                 let choose: Rc<ButtonAction> = Rc::new(cx.listener(move |view, _, window, cx| {
                                     choose_style(view, i, j, window, cx);
                                 }));
-                                controls::combo_box_option(("character-style", style.id as usize),
-                                    format!("{} / {}（{}）", speaker.name, style.name, style.id), current == Some(style.id), theme)
+                                let selected = current == Some(style.id) && target.is_some_and(|row| {
+                                    row.model.0.read(cx).text() == speaker.source.model
+                                        && row.voice.0.read(cx).text() == speaker.source.voice
+                                });
+                                controls::combo_box_option(("character-style", option),
+                                    format!("{} / {}（{}）", speaker.name, style.name, style.id), selected, theme)
                                     .flex_shrink_0().focusable().tab_stop(true)
                                     .focus(|s| s.border_color(palette.foreground))
                                     .on_click(button_click_handler(choose.clone())).on_key_down(button_key_handler(choose))

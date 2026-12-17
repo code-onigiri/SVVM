@@ -194,14 +194,14 @@ fn audition(view: &mut Gallery, index: usize, cx: &mut Context<Gallery>) {
                     return Some(Err(format!("話者「{name}」が登録されていません。")));
                 };
                 let reading = scenario::spoken_text(&text, &view.project.pronunciation).into_owned();
-                Some(Ok((reading, profile.settings())))
+                Some(Ok((reading, profile.source().clone(), profile.settings())))
             }) else { return };
             let Some(request) = request else { break None };
             let result = match request {
                 Err(error) => Err(error),
-                Ok((text, (speaker, tuning))) => {
+                Ok((text, source, (speaker, tuning))) => {
                     let wav = cx.background_executor().spawn(async move {
-                        crate::voice::audition(&text, false, speaker, tuning, None)
+                        crate::voice::audition(&source, &text, false, speaker, tuning, None)
                     }).await;
                     crate::audio::Audition::play(wav, volume).await
                 }

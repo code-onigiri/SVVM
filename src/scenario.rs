@@ -299,7 +299,7 @@ fn push_row(rows: &mut Vec<(String, String)>, fields: &mut Vec<String>) {
     fields.clear();
 }
 
-/// Reads VOICEVOX style IDs and optional synthesis settings by character.
+/// Reads style IDs and optional engine and synthesis settings by character.
 pub fn speakers(path: &Path) -> Result<BTreeMap<String, VoiceProfile>, String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let map = serde_json::from_slice(&bytes)
@@ -320,7 +320,7 @@ mod tests {
         project.voice_characters.insert("A".into(), VoiceProfile::Style(3));
         let mut audio = clip(1, "voice", 0, 10, ClipKind::Audio);
         audio.group_id = Some(1);
-        audio.voice = Some(VoiceLine { character: "A".into(), speaker: 1, custom_style: true, text: "声".into(), spoken_text: "声".into(),
+        audio.voice = Some(VoiceLine { source: Default::default(), character: "A".into(), speaker: 1, custom_style: true, text: "声".into(), spoken_text: "声".into(),
         custom_reading: false, timed_duration: None,
         custom_tuning: voice::VoiceTuning { speed: Some(1.5), morphing_style_id: Some(4), morphing_rate: Some(50.), ..Default::default() }, tuning: None, pronounce: None });
         project.tracks[0].clips.push(audio);
@@ -346,7 +346,7 @@ mod tests {
         assert!(!request.keep_duration().unwrap());
         request.duration_lock = Some(true);
         assert!(request.keep_duration().unwrap());
-        project.voice_characters.insert("B".into(), VoiceProfile::Configured {
+        project.voice_characters.insert("B".into(), VoiceProfile::Configured { source: Default::default(),
             style: 8, tuning: voice::VoiceTuning { volume: Some(0.7), ..Default::default() },
             portrait: Some("/new/portrait".into()), defaults: None,
         });
@@ -366,12 +366,31 @@ mod tests {
         assert!(Retake::new(&project, 1, None, None, None, Some("missing")).is_err());
         project.voice_characters.clear();
         assert_eq!(Retake::new(&project, 1, None, None, Some(""), None).unwrap().speaker.settings().0, 1);
+
+        // Style IDs are local to an engine. Never replay another engine's cached query.
+        let line = project.tracks[0].clips[0].voice.as_mut().unwrap();
+        line.custom_style = true;
+        line.pronounce = Some(serde_json::json!({"AudioQuery":{"accent_phrases":[]}}));
+        project.voice_characters = serde_json::from_str(r#"{"A":{"style":1,"source":{"engine":"nemo"}}}"#).unwrap();
+        let switched = Retake::new(&project, 1, None, None, None, None).unwrap();
+        assert_eq!(switched.speaker.source().engine, voice::Engine::Nemo);
+        assert_eq!(switched.pronounce, None);
+        assert!(!switched.custom_style);
+        assert_eq!(switched.custom_tuning, Default::default());
+
+        project.voice_characters.clear();
+        let line = project.tracks[0].clips[0].voice.as_mut().unwrap();
+        line.source = switched.speaker.source().clone();
+        let restored: Project = serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
+        let request = Retake::new(&restored, 1, None, None, None, None).unwrap();
+        assert_eq!(request.speaker.source().engine, voice::Engine::Nemo);
+        assert!(request.pronounce.is_some());
     }
 
     #[test]
     fn dialogue_inherits_only_the_speakers_previous_static_layout() {
         use crate::document::{clip, Keyframe, VoiceLine};
-        let line = |id, start, character: &str| Clip { portrait: None, voice: Some(VoiceLine { character: character.into(), text: "a".into(), spoken_text: "a".into(),
+        let line = |id, start, character: &str| Clip { portrait: None, voice: Some(VoiceLine { source: Default::default(), character: character.into(), text: "a".into(), spoken_text: "a".into(),
             custom_reading: false, custom_style: false, timed_duration: None, custom_tuning: Default::default(), speaker: 3, tuning: None, pronounce: None }),
         ..clip(id, "voice", start, 10, ClipKind::Audio) };
         let image = |id, frame, source: &str| Clip { portrait: None, source: Some(source.into()),
@@ -458,14 +477,14 @@ mod tests {
         defaults.capture(crate::voice_defaults::Part::Caption, &template).unwrap();
 
         let mut project = Project::sample();
-        project.voice_characters.insert("A".into(), VoiceProfile::Configured {
+        project.voice_characters.insert("A".into(), VoiceProfile::Configured { source: Default::default(),
             style: 1, tuning: Default::default(), portrait: None, defaults: Some(Box::new(defaults)),
         });
-        project.voice_characters.insert("B".into(), VoiceProfile::Configured {
+        project.voice_characters.insert("B".into(), VoiceProfile::Configured { source: Default::default(),
             style: 1, tuning: Default::default(), portrait: None, defaults: None,
         });
         let line = |id, character: &str| Clip {
-            voice: Some(VoiceLine { character: character.into(), text: "text".into(), spoken_text: "text".into(), speaker: 1,
+            voice: Some(VoiceLine { source: Default::default(), character: character.into(), text: "text".into(), spoken_text: "text".into(), speaker: 1,
             custom_reading: false, custom_style: false, timed_duration: None,
             custom_tuning: Default::default(), tuning: None, pronounce: None }),
             ..clip(id, "voice", 0, 10, ClipKind::Audio)
@@ -908,7 +927,7 @@ pub(super) fn spoken_text<'a>(text: &'a str, pronunciation: &BTreeMap<String, St
     } else { clean }
 }
 
-/// Prepares VOICEVOX audio and tracks without mutating the source project.
+/// Prepares speech and tracks without mutating the source project.
 pub fn prepare(
     placement: Placement,
     script: &Path,
@@ -919,7 +938,7 @@ pub fn prepare(
     prepare_draft(placement, read(script)?, speakers, frame, directory)
 }
 
-/// Validates scenario lines, then prepares VOICEVOX audio and tracks.
+/// Validates scenario lines, then prepares speech and tracks.
 pub fn prepare_draft(
     placement: Placement,
     lines: Vec<Line>,
@@ -949,7 +968,7 @@ fn prepare_script(placement: Placement, script: VoiceScript<'_>, speakers: &BTre
             return Err(format!("Scenario row {}: dialogue for {:?} is empty", index + 1, line.character));
         }
         let speaker = speakers.get(&line.character)
-            .ok_or_else(|| format!("Scenario row {}: no VOICEVOX speaker configured for {:?}", index + 1, line.character))?;
+            .ok_or_else(|| format!("Scenario row {}: no speaker configured for {:?}", index + 1, line.character))?;
         let item = items.get(index).copied();
         let reading = item.and_then(|item| crate::ymmp_voice::reading(item, &line.text));
         let custom_tuning = item.map(crate::ymmp_voice::tuning).transpose()
@@ -957,6 +976,7 @@ fn prepare_script(placement: Placement, script: VoiceScript<'_>, speakers: &BTre
         let pronounce = item.map(crate::ymmp_voice::pronounce).transpose()
             .map_err(|e| format!("{}行目 ({}): {e}", index + 1, line.character))?.flatten();
         let pronounce_spoken_text = if let Some(item) = item
+            && speaker.source().is_default()
             && crate::ymmp_voice::speaker(item)? == Some(speaker.settings().0)
             && same_morphing_target(custom_tuning.with_defaults(speaker.settings().1).morphing_style_id, custom_tuning.morphing_style_id) {
             Some(reading.clone().unwrap_or_else(|| crate::caption_tags::spoken(&line.text).into_owned()))
@@ -1031,14 +1051,16 @@ impl Retake {
         style: Option<&str>, character: Option<&str>,
     ) -> Result<Self, String> {
         let (clip, portrait) = crate::regenerate::retake_sources(project, voice_id)?;
-        let line = clip.voice.as_ref().ok_or("VOICEVOXの音声を指定してください。")?;
+        let line = clip.voice.as_ref().ok_or("セリフの音声を指定してください。")?;
         let switched = character.is_some_and(|name| name != line.character);
         let character = character.unwrap_or(&line.character);
         let profile = project.voice_characters.get(character);
         if switched && profile.is_none() {
-            return Err(format!("No VOICEVOX speaker configured for {character:?}"));
+            return Err(format!("No speaker configured for {character:?}"));
         }
-        let custom_tuning = tuning.unwrap_or(if switched { Default::default() } else { line.custom_tuning });
+        let source = profile.map_or(&line.source, VoiceProfile::source);
+        let changed_voice = switched || source != &line.source;
+        let custom_tuning = tuning.unwrap_or(if changed_voice { Default::default() } else { line.custom_tuning });
         custom_tuning.validate()?;
         let reading = reading.or_else(|| line.custom_reading.then_some(line.spoken_text.as_str()))
             .map(str::trim).filter(|text| !text.is_empty());
@@ -1048,17 +1070,17 @@ impl Retake {
         let (default_style, default_tuning) = profile
             .map_or((line.speaker, line.tuning.unwrap_or_default()), VoiceProfile::settings);
         let override_style = match style.map(str::trim) {
-            None if !switched => line.custom_style.then_some(line.speaker),
+            None if !changed_voice => line.custom_style.then_some(line.speaker),
             None | Some("") => None,
             Some(value) => Some(crate::normalize_number(value).parse::<u32>()
                 .map_err(|_| "スタイルIDは0以上の整数で入力してください。")?),
         };
         let style = override_style.unwrap_or(default_style);
         let portrait = if switched { profile.and_then(VoiceProfile::portrait) } else { portrait };
-        let speaker = VoiceProfile::Configured { style, tuning: default_tuning, portrait: portrait.map(str::to_owned), defaults: None };
+        let speaker = VoiceProfile::Configured { source: source.clone(), style, tuning: default_tuning, portrait: portrait.map(str::to_owned), defaults: None };
         let original_morph = line.custom_tuning.with_defaults(line.tuning.unwrap_or_default()).morphing_style_id;
         let effective_morph = custom_tuning.with_defaults(default_tuning).morphing_style_id;
-        let pronounce = (!switched && style == line.speaker && same_morphing_target(effective_morph, original_morph))
+        let pronounce = (!changed_voice && style == line.speaker && same_morphing_target(effective_morph, original_morph))
             .then(|| line.pronounce.clone()).flatten();
         Ok(Self {
             placement: Placement::new(project)?, character: character.to_owned(),
@@ -1088,7 +1110,7 @@ impl Retake {
         let reading = self.reading.map(Cow::Owned).unwrap_or_else(|| spoken_text(text, &self.placement.pronunciation));
         let (speaker, tuning) = self.speaker.settings();
         let query = saved_query(self.pronounce.as_ref(), Some(&self.pronounce_spoken_text), &reading);
-        voice::audition(&reading, custom, speaker, self.custom_tuning.with_defaults(tuning), query)
+        voice::audition(self.speaker.source(), &reading, custom, speaker, self.custom_tuning.with_defaults(tuning), query)
     }
 
     pub(crate) fn synthesize(self, text: String, directory: &Path) -> Result<PreparedScenario, String> {
@@ -1301,10 +1323,12 @@ fn prepare_lines(
             let spoken = reading.unwrap_or_else(|| spoken_text(&text, &pronunciation).into_owned());
             let portrait = speaker.portrait().map(|folder| &images[folder]);
             let playback = speaker.defaults().map_or_else(Default::default, crate::voice_defaults::Defaults::playback);
+            let synth_source = speaker.source();
             let (speaker, tuning) = speaker.settings();
             let effective = custom_tuning.with_defaults(tuning);
             let query = saved_query(pronounce.as_ref(), pronounce_spoken_text.as_deref(), &spoken);
-            let synthesis = voice::synthesize(&spoken, custom_reading, speaker, effective, &wav, portrait.is_some(), query)?;
+            let synthesis = voice::synthesize(synth_source, &spoken, custom_reading, speaker, effective, &wav, portrait.is_some(), query)
+                .map_err(|e| format!("{}行目（{character}）: {e}", index + 1))?;
             let intervals = synthesis.intervals;
             audio_dir.wavs.push(wav);
             let source_frames = voice::duration_frames(audio_dir.wavs.last().unwrap(), fps_num, fps_den)?;
@@ -1315,13 +1339,14 @@ fn prepare_lines(
             let id = first_clip_id + index as u64 * 2;
             let mut caption = crate::document::clip(id + 1, text, frame, duration_frames, ClipKind::Text);
             crate::caption_layout::style_dialogue(&mut caption, width, height);
-            let name = format!("{character} (VOICEVOX {speaker})");
+            let name = format!("{character} ({} {speaker})", synth_source.engine.label());
             audio.push(Clip { portrait: None, voice: Some(crate::document::VoiceLine {
+                source: synth_source.clone(),
                 character, speaker, text: caption.name.clone(), spoken_text: spoken, custom_reading, custom_tuning,
                 custom_style,
                 timed_duration,
                 tuning: (tuning != Default::default()).then_some(tuning),
-                pronounce: Some(synthesis.pronounce),
+                pronounce: synthesis.pronounce,
             }),
             source: Some(source), playback,
             ..crate::document::clip(id, name, frame, duration_frames, ClipKind::Audio) });

@@ -352,7 +352,7 @@ pub(super) fn add_dialogue(view: &mut Gallery, cx: &mut Context<Gallery>) {
     let request = view.scenario_generation;
     let seek = view.seek_after_voice;
     view.dialogue_busy = true;
-    view.status = "VOICEVOXで音声を生成中…";
+    view.status = "音声を生成中…";
     view.scenario_error = None;
     cx.notify();
     cx.spawn(async move |this, cx| {
@@ -495,7 +495,7 @@ fn separate_preserves_editable_voice_and_undo_restores_only_the_original() {
     project.tracks = (1..=3).map(Track::empty_layer).collect();
     let mut audio = clip(1, "A", 5, 30, ClipKind::Audio);
     audio.group_id = Some(42);
-    audio.voice = Some(VoiceLine { character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
+    audio.voice = Some(VoiceLine { source: Default::default(), character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
     custom_style: false, custom_reading: false, custom_tuning: Default::default(),
     tuning: None, timed_duration: None, pronounce: None });
     audio.source = Some("a.wav".into());
@@ -639,7 +639,7 @@ fn copied_face_inherits_generated_mouth_but_keeps_manual_pose_override() {
     let mut project = Project::sample();
     let mut voice = clip(1, "line", 0, 10, ClipKind::Audio);
     voice.group_id = Some(7);
-    voice.voice = Some(VoiceLine {
+    voice.voice = Some(VoiceLine { source: Default::default(),
         character: "A".into(), text: "line".into(), spoken_text: "line".into(), speaker: 3,
         custom_style: false, custom_reading: false, custom_tuning: Default::default(),
         tuning: None, timed_duration: None, pronounce: None,
@@ -686,7 +686,7 @@ fn independent_face_keeps_voice_metadata_and_never_uses_wav_as_image() {
     let mut project = Project::sample();
     let mut audio = clip(1, "声", 20, 12, ClipKind::Audio);
     audio.source = Some("audio.wav".into());
-    audio.voice = Some(VoiceLine { character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
+    audio.voice = Some(VoiceLine { source: Default::default(), character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
     custom_style: false, custom_reading: false, custom_tuning: Default::default(),
     tuning: None, timed_duration: None, pronounce: None });
     audio.shared_keyframes = vec![25];
@@ -735,7 +735,7 @@ pub(super) fn character_picker(
     let theme = palette.theme();
     div().pb(px(8.)).child(div().flex().items_center().gap(px(6.))
         .child("キャラクター")
-        .child(div().flex_1().min_w_0().truncate().child(voice.character.clone()))
+        .child(div().flex_1().min_w_0().truncate().child(format!("{}（{}）", voice.character, voice.source.engine.label())))
         .when(!profiles.is_empty(), |row| row.child(file_button(
             if voice.choosing_character { "閉じる" } else { "変更…" }, "retake-character", palette,
             cx.listener(|view, _, _, cx| {
@@ -751,10 +751,10 @@ pub(super) fn character_picker(
             let original = project.tracks.iter().flat_map(|track| &track.clips)
                 .find(|clip| clip.id == voice.id).and_then(|clip| clip.voice.as_ref());
             let missing = original.filter(|line| !profiles.contains_key(&line.character))
-                .map(|line| (&line.character, line.speaker));
-            let choices = profiles.iter().map(|(name, profile)| (name, profile.settings().0)).chain(missing);
+                .map(|line| (&line.character, line.speaker, &line.source));
+            let choices = profiles.iter().map(|(name, profile)| (name, profile.settings().0, profile.source())).chain(missing);
             panel.child(controls::combo_box_popup(theme).id("retake-characters").max_h(px(132.)).overflow_y_scroll()
-                .children(choices.enumerate().map(|(index, (name, style))| {
+                .children(choices.enumerate().map(|(index, (name, style, source))| {
                     let selected = name == &voice.character;
                     let prior = original.filter(|line| &line.character == name);
                     let label = if prior.is_some() {
@@ -762,7 +762,9 @@ pub(super) fn character_picker(
                     } else if profiles[name].portrait().is_some() {
                         format!("{name}（口パク立ち絵あり）")
                     } else { format!("{name}（口パク立ち絵なし）") };
-                    let restore = prior.map(|line| (line.custom_style.then_some(line.speaker), line.custom_tuning));
+                    let restore = prior.filter(|line| &line.source == source)
+                        .map(|line| (line.custom_style.then_some(line.speaker), line.custom_tuning));
+                    let source = source.clone();
                     let name = name.clone();
                     let choose: Rc<ButtonAction> = Rc::new(cx.listener(move |view, _, window, cx| {
                         let Some(edit) = &mut view.caption_edit else { return };
@@ -775,6 +777,17 @@ pub(super) fn character_picker(
                             voice.character.clone_from(&name);
                             voice.default_style = style;
                             let (pinned, tuning) = restore.unwrap_or_default();
+                            if source != voice.source {
+                                voice.source.clone_from(&source);
+                                for (field, value) in [
+                                    (&voice.speed, tuning.speed), (&voice.pitch, tuning.pitch),
+                                    (&voice.intonation, tuning.intonation), (&voice.volume, tuning.volume),
+                                    (&voice.timing[0], tuning.pre_phoneme_length), (&voice.timing[1], tuning.post_phoneme_length),
+                                    (&voice.timing[2], tuning.pause_length_scale), (&voice.timing[3], tuning.additional_time),
+                                ] {
+                                    field.update(cx, |input, cx| input.set_text(value.map_or_else(String::new, |v| v.to_string()), cx));
+                                }
+                            }
                             for (field, value) in [
                                 (&voice.style, pinned.map(|id| id.to_string())),
                                 (&voice.morphing[0], tuning.morphing_style_id.map(|id| id.to_string())),
@@ -814,9 +827,10 @@ pub(super) fn toggle_styles(
         id
     } else { voice.default_style };
     voice.morph_base = morphing.then_some(style);
+    let source = voice.source.clone();
     voice.loading_styles = Some(cx.spawn(async move |this, cx| {
         let result = cx.background_executor().spawn(async move {
-            if morphing { voice::morphing_styles(style) } else { voice::speaker_styles(style) }
+            if morphing { voice::morphing_styles(&source, style) } else { voice::speaker_styles(&source, style) }
         }).await;
         let _ = this.update(cx, |view, cx| {
             let Some(edit) = &mut view.caption_edit else { return };

@@ -473,7 +473,7 @@ mod tests {
         let mut project = Project::sample();
         project.tracks.truncate(3);
         let mut voice = clip(1, "A", 27, 4, ClipKind::Audio);
-        voice.voice = Some(VoiceLine { character: "A".into(), text: "hi".into(), spoken_text: "hi".into(),
+        voice.voice = Some(VoiceLine { source: Default::default(), character: "A".into(), text: "hi".into(), spoken_text: "hi".into(),
             custom_reading: false, custom_style: false, timed_duration: None, custom_tuning: Default::default(), speaker: 3, tuning: None, pronounce: None });
         let caption = clip(2, "hi", 27, 4, ClipKind::Text);
         let mut pose = clip(3, "Blink (mouth open)", 27, 2, ClipKind::Image);

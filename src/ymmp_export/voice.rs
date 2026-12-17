@@ -19,7 +19,8 @@ pub(super) fn characters(project: &crate::document::Project, output: &Path) -> R
         .cloned()
         .unwrap_or_default();
     for character in &mut characters {
-        let managed = character["Name"].as_str().is_some_and(|name| project.voice_characters.contains_key(name))
+        let managed = character["Name"].as_str().and_then(|name| project.voice_characters.get(name))
+            .is_some_and(|profile| profile.source().is_default())
             && character["Voice"]["API"] == "voicevox";
         if let Some(fields) = character.as_object_mut() {
             if managed {
@@ -71,6 +72,14 @@ pub(super) fn characters(project: &crate::document::Project, output: &Path) -> R
             *parameter = clean;
         }
     }
+    for (name, profile) in &project.voice_characters {
+        if !profile.source().is_default()
+            && let Some(character) = characters.iter_mut().find(|v| v["Name"] == *name)
+        {
+            character.as_object_mut().unwrap().remove("Voice");
+            character.as_object_mut().unwrap().remove("VoiceParameter");
+        }
+    }
     if characters.iter().any(super::contains_typed_object) {
         return Err("Characters contains typed objects and cannot be safely passed through".into());
     }
@@ -91,6 +100,9 @@ pub(super) fn characters(project: &crate::document::Project, output: &Path) -> R
         }
     }
     for (name, profile) in &project.voice_characters {
+        if !profile.source().is_default() {
+            continue;
+        }
         let (style, tuning) = profile.settings();
         let character = match characters.iter_mut().find(|v| v["Name"] == *name) {
             Some(existing) if existing["Voice"]["API"] == "voicevox" || existing["Voice"].is_null() => existing,
@@ -143,7 +155,7 @@ pub(super) fn characters(project: &crate::document::Project, output: &Path) -> R
         .flat_map(|t| &t.clips)
         .filter_map(|c| c.voice.as_ref())
     {
-        if !characters.iter().any(|v| v["Name"] == line.character) {
+        if line.source.is_default() && !characters.iter().any(|v| v["Name"] == line.character) {
             characters.push(json!({"Name":line.character,"Voice":{"API":"voicevox","Arg":line.speaker.to_string()},
                 "VoiceParameter":{"$type":PARAMETER_TYPE,"StyleID":line.speaker}}));
         }
@@ -261,10 +273,12 @@ pub(super) fn encode(
     output: &Path,
     label: &str,
 ) -> Result<Value, String> {
-    let line = clip.voice.as_ref().ok_or_else(|| format!("{label}: missing VOICEVOX dialogue"))?;
+    let line = clip.voice.as_ref().ok_or_else(|| format!("{label}: missing dialogue"))?;
     let defaults = profile.map_or_else(Default::default, |profile| profile.settings().1);
     let tuning = line.custom_tuning.with_defaults(line.tuning.unwrap_or_default()).with_defaults(defaults);
-    let parameter = voice_parameter(line.speaker, tuning, label)?;
+    let external = !line.source.is_default();
+    let parameter = if external { voice_parameter(0, Default::default(), label)? }
+        else { voice_parameter(line.speaker, tuning, label)? };
     let mut value = json!({
         "CharacterName":line.character,
         "Serif":line.text,
@@ -277,6 +291,12 @@ pub(super) fn encode(
         "EchoInterval":clip.echo.interval,
         "EchoAttenuation":clip.echo.attenuation
     });
+    if external {
+        value["SVVM"]["Source"] = json!(line.source);
+        value["SVVM"]["StyleID"] = json!(line.speaker);
+        value["SVVM"]["SpokenText"] = json!(line.spoken_text);
+        value["SVVM"]["Tuning"] = json!(line.tuning.unwrap_or_default());
+    }
     if let Some(seconds) = tuning.additional_time {
         value["AdditionalTime"] = json!(seconds);
     }
@@ -286,10 +306,10 @@ pub(super) fn encode(
     let non_wav_source = clip.source.as_deref().is_some_and(|path| {
         !Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
     });
-    if !clip.recorded && !non_wav_source && let Some(pronounce) = &line.pronounce {
+    if !clip.recorded && !external && !non_wav_source && let Some(pronounce) = &line.pronounce {
         value["Pronounce"] = crate::ymmp_voice::export_pronounce(pronounce)?;
     }
-    if clip.recorded || non_wav_source {
+    if clip.recorded || non_wav_source || external {
         let path = clip.source.as_deref().ok_or_else(|| format!("{label}: missing recorded audio; use --bundle-media"))?;
         value["Hatsuon"] = json!(super::portable_path(path, output, label)
             .map_err(|error| format!("{error}; use --bundle-media"))?);
@@ -369,7 +389,7 @@ mod tests {
         use crate::document::{Track, VoiceFace};
 
         let mut voice = clip(1, "dialogue", 0, 1, ClipKind::Audio);
-        voice.voice = Some(VoiceLine { character: "ずんだもん".into(),
+        voice.voice = Some(VoiceLine { source: Default::default(), character: "ずんだもん".into(),
         text: "こんにちは".into(),
         spoken_text: "コンニチワ".into(),
         custom_reading: false,
@@ -432,7 +452,7 @@ mod tests {
     #[test]
     fn writes_editable_voiceline_without_replacing_it_with_audio() {
         let mut clip = clip(1, "audio.wav", 12, 30, ClipKind::Audio);
-        clip.voice = Some(VoiceLine {
+        clip.voice = Some(VoiceLine { source: Default::default(),
             character: "ずんだもん".into(),
         text: "こんにちは".into(),
         spoken_text: "コンニチワ".into(),
@@ -484,7 +504,7 @@ mod tests {
         let mut clip = clip(1, "dialogue", 0, 1, ClipKind::Audio);
         clip.recorded = true;
         clip.source = Some(source.to_string_lossy().into_owned());
-        clip.voice = Some(VoiceLine {
+        clip.voice = Some(VoiceLine { source: Default::default(),
             pronounce: None,
             character: "A".into(),
             text: "edited caption".into(),
@@ -514,7 +534,7 @@ mod tests {
         std::fs::write(&source, b"audio").unwrap();
         let mut clip = clip(1, "dialogue", 0, 1, ClipKind::Audio);
         clip.source = Some(source.to_string_lossy().into_owned());
-        clip.voice = Some(VoiceLine {
+        clip.voice = Some(VoiceLine { source: Default::default(),
             pronounce: Some(serde_json::json!({"Words": []})),
             character: "A".into(),
             text: "caption".into(),
@@ -540,7 +560,7 @@ mod tests {
         let mut clip = clip(1, "dialogue", 0, 1, ClipKind::Audio);
         clip.recorded = true;
         clip.source = Some("missing-recording.mp3".into());
-        clip.voice = Some(VoiceLine {
+        clip.voice = Some(VoiceLine { source: Default::default(),
             pronounce: None,
             character: "A".into(),
             text: "x".into(),
@@ -579,7 +599,7 @@ mod tests {
         std::fs::write(&path, &wav).unwrap();
         let mut clip = clip(1, "dialogue", 0, 1, ClipKind::Audio);
         clip.source = Some(path.to_str().unwrap().to_owned());
-        clip.voice = Some(VoiceLine {
+        clip.voice = Some(VoiceLine { source: Default::default(),
             character: "A".into(),
         text: "x".into(),
         spoken_text: "x".into(),
@@ -606,7 +626,7 @@ mod tests {
     #[test]
     fn retains_item_morphing_over_different_profile_settings() {
         let mut clip = clip(1, "dialogue", 0, 1, ClipKind::Audio);
-        clip.voice = Some(VoiceLine {
+        clip.voice = Some(VoiceLine { source: Default::default(),
             character: "A".into(),
         text: "x".into(),
         spoken_text: "x".into(),
@@ -620,7 +640,7 @@ mod tests {
             morphing_rate: Some(0.0),
             ..Default::default()
         }), pronounce: None });
-        let profile = crate::document::VoiceProfile::Configured {
+        let profile = crate::document::VoiceProfile::Configured { source: Default::default(),
             defaults: None,
             style: 7,
             tuning: crate::voice::VoiceTuning {
@@ -638,7 +658,7 @@ mod tests {
     #[test]
     fn uses_voice_profile_as_a_fallback_for_missing_item_tuning() {
         let mut clip = clip(1, "dialogue", 0, 1, ClipKind::Audio);
-        clip.voice = Some(VoiceLine {
+        clip.voice = Some(VoiceLine { source: Default::default(),
             character: "A".into(),
         text: "x".into(),
         spoken_text: "x".into(),
@@ -648,7 +668,7 @@ mod tests {
         custom_tuning: Default::default(),
         speaker: 7,
         tuning: None, pronounce: None });
-        let profile = crate::document::VoiceProfile::Configured {
+        let profile = crate::document::VoiceProfile::Configured { source: Default::default(),
             defaults: None,
             style: 7,
             tuning: crate::voice::VoiceTuning {
@@ -666,9 +686,56 @@ mod tests {
     }
 
     #[test]
+    fn exports_non_voicevox_as_recorded_audio_with_source_metadata() {
+        let root = std::env::temp_dir().join(format!("svvm-mixed-voice-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let wav = root.join("voice.wav");
+        std::fs::write(&wav, b"recorded audio").unwrap();
+        let mut clip = clip(1, "dialogue", 0, 1, ClipKind::Audio);
+        let source = crate::voice::Source {
+            engine: crate::voice::Engine::Nemo,
+            ..Default::default()
+        };
+        clip.source = Some(wav.to_string_lossy().into_owned());
+        clip.voice = Some(VoiceLine {
+            source: source.clone(),
+            character: "Nemo speaker".into(),
+            text: "caption".into(),
+            spoken_text: "reading".into(),
+            custom_reading: true,
+            custom_style: false,
+            timed_duration: None,
+            custom_tuning: Default::default(),
+            speaker: 12,
+            tuning: None,
+            pronounce: Some(serde_json::json!({"Words": []})),
+        });
+
+        let item = encode(&clip, None, &root.join("out.ymmp"), "clip 1").unwrap();
+        assert_eq!(item["SVVM"]["Source"]["engine"], "nemo");
+        assert_eq!(item["SVVM"]["StyleID"], 12);
+        assert_eq!(item["SVVM"]["SpokenText"], "reading");
+        assert_eq!(item["Hatsuon"], format!("{}voice.wav", crate::ymmp_export::PORTABLE_ROOT));
+        assert_eq!(item["VoiceParameter"]["StyleID"], 0);
+        assert!(item.get("Pronounce").is_none());
+        assert!(item.get("VoiceCache").is_none());
+
+        let mut project = crate::empty_timeline("test".into(), [1280, 720], [30, 1], 0xff000000, 48000);
+        project.voice_characters.insert("Nemo speaker".into(), crate::document::VoiceProfile::Configured {
+            source,
+            style: 12,
+            defaults: None,
+            tuning: Default::default(),
+            portrait: None,
+        });
+        assert!(characters(&project, &root.join("out.ymmp")).unwrap().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn rejects_unrepresentable_voicex_speed_percentages() {
         let mut clip = clip(1, "dialogue", 0, 1, ClipKind::Audio);
-        clip.voice = Some(VoiceLine {
+        clip.voice = Some(VoiceLine { source: Default::default(),
             character: "A".into(),
         text: "x".into(),
         spoken_text: "x".into(),

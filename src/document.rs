@@ -153,6 +153,8 @@ impl TrackKind {
 pub(crate) enum VoiceProfile {
     Style(u32),
     Configured {
+        #[serde(default, skip_serializing_if = "crate::voice::Source::is_default")]
+        source: crate::voice::Source,
         style: u32,
         #[serde(default)]
         tuning: crate::voice::VoiceTuning,
@@ -164,6 +166,14 @@ pub(crate) enum VoiceProfile {
 }
 
 impl VoiceProfile {
+    pub(crate) fn source(&self) -> &crate::voice::Source {
+        static LEGACY: crate::voice::Source = crate::voice::Source::VOICEVOX;
+        match self {
+            Self::Style(_) => &LEGACY,
+            Self::Configured { source, .. } => source,
+        }
+    }
+
     pub(crate) fn defaults(&self) -> Option<&crate::voice_defaults::Defaults> {
         match self {
             Self::Style(_) => None,
@@ -191,6 +201,7 @@ pub(crate) fn validate_characters(characters: &BTreeMap<String, VoiceProfile>) -
         if name.trim().is_empty() {
             return Err("Voice character names must not be whitespace-only".into());
         }
+        profile.source().validate().map_err(|error| format!("{name}: {error}"))?;
         profile.settings().1.validate().map_err(|error| format!("{name}: {error}"))?;
         if let Some(defaults) = profile.defaults() { defaults.validate().map_err(|error| format!("{name}: {error}"))?; }
         if profile.portrait().is_some_and(|path| !std::path::Path::new(path).is_absolute()) {
@@ -202,6 +213,8 @@ pub(crate) fn validate_characters(characters: &BTreeMap<String, VoiceProfile>) -
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct VoiceLine {
+    #[serde(default, skip_serializing_if = "crate::voice::Source::is_default")]
+    pub(crate) source: crate::voice::Source,
     pub(crate) character: String,
     pub(crate) text: String,
     pub(crate) spoken_text: String,
@@ -6221,6 +6234,7 @@ pub(crate) fn validate_clip(clip: &Clip) -> Result<(), String> {
             || voice.text.trim().is_empty()
             || voice.spoken_text.trim().is_empty()
             || voice.timed_duration == Some(0)
+            || voice.source.validate().is_err()
             || voice.pronounce.as_ref().is_some_and(|p| crate::ymmp_voice::validate_pronounce(p).is_err())
             || (voice.custom_reading && !valid_pronunciation_value(&voice.spoken_text))
             || voice.tuning.is_some_and(|tuning| tuning.validate().is_err())
@@ -6907,7 +6921,7 @@ mod tests {
         assert_eq!(project.voice_characters, original);
         assert!(!history.can_undo());
 
-        let replacement = BTreeMap::from([("replacement".to_owned(), VoiceProfile::Configured {
+        let replacement = BTreeMap::from([("replacement".to_owned(), VoiceProfile::Configured { source: Default::default(),
             style: 3, tuning: crate::voice::VoiceTuning { pitch: Some(-0.12), ..Default::default() },
             portrait: Some("/tmp/portrait".into()),
             defaults: None,
@@ -6936,7 +6950,7 @@ mod tests {
         clip.kind = ClipKind::Audio;
         clip.source = Some("voice.wav".into());
         clip.duration_frames = 20;
-        clip.voice = Some(VoiceLine { character: "ずんだもん".into(),
+        clip.voice = Some(VoiceLine { source: Default::default(), character: "ずんだもん".into(),
         text: "こんにちは".into(),
         spoken_text: "コンニチハ".into(),
         custom_reading: true, custom_style: true, timed_duration: None,
@@ -8274,7 +8288,7 @@ mod tests {
         for (i, speaker) in ["A", "B", "A", "A"].into_iter().enumerate() {
             let id = i as u64 * 10 + 1;
             let make = |n, kind| Clip { portrait: None, group_id: Some(id), ..clip(id + n, speaker, id, 8, kind) };
-            let voice = Clip { portrait: None, voice: Some(VoiceLine { character: speaker.into(), text: speaker.into(), spoken_text: speaker.into(),
+            let voice = Clip { portrait: None, voice: Some(VoiceLine { source: Default::default(), character: speaker.into(), text: speaker.into(), spoken_text: speaker.into(),
                 custom_reading: false, custom_style: false, timed_duration: None, custom_tuning: Default::default(),
                 tuning: None, speaker: 3, pronounce: None }),
             ..make(0, ClipKind::Audio) };

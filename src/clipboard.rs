@@ -237,7 +237,7 @@ mod tests {
         let mut project = Project::sample();
         project.tracks = (1..=5).map(Track::empty_layer).collect();
         let mut voice = clip(1, "A", 0, 10, ClipKind::Audio);
-        voice.voice = Some(VoiceLine { character: "A".into(), text: "hi".into(), spoken_text: "hi".into(), speaker: 3,
+        voice.voice = Some(VoiceLine { source: Default::default(), character: "A".into(), text: "hi".into(), spoken_text: "hi".into(), speaker: 3,
         custom_style: false, custom_reading: false, timed_duration: None, custom_tuning: Default::default(), tuning: None, pronounce: None });
         let caption = clip(2, "hi", 0, 10, ClipKind::Text);
         let mut pose = clip(3, "Mouth open", 0, 10, ClipKind::Image);

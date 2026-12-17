@@ -7,8 +7,8 @@ pub(super) fn register(list: &mut Vec<Value>) {
     add(
         list,
         "svvm_voicevox_speakers",
-        "List installed VOICEVOX speakers and talk styles.",
-        &[],
+        "List installed speakers and talk styles for an engine.",
+        &["engine?"],
     );
     add(
         list,
@@ -31,7 +31,7 @@ pub(super) fn register(list: &mut Vec<Value>) {
     add(
         list,
         "svvm_synthesize_dialogue",
-        "Generate VOICEVOX audio and a linked caption. Use a configured character or specify style_id (3 for Zundamon).",
+        "Generate audio and a linked caption using a configured character or explicit source and style.",
         &[
             "project",
             "output",
@@ -39,6 +39,7 @@ pub(super) fn register(list: &mut Vec<Value>) {
             "text",
             "frame",
             "style_id?",
+            "source?",
             "reading?",
         ],
     );
@@ -110,11 +111,15 @@ pub(super) fn call(name: &str, root: &Path, args: &Value, project: &mut Project)
             Ok(json!({"folder":folder,"profile_path":folder.join("speakers.json")}))
         }
         "svvm_voicevox_speakers" => {
-            let speakers = voice::speakers()?.into_iter().map(|speaker| json!({
-                "name":speaker.name,
-                "styles":speaker.styles.into_iter().map(|style| json!({"id":style.id,"name":style.name})).collect::<Vec<_>>()
-            })).collect::<Vec<_>>();
-            Ok(json!({"speakers":speakers}))
+            let engine = args
+                .get("engine")
+                .map(|value| {
+                    serde_json::from_value::<voice::Engine>(value.clone())
+                        .map_err(|e| format!("Invalid engine: {e}"))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            Ok(json!({"speakers":voice::speakers(engine)?}))
         }
         "svvm_set_voice_profiles" => {
             let profiles = load_profiles(root, project, text(args, "profile_path"))?;
@@ -134,23 +139,37 @@ pub(super) fn call(name: &str, root: &Path, args: &Value, project: &mut Project)
             let character = text(args, "character");
             let style = args
                 .get("style_id")
-                .and_then(Value::as_u64)
-                .map(|id| u32::try_from(id).map_err(|_| "style_id exceeds u32"))
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .ok_or("style_id must be a nonnegative integer")
+                        .and_then(|id| u32::try_from(id).map_err(|_| "style_id exceeds u32"))
+                })
                 .transpose()?;
-            let profile = match (project.voice_characters.get(character), style) {
-                (Some(profile), None) => profile.clone(),
-                (Some(profile), Some(style)) => document::VoiceProfile::Configured {
-                    style,
-                    tuning: profile.settings().1,
-                    portrait: profile.portrait().map(str::to_owned),
-                    defaults: profile.defaults().cloned().map(Box::new),
+            let source = args
+                .get("source")
+                .map(|value| {
+                    let source = serde_json::from_value::<voice::Source>(value.clone())
+                        .map_err(|e| format!("Invalid source: {e}"))?;
+                    source.validate()?;
+                    Ok::<_, String>(source)
+                })
+                .transpose()?;
+            let existing = project.voice_characters.get(character);
+            if existing.is_none() && style.is_none() {
+                return Err(format!(
+                    "No voice profile configured for {character:?}; provide style_id"
+                ));
+            }
+            let profile = match existing {
+                Some(profile) if source.is_none() && style.is_none() => profile.clone(),
+                _ => document::VoiceProfile::Configured {
+                    source: source.unwrap_or_else(|| existing.map(|p| p.source().clone()).unwrap_or_default()),
+                    style: style.unwrap_or_else(|| existing.unwrap().settings().0),
+                    tuning: existing.map(|p| p.settings().1).unwrap_or_default(),
+                    portrait: existing.and_then(|p| p.portrait()).map(str::to_owned),
+                    defaults: existing.and_then(|p| p.defaults()).cloned().map(Box::new),
                 },
-                (None, Some(style)) => document::VoiceProfile::Style(style),
-                (None, None) => {
-                    return Err(format!(
-                        "No VOICEVOX profile configured for {character:?}; provide style_id"
-                    ));
-                }
             };
             let dir = generated_dir(root)?;
             let prepared = scenario::prepare_dialogue(
@@ -259,6 +278,36 @@ fn place(project: &mut Project, mut prepared: scenario::PreparedScenario, dir: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_unknown_engine_before_network_access() {
+        let error = call(
+            "svvm_voicevox_speakers",
+            Path::new("."),
+            &json!({"engine":"not_an_engine"}),
+            &mut blank(),
+        )
+        .unwrap_err();
+        assert!(error.contains("Invalid engine"));
+    }
+
+    #[test]
+    fn explicit_source_requires_valid_source_data() {
+        let error = call(
+            "svvm_synthesize_dialogue",
+            Path::new("."),
+            &json!({
+                "character":"speaker",
+                "text":"hello",
+                "frame":0,
+                "style_id":0,
+                "source":{"engine":"unknown","model":"","voice":""}
+            }),
+            &mut blank(),
+        )
+        .unwrap_err();
+        assert!(error.contains("Invalid source"));
+    }
 
     #[test]
     fn generated_audio_directories_are_distinct_and_workspace_relative() {

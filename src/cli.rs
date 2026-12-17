@@ -23,6 +23,8 @@ const USAGE: &str = "Usage:
   svvm --export-wav PROJECT OUTPUT.wav [SCENE] [--frames FIRST LAST]
   svvm --waveform AUDIO BUCKETS              Print normalized audio peaks as JSON
   svvm --thumbnail MEDIA SECONDS OUTPUT.png
+  svvm --list-speakers ENGINE                voicevox | nemo | aivis_speech | sharevox | coeiroink | style_bert_vits2 | irodori
+  svvm --add-dialogue PROJECT OUTPUT FRAME CHARACTER NEW_AUDIO_DIR TEXT
   svvm --add-voicevox PROJECT OUTPUT FRAME SPEAKER WAV TEXT
   svvm --add-recorded-voice PROJECT OUTPUT.json FRAME CHARACTER AUDIO [AUDIO ...]
   VOICEVOX URL: set SVVM_VOICEVOX_URL (default: http://127.0.0.1:50021)
@@ -231,6 +233,20 @@ pub fn run(arguments: &[OsString]) -> Result<(), String> {
             crate::dialogue::place_tracks(&mut project, &mut Default::default(), tracks, false, 0)?;
             project.save(output)?;
         }
+        [flag, engine] if flag == "--list-speakers" => {
+            let engine = engine.to_str().ok_or("Engine name must be UTF-8")?;
+            let engine = serde_json::from_value(serde_json::Value::from(engine)).map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&voice::speakers(engine)?).map_err(|e| e.to_string())?);
+        }
+        [flag, input, output, frame, character, directory, text] if flag == "--add-dialogue" => {
+            let mut project = Project::load(Path::new(input))?;
+            let name = character.to_str().ok_or("Character name must be UTF-8")?;
+            let profile = project.voice_characters.get(name).ok_or("Unknown character")?.clone();
+            let text = text.to_str().ok_or("Dialogue must be valid UTF-8")?;
+            let prepared = scenario::prepare_dialogue(scenario::Placement::new(&project)?, name.into(),
+                text.into(), profile, None, number(frame, "frame")?, Path::new(directory))?;
+            save_scenario(&mut project, prepared, Path::new(output))?;
+        }
         [flag, input, output, frame, speaker, wav, text] if flag == "--add-voicevox" => {
             let mut project = Project::load(Path::new(input))?;
             let frame = number(frame, "frame")?;
@@ -298,7 +314,7 @@ pub fn run(arguments: &[OsString]) -> Result<(), String> {
             let text = text.to_str().ok_or("Dialogue must be valid UTF-8")?;
             let tuning = if tuning_fields.is_some() || timing_fields.is_some() || morphing_fields.is_some() || additional_time.is_some() {
                 let (clip, _) = crate::regenerate::retake_sources(&project, id)?;
-                let mut tuning = clip.voice.as_ref().ok_or("VOICEVOXの音声を指定してください。")?.custom_tuning;
+                let mut tuning = clip.voice.as_ref().ok_or("セリフの音声を指定してください。")?.custom_tuning;
                 if let Some(fields) = tuning_fields {
                     let fields = voice::VoiceTuning::from_fields(fields)?;
                     tuning.speed = fields.speed;
@@ -1256,7 +1272,7 @@ fn add_voicevox(
     let audio_track_id = parent_track_id.checked_add(1).ok_or("No track IDs left")?;
     let text_track_id = audio_track_id.checked_add(1).ok_or("No track IDs left")?;
     let spoken_text = scenario::spoken_text(text, &project.pronunciation).into_owned();
-    let synthesis = voice::synthesize(&spoken_text, false, speaker, Default::default(), wav, false, None)?;
+    let synthesis = voice::synthesize(&voice::Source::VOICEVOX, &spoken_text, false, speaker, Default::default(), wav, false, None)?;
     let result = (|| {
         let source_frames = voice::duration_frames(wav, project.frame_rate_num, project.frame_rate_den)?;
         let duration_frames = scenario::dialogue_frames(source_frames, None, project.frame_rate_num, project.frame_rate_den);
@@ -1266,8 +1282,8 @@ fn add_voicevox(
         crate::caption_layout::style_dialogue(&mut caption, project.width, project.height);
         let audio = Clip { portrait: None, source: Some(source.into()),
         voice: Some(crate::document::VoiceLine {
-            character: format!("VOICEVOX {speaker}"), speaker, text: text.into(), spoken_text,
-            pronounce: Some(synthesis.pronounce),
+            source: Default::default(), character: format!("VOICEVOX {speaker}"), speaker, text: text.into(), spoken_text,
+            pronounce: synthesis.pronounce,
             custom_reading: false, timed_duration: None,
             custom_tuning: Default::default(), custom_style: false,
             tuning: None,
@@ -1294,7 +1310,7 @@ fn add_voicevox(
 fn merge_scene_settings(project: &mut Project, scene: &mut Project) -> Result<(), String> {
     for (name, speaker) in &scene.voice_characters {
         if project.voice_characters.get(name).is_some_and(|existing| existing != speaker) {
-            return Err(format!("Conflicting VOICEVOX IDs for character {name}"));
+            return Err(format!("Conflicting voice profiles for character {name}"));
         }
     }
     for (term, reading) in &scene.pronunciation {

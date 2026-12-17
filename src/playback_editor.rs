@@ -410,7 +410,7 @@ fn reset_length_uses_default_for_stills_and_requires_real_media_metadata() {
 
     let mut voice = crate::document::clip(2, "voice", 0, 90, ClipKind::Audio);
     voice.source = Some("voice.wav".into());
-    voice.voice = Some(crate::document::VoiceLine {
+    voice.voice = Some(crate::document::VoiceLine { source: Default::default(),
         pronounce: None,
         character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
         custom_style: false, custom_reading: false, timed_duration: None,
@@ -631,7 +631,7 @@ fn dialogue_speed_scales_pose_boundaries_and_undo_restores_collapsed_frames() {
     project.tracks = (1..=3).map(Track::empty_layer).collect();
     let mut audio = clip(1, "voice", 10, 10, ClipKind::Audio);
     audio.source = Some("line.wav".into());
-    audio.voice = Some(VoiceLine { character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
+    audio.voice = Some(VoiceLine { source: Default::default(), character: "A".into(), speaker: 3, text: "声".into(), spoken_text: "声".into(),
     custom_style: false, custom_reading: false, timed_duration: None,
     custom_tuning: Default::default(), tuning: None, pronounce: None });
     project.tracks[0].clips.push(audio);

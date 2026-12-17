@@ -492,7 +492,7 @@ mod tests {
         for (start, character) in [(5, "A"), (25, "A"), (45, "B")] {
             let mut voice = clip(start, "line", start, 10, ClipKind::Audio);
             voice.group_id = Some(start);
-            voice.voice = Some(crate::document::VoiceLine {
+            voice.voice = Some(crate::document::VoiceLine { source: Default::default(),
                 pronounce: None,
                 character: character.into(), text: "test".into(), spoken_text: "test".into(),
                 speaker: 3, custom_style: false, custom_reading: false, timed_duration: None,
@@ -622,7 +622,7 @@ mod tests {
         let voice = |id, group| {
             let mut clip = clip(id, "line", 0, 10, ClipKind::Audio);
             clip.group_id = Some(group);
-            clip.voice = Some(crate::document::VoiceLine {
+            clip.voice = Some(crate::document::VoiceLine { source: Default::default(),
                 pronounce: None, character: "A".into(), text: "line".into(), spoken_text: "line".into(),
                 custom_reading: false, custom_style: false, timed_duration: None,
                 custom_tuning: Default::default(), speaker: 3, tuning: None,
@@ -662,7 +662,7 @@ mod tests {
         let mut voice = clip(2, "line", 0, 15, ClipKind::Audio);
         voice.group_id = Some(3);
         voice.source = Some("voice.wav".into());
-        voice.voice = Some(crate::document::VoiceLine {
+        voice.voice = Some(crate::document::VoiceLine { source: Default::default(),
             pronounce: None,
             character: "A".into(), text: "line".into(), spoken_text: "line".into(),
             custom_reading: false, custom_style: false, timed_duration: None, custom_tuning: Default::default(),
@@ -791,7 +791,7 @@ mod tests {
 
         let mut voice = clip(3, "line", 6, 2, ClipKind::Audio);
         voice.source = Some("line.wav".into());
-        voice.voice = Some(crate::document::VoiceLine {
+        voice.voice = Some(crate::document::VoiceLine { source: Default::default(),
             pronounce: None,
             character: "A".into(), text: "line".into(), spoken_text: "line".into(),
             custom_reading: false, custom_style: false, timed_duration: None, custom_tuning: Default::default(),
@@ -837,7 +837,7 @@ mod tests {
             hide_when_no_speech: false,
         });
         let mut voice = clip(3, "line", 6, 2, ClipKind::Audio);
-        voice.voice = Some(crate::document::VoiceLine {
+        voice.voice = Some(crate::document::VoiceLine { source: Default::default(),
             pronounce: None,
             character: "A".into(), text: "line".into(), spoken_text: "line".into(),
             custom_reading: false, custom_style: false, timed_duration: None, custom_tuning: Default::default(),
@@ -931,7 +931,7 @@ mod tests {
             role: PortraitRole::Base,
             hide_when_no_speech: false,
         });
-        let voice_line = || VoiceLine { character: "A".into(), text: "line".into(), spoken_text: "line".into(),
+        let voice_line = || VoiceLine { source: Default::default(), character: "A".into(), text: "line".into(), spoken_text: "line".into(),
         custom_reading: false, custom_style: false, timed_duration: None,
         custom_tuning: Default::default(), speaker: 3, tuning: None, pronounce: None };
         let mut voice = clip(2, "speech", 2, 6, ClipKind::Audio);

@@ -80,7 +80,7 @@ mod tests {
         clip.start_frame = 1;
         clip.source = Some("voice\"one.wav".into());
         clip.hidden = true;
-        clip.voice = Some(VoiceLine { character: "キャラ\"A".into(),
+        clip.voice = Some(VoiceLine { source: Default::default(), character: "キャラ\"A".into(),
         text: "セリフ\n二行目".into(),
         spoken_text: "はつおん".into(),
         custom_reading: true, custom_style: false, timed_duration: None,
@@ -90,7 +90,7 @@ mod tests {
 
         let mut other = Project::sample();
         other.title = "別シーン".into();
-        other.tracks[0].clips[0].voice = Some(VoiceLine { character: "B".into(), text: "text".into(), spoken_text: "text".into(), speaker: 4,
+        other.tracks[0].clips[0].voice = Some(VoiceLine { source: Default::default(), character: "B".into(), text: "text".into(), spoken_text: "text".into(), speaker: 4,
         custom_reading: false, custom_style: false, timed_duration: None,
         custom_tuning: Default::default(),
         tuning: None, pronounce: None });

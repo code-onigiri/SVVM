@@ -111,7 +111,7 @@ mod tests {
         let mut voice = crate::document::clip(1, "音声", 0, 10, ClipKind::Audio);
         voice.group_id = Some(9);
         voice.source = Some("voice.wav".into());
-        voice.voice = Some(VoiceLine { character: "A".into(), text: "hello".into(), spoken_text: "hello".into(),
+        voice.voice = Some(VoiceLine { source: Default::default(), character: "A".into(), text: "hello".into(), spoken_text: "hello".into(),
             custom_reading: true, timed_duration: None, custom_tuning: Default::default(), speaker: 1,
             custom_style: false, tuning: None, pronounce: None });
         let mut text = crate::document::clip(2, caption, 0, 10, ClipKind::Text);

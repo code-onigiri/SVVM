@@ -71,7 +71,7 @@ fn speaker_rows_keep_caption_pairs_together_across_gaps_and_simultaneous_lines()
     let mut tracks = vec![Track::empty_layer(7), Track::empty_layer(8)];
     for (group, start, name) in [(1, 0, "A"), (2, 0, "A"), (3, 10, "A"), (4, 20, "B")] {
         let mut voice = clip(group * 2, name, start, 10, ClipKind::Audio);
-        voice.voice = Some(VoiceLine { character: name.into(), text: name.into(), spoken_text: name.into(), speaker: 3,
+        voice.voice = Some(VoiceLine { source: Default::default(), character: name.into(), text: name.into(), spoken_text: name.into(), speaker: 3,
             custom_style: false, custom_reading: false, custom_tuning: Default::default(), tuning: None, timed_duration: None, pronounce: None });
         voice.group_id = Some(group);
         let mut caption = clip(group * 2 + 1, name, start, 10, ClipKind::Text);

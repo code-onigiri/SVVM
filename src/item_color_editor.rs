@@ -63,7 +63,7 @@ fn character_edit(project: &Project, name: &str, color: Option<u32>) -> Option<E
     let mut characters = project.voice_characters.clone();
     let entry = characters.get_mut(name)?;
     if let VoiceProfile::Style(style) = entry {
-        *entry = VoiceProfile::Configured { style: *style, tuning: Default::default(), portrait: None, defaults: None };
+        *entry = VoiceProfile::Configured { source: Default::default(), style: *style, tuning: Default::default(), portrait: None, defaults: None };
     }
     if let VoiceProfile::Configured { defaults, .. } = entry {
         let values = defaults.get_or_insert_with(Default::default);
