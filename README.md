@@ -41,13 +41,15 @@ SVVM は Linux 向けのデスクトップ動画編集ソフトです。ゆっ�
 
 ## クイックスタート
 
-Linux で [Nix](https://nixos.org/download/) を用意し、リポジトリを取得して起動します（ZIP を展開した場合はそのディレクトリへ移動してください）。
+Linux で [Nix](https://nixos.org/download/) を用意し、サブモジュールを含めて取得します。GitHub の「Download ZIP」にはサブモジュールが含まれないため、Git を使わない場合は [Releases](https://github.com/code-onigiri/SVVM/releases) に添付した `SVVM-バージョン.tar.gz` を展開してください。
 
 ```sh
-gh repo clone code-onigiri/SVVM
+git clone --recurse-submodules https://github.com/code-onigiri/SVVM.git
 cd SVVM
 nix develop --command cargo run --locked -p svvm
 ```
+
+すでにクローン済みの場合は、`git pull` の後に `git submodule update --init --recursive` を実行してください。
 
 初回は依存関係の取得とビルドに時間がかかります。ルート flake は Rust、GPUI の Linux 実行依存（XCB / Wayland / Vulkan など）、FFmpeg / FFplay / ffprobe、DejaVu / Noto CJK フォントを提供します。
 
@@ -288,7 +290,7 @@ MCP クライアントの `args` を `["--mcp-gui", "/home/user/videos", "a.json
 
 ### ワークスペース構成とソースアーカイブ
 - `src/`：SVVM 本体（プロジェクトモデル、音声・映像合成、FFmpeg プレビュー/書き出し、GUI、CLI）
-- `DynamicAero2_for_GPUI/`：Aero2 風 GPUI ウィジェット、IME テキスト入力、テーマリソース
+- [DynamicAero2_for_GPUI](https://github.com/code-onigiri/DynamicAero2_for_GPUI)（サブモジュール）：Aero2 風 GPUI ウィジェット、IME テキスト入力、テーマリソース
 - Linux で `bash tools/package-source.sh` を実行すると、指定ファイルだけを収録したソース配布用アーカイブ `dist/svvm-source.tar.gz` と SHA-256 チェックサムを生成します。公開前に `tar -tzf dist/svvm-source.tar.gz` で内容を確認してください。
 
 </details>
@@ -309,7 +311,5 @@ SVVM は開発中のプロトタイプです。
 
 SVVM の独自実装部分は [The Unlicense](LICENSE) のもとで公開します。第三者のコード、テーマ、素材、音声モデルには適用されません。権利者から申し立てがあった場合は、公開停止を含めて速やかに対応いたします。
 
-- [DynamicAero2](https://github.com/manju-summoner/DynamicAero2) のテーマデータ：[MIT](DynamicAero2_for_GPUI/upstream/LICENSE.DynamicAero2)（[使用バージョン](DynamicAero2_for_GPUI/upstream/DynamicAero2.lock)）
-- GPUI の入力サンプルを改変した `text_input.rs`：[Apache-2.0](DynamicAero2_for_GPUI/upstream/LICENSE.GPUI)
-- 同梱の `xattr` 0.2.3：[MIT](DynamicAero2_for_GPUI/vendor/xattr/LICENSE-MIT) または [Apache-2.0](DynamicAero2_for_GPUI/vendor/xattr/LICENSE-APACHE)
+- [DynamicAero2](https://github.com/manju-summoner/DynamicAero2) のテーマデータ（MIT）、GPUI の入力サンプルを改変した `text_input.rs`（Apache-2.0）、同梱の `xattr` 0.2.3（MIT または Apache-2.0）のライセンスは [DynamicAero2_for_GPUI の第三者ライセンス一覧](https://github.com/code-onigiri/DynamicAero2_for_GPUI/blob/main/THIRD_PARTY_NOTICES.md) をご覧ください。
 - その他の依存ライブラリには各配布元のライセンスが適用されます。VOICEVOX や立ち絵素材を利用する場合は、各提供元の利用規約とクレジット表記の条件をご確認ください。

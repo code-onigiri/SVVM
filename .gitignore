@@ -32,29 +32,5 @@
 !/src/**/
 !/src/**/*.rs
 
-# Only the GPUI library and the patched dependency used by this workspace.
-!/DynamicAero2_for_GPUI/
-/DynamicAero2_for_GPUI/*
-!/DynamicAero2_for_GPUI/Cargo.toml
-!/DynamicAero2_for_GPUI/src/
-/DynamicAero2_for_GPUI/src/*
-!/DynamicAero2_for_GPUI/src/*.rs
-!/DynamicAero2_for_GPUI/assets/
-/DynamicAero2_for_GPUI/assets/*
-!/DynamicAero2_for_GPUI/assets/themes.json
-!/DynamicAero2_for_GPUI/upstream/
-/DynamicAero2_for_GPUI/upstream/*
-!/DynamicAero2_for_GPUI/upstream/LICENSE.DynamicAero2
-!/DynamicAero2_for_GPUI/upstream/LICENSE.GPUI
-!/DynamicAero2_for_GPUI/upstream/DynamicAero2.lock
-!/DynamicAero2_for_GPUI/vendor/
-/DynamicAero2_for_GPUI/vendor/*
-!/DynamicAero2_for_GPUI/vendor/xattr/
-/DynamicAero2_for_GPUI/vendor/xattr/*
-!/DynamicAero2_for_GPUI/vendor/xattr/Cargo.toml
-!/DynamicAero2_for_GPUI/vendor/xattr/LICENSE-APACHE
-!/DynamicAero2_for_GPUI/vendor/xattr/LICENSE-MIT
-!/DynamicAero2_for_GPUI/vendor/xattr/src/
-/DynamicAero2_for_GPUI/vendor/xattr/src/**
-!/DynamicAero2_for_GPUI/vendor/xattr/src/**/
-!/DynamicAero2_for_GPUI/vendor/xattr/src/**/*.rs
+!/.gitmodules
+!/DynamicAero2_for_GPUI

@@ -1,0 +1,3 @@
+[submodule "DynamicAero2_for_GPUI"]
+	path = DynamicAero2_for_GPUI
+	url = https://github.com/code-onigiri/DynamicAero2_for_GPUI.git

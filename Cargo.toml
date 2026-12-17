@@ -1,7 +1,3 @@
-[workspace]
-members = [".", "DynamicAero2_for_GPUI"]
-resolver = "3"
-
 [package]
 name = "svvm"
 version = "0.2.0"
