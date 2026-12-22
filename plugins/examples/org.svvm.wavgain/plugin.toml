@@ -1,0 +1,21 @@
+[plugin]
+id = "org.svvm.wavgain"
+name = "WAV 音量調整"
+version = "1.0.0"
+author = "SVVM"
+description = "選択したPCM 16-bit WAVを増幅してタイムラインに追加します。"
+api_version = 1
+
+[[commands]]
+id = "gain"
+name = "WAVを増幅"
+kind = "external"
+entry = "wav_gain.py"
+
+[[commands.parameters]]
+id = "gain"
+name = "倍率"
+type = "float"
+default = 1.5
+min = 0.0
+max = 8.0

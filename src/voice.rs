@@ -182,11 +182,14 @@ fn with_synthesized_wav<T>(
     if engine != Engine::Voicevox && tuning.morphing_style_id.is_some_and(|id| id >= 0) {
         return Err(format!("{} ではモーフィングを無効にしてください。", engine.label()));
     }
-    let base = engine.base_url()?;
+    let base = if engine == Engine::Plugin { String::new() } else { engine.base_url()? };
     let (temporary, _file) = temporary_file(output)?;
     let result = (|| {
         let query = if engine.is_voicevox_api() {
             compatible_synthesis(engine, &base, text, custom_reading, speaker, tuning, audio_query, &temporary)?
+        } else if engine == Engine::Plugin {
+            plugin_synthesize(source, text, speaker, tuning, &temporary)?;
+            None
         } else {
             let run = match engine {
                 Engine::Coeiroink => coeiroink::synthesize,
@@ -345,11 +348,13 @@ pub(crate) struct Style {
 }
 
 pub(crate) fn speakers(engine: Engine) -> Result<Vec<Speaker>, String> {
+    if engine == Engine::Plugin { return plugin_speakers(); }
     let base = engine.base_url()?;
     let result = (|| match engine {
         Engine::Coeiroink => coeiroink::speakers(&base),
         Engine::StyleBertVits2 => style_bert_vits2::speakers(&base),
         Engine::Irodori => irodori::speakers(&base),
+        Engine::Plugin => unreachable!(),
         _ => {
             let response = curl("GET", &format!("{base}/speakers"), None, None)?;
             let (body, status) = response_status(&response)?;
@@ -373,9 +378,55 @@ fn parse_speakers(body: &str) -> Result<Vec<Speaker>, String> {
     Ok(speakers)
 }
 
+fn plugin_speakers() -> Result<Vec<Speaker>, String> {
+    let mut result = Vec::new();
+    for plugin in crate::plugins::registry::list()? {
+        if !plugin.enabled || !plugin.manifest.voice { continue; }
+        let Some(command) = plugin.manifest.commands.iter().find(|command| command.id == "voice" && command.kind == "external") else { continue };
+        let response = crate::plugins::run(&plugin, command, &serde_json::json!({
+            "api_version": 1, "command": "voice", "action": "speakers",
+        }))?;
+        let entries = response.get("speakers").and_then(serde_json::Value::as_array)
+            .ok_or_else(|| format!("プラグイン {} の話者一覧が不正です。", plugin.manifest.plugin.name))?;
+        for entry in entries {
+            let name = entry.get("name").and_then(serde_json::Value::as_str).ok_or("プラグイン話者名が不正です。")?;
+            let voice = entry.get("voice").and_then(serde_json::Value::as_str).ok_or("プラグイン話者IDが不正です。")?;
+            let style = entry.get("style").and_then(serde_json::Value::as_u64)
+                .and_then(|style| u32::try_from(style).ok()).ok_or("プラグイン話者スタイルが不正です。")?;
+            if name.is_empty() || voice.is_empty() || [name, voice].iter().any(|s| s.chars().any(char::is_control)) {
+                return Err("プラグイン話者名またはIDが不正です。".into());
+            }
+            result.push(Speaker {
+                source: Source { engine: Engine::Plugin, model: plugin.manifest.plugin.id.clone(), voice: voice.into() },
+                name: format!("{} / {name}", plugin.manifest.plugin.name),
+                styles: vec![Style { id: style, name: format!("{name}（{style}）"), r#type: None }],
+            });
+        }
+    }
+    if result.is_empty() { return Err("有効な音声プラグインに話者がありません。".into()); }
+    Ok(result)
+}
+
+fn plugin_synthesize(source: &Source, text: &str, style: u32, tuning: VoiceTuning, output: &Path) -> Result<(), String> {
+    let plugin = crate::plugins::registry::list()?.into_iter()
+        .find(|plugin| plugin.enabled && plugin.manifest.voice && plugin.manifest.plugin.id == source.model)
+        .ok_or_else(|| format!("有効な音声プラグインが見つかりません: {}", source.model))?;
+    let command = plugin.manifest.commands.iter().find(|command| command.id == "voice" && command.kind == "external")
+        .ok_or("音声プラグインの voice コマンドが見つかりません。")?;
+    let parent = fs::canonicalize(output.parent().unwrap_or(Path::new(".")))
+        .map_err(|error| format!("一時出力先を解決できません: {error}"))?;
+    let absolute_output = parent.join(output.file_name().ok_or("一時出力パスが不正です。")?);
+    crate::plugins::run(&plugin, command, &serde_json::json!({
+        "api_version": 1, "command": "voice", "action": "synthesize",
+        "text": text, "voice": source.voice, "style": style, "tuning": tuning, "output": absolute_output,
+    }))?;
+    Ok(())
+}
+
 pub(crate) fn speaker_styles(source: &Source, style: u32) -> Result<Vec<(u32, String)>, String> {
     let speaker = speakers(source.engine)?.into_iter().find(|s| {
-        (source.voice.is_empty() || s.source.voice == source.voice)
+        (source.model.is_empty() || s.source.model == source.model)
+            && (source.voice.is_empty() || s.source.voice == source.voice)
             && (source.engine != Engine::StyleBertVits2 || s.source.model == if source.model.is_empty() { "0" } else { &source.model })
             && s.styles.iter().any(|v| v.id == style)
     }).ok_or_else(|| format!("{} にスタイルID {style} の話者が見つかりません。", source.engine.label()))?;
@@ -532,7 +583,7 @@ fn temporary_file(output: &Path) -> Result<(PathBuf, File), String> {
     for _ in 0..100 {
         let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let mut temp_name = name.to_os_string();
-        temp_name.push(format!(".voicevox-{}-{id}.tmp", std::process::id()));
+        temp_name.push(format!(".voicevox-{}-{id}.tmp.wav", std::process::id()));
         let path = parent.join(temp_name);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => return Ok((path, file)),

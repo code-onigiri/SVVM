@@ -27,6 +27,8 @@
 !/tools/
 /tools/*
 !/tools/package-source.sh
+!/plugins/
+/plugins/**/__pycache__/
 !/src/
 /src/**
 !/src/**/

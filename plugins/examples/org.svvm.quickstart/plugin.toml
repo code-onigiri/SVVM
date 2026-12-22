@@ -1,0 +1,85 @@
+[plugin]
+id = "org.svvm.quickstart"
+name = "クイックスタート"
+version = "1.0.0"
+author = "SVVM"
+description = "外部コマンドで字幕と図形を追加するサンプルです。"
+api_version = 1
+
+[[commands]]
+id = "title"
+name = "タイトルを追加"
+kind = "external"
+entry = "quickstart.py"
+
+[[commands.parameters]]
+id = "text"
+name = "タイトル"
+type = "string"
+default = "こんにちは、SVVM"
+
+[[commands.parameters]]
+id = "frame"
+name = "開始フレーム"
+type = "int"
+default = 0
+min = 0
+
+[[commands.parameters]]
+id = "duration"
+name = "長さ（フレーム）"
+type = "int"
+default = 90
+min = 1
+
+[[commands]]
+id = "text"
+name = "テキストを追加"
+kind = "external"
+entry = "quickstart.py"
+
+[[commands.parameters]]
+id = "text"
+name = "テキスト"
+type = "string"
+default = "テキスト"
+
+[[commands.parameters]]
+id = "frame"
+name = "開始フレーム"
+type = "int"
+default = 0
+min = 0
+
+[[commands.parameters]]
+id = "duration"
+name = "長さ（フレーム）"
+type = "int"
+default = 90
+min = 1
+
+[[commands]]
+id = "shape"
+name = "図形を追加"
+kind = "external"
+entry = "quickstart.py"
+
+[[commands.parameters]]
+id = "frame"
+name = "開始フレーム"
+type = "int"
+default = 0
+min = 0
+
+[[commands.parameters]]
+id = "duration"
+name = "長さ（フレーム）"
+type = "int"
+default = 90
+min = 1
+
+[[commands.parameters]]
+id = "color"
+name = "色"
+type = "color"
+default = "#ff6080"

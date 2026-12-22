@@ -241,6 +241,7 @@ fn export_graph(
     let mut audio_streams = std::collections::HashMap::new();
     let multiple_videos = clips.iter().filter(|(_, c)| matches!(c.kind, ClipKind::Video) && !inactive(c)).nth(1).is_some();
     let mut inputs = Vec::new();
+    let mut plugin_inputs = std::collections::HashMap::new();
     let mut input_count = 0;
     let mut pam_budget = 32 * 1024 * 1024;
     for (clip_index, (track, clip)) in clips.iter().enumerate() {
@@ -314,6 +315,24 @@ fn export_graph(
             }
         };
         if encoding && stream.is_none() { continue; }
+        if !encoding && clip.plugin_effect.as_ref().is_some_and(|effect| effect.enabled) {
+            let effect_start = clip.start_frame.max(start_frame);
+            let effect_end = clip.start_frame.saturating_add(original_duration(clip)).min(output_end_frame);
+            if effect_start < effect_end {
+                let rendered = crate::plugins::render_effect(
+                    clip, project, assets_dir, effect_start - clip.start_frame, effect_end - effect_start,
+                    false, cancel, true,
+                )?.ok_or_else(|| format!("Could not render plugin effect for {}", clip.name))?;
+                command.arg("-i").arg(rendered);
+                input_count += 1;
+                plugin_inputs.insert(clip.id, input_count);
+                // Only a video with audible sound needs the original file as a second input.
+                if stream.is_none() {
+                    inputs.push((input_count, *clip, None, track.volume, None));
+                    continue;
+                }
+            }
+        }
         let mut loop_offset = None;
         let reversed;
         let manifest;
@@ -402,7 +421,8 @@ fn export_graph(
         ",settb=AVTB"
     } else { "" };
     let span = FrameRange { start: origin, end: output_end_frame };
-    let continuous = |c: &Clip| matches!(c.kind, ClipKind::Video) || runs.contains_key(&c.id)
+    let continuous = |c: &Clip| c.plugin_effect.as_ref().is_some_and(|effect| effect.enabled)
+        || matches!(c.kind, ClipKind::Video) || runs.contains_key(&c.id)
         || c.source.is_some() && inputs.iter().any(|(_,input,_,_,offset)| input.id == c.id && offset.is_some());
     let sparse = windows::sparse(&clips, span, continuous, None);
     // Keep cheap pose/position changes out of the expensive static background.
@@ -507,9 +527,13 @@ fn export_graph(
             let rate = clip.playback.rate();
             let scene = scene_timing.get(&clip.id).filter(|_| clip.playback.percent >= 0. && rate != 1.);
             let still = matches!(clip.kind, ClipKind::Image) && loop_offset.is_none()
-                && !shape_video_needed(clip) && !runs.contains_key(&clip.id);
+                && !shape_video_needed(clip) && !runs.contains_key(&clip.id)
+                && !plugin_inputs.contains_key(&clip.id);
             let first_sample = start_frame.max(origin);
-            let mut media_source = if runs.contains_key(&clip.id) {
+            let mut media_source = if let Some(&effect_input) = plugin_inputs.get(&clip.id) {
+                format!("[{effect_input}:v]settb={}/{},setpts=N+{}", project.frame_rate_den,
+                    project.frame_rate_num, clip.start_frame.max(start_frame))
+            } else if runs.contains_key(&clip.id) {
                 format!("[{input_index}:v]settb={}/{},setpts=PTS-STARTPTS+{first_sample}",
                     project.frame_rate_den, project.frame_rate_num)
             } else if matches!(clip.kind, ClipKind::Image) && loop_offset.is_some() {
@@ -1168,7 +1192,12 @@ fn render_preview_frame_mode_inner(
         } else {
             None
         };
-        let source = shape_path.as_deref().or_else(|| {
+        let local_frame = frame.saturating_sub(clip.start_frame);
+        let plugin_source = crate::plugins::render_effect(
+            clip, project, assets_dir, local_frame, 1, true,
+            &AtomicBool::new(false), matches!(usage, RenderUsage::Export),
+        )?;
+        let source = plugin_source.as_deref().or_else(|| shape_path.as_deref()).or_else(|| {
             clip.source
                 .as_deref()
                 .filter(|source| !source.is_empty())
@@ -1180,16 +1209,18 @@ fn render_preview_frame_mode_inner(
             }
             continue;
         };
-        if shape_path.is_none() && !source.is_file() {
+        if shape_path.is_none() && plugin_source.is_none() && !source.is_file() {
             if matches!(usage, RenderUsage::Export) {
                 return Err(format!("Media file is missing: {}", source.display()));
             }
             continue;
         }
-        let local_frame = frame.saturating_sub(clip.start_frame);
         let mut input_path = source;
         let animation;
-        if matches!(clip.kind, ClipKind::Image) {
+        if plugin_source.is_some() {
+            // The renderer already sampled this exact clip-local frame.
+            command.args(["-threads", "1"]);
+        } else if matches!(clip.kind, ClipKind::Image) {
             animation = crate::portrait::animation_input(&mut command, source, &assets_dir, clip_index)?;
             if let Some(path) = &animation {
                 input_path = path;

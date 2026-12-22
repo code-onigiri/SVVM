@@ -1,0 +1,15 @@
+voice = true
+
+[plugin]
+id = "org.svvm.espeak"
+name = "eSpeak NG 音声"
+version = "1.0.0"
+author = "SVVM"
+description = "システムにインストールした espeak-ng で音声を合成します。"
+api_version = 1
+
+[[commands]]
+id = "voice"
+name = "音声エンジン"
+kind = "external"
+entry = "espeak_plugin.py"

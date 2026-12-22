@@ -94,6 +94,10 @@ jobs:
 
           > SVVM は、ゆっくりMovieMaker4（YMM4）との互換性を目指す非公式プロジェクトです。YMM4 の開発者とは関係ありません。元の \`.ymmp\` と素材は別に保管し、コピーで作業してください。
 
+          ### プラグイン
+          「ツール → プラグイン管理」からサンプルを導入できます。Lua・WebAssembly・外部コマンド・WGSL、移動できるパネル、非破壊映像エフェクトに対応しました。[開発ガイド](https://github.com/${REPO}/blob/${TAG}/plugins/SDK.md)
+          外部コマンドはユーザー権限で動作します。信頼できるものだけ有効にしてください。
+
           ### Linux x86-64 バイナリ
           [SVVM-${VERSION}-linux-x86_64.tar.gz](https://github.com/${REPO}/releases/download/${TAG}/SVVM-${VERSION}-linux-x86_64.tar.gz) と [SHA256SUMS](https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS) を同じ場所に保存してください。Rust や Nix によるビルドは不要です。
 

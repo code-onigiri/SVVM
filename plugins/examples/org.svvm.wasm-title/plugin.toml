@@ -1,0 +1,19 @@
+[plugin]
+id = "org.svvm.wasm-title"
+name = "WASM テキスト"
+version = "1.0.0"
+author = "SVVM"
+description = "Rust wasm32 で字幕追加ステップを返す小さな例です。"
+api_version = 1
+
+[[commands]]
+id = "add-text"
+name = "WASM字幕を追加"
+kind = "wasm"
+entry = "title.wasm"
+
+[[commands.parameters]]
+id = "text"
+name = "字幕"
+type = "string"
+default = "こんにちは、WASM"

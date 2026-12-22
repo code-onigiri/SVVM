@@ -285,6 +285,7 @@ fn finish(view: &mut Gallery, action: Finish, window: &mut Window, cx: &mut Cont
                 view.status = "キャラクター設定を適用しました";
                 schedule_autosave(view, cx);
             }
+            crate::workspace::save_characters(view);
         }
         Kind::Pronunciation => {
             let mut pronunciation = BTreeMap::new();
@@ -426,7 +427,9 @@ fn toggle_picker(view: &mut Gallery, key: usize, engine: Engine, cx: &mut Contex
                         }
                         Err(_) => {
                             edit.picker = None;
-                            edit.error = Some("話者一覧を取得できません。エンジンの起動と接続先を確認してください。");
+                            edit.error = Some(if engine == Engine::Plugin {
+                                "話者一覧を取得できません。プラグイン管理で音声プラグインを有効にしてください。"
+                            } else { "話者一覧を取得できません。エンジンの起動と接続先を確認してください。" });
                         }
                     }
                     cx.notify();
@@ -626,6 +629,9 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                                     .when(engine == Engine::Irodori, |bar| bar
                                         .child("音声名").child(div().w(px(120.)).child(row.voice.0.clone()))
                                         .child("声質の説明（none のみ）").child(div().flex_1().min_w_0().child(row.model.0.clone())))
+                                    .when(engine == Engine::Plugin, |bar| bar
+                                        .child("プラグインID").child(div().flex_1().min_w_0().child(row.model.0.clone()))
+                                        .child("話者ID").child(div().w(px(100.)).child(row.voice.0.clone())))
                                     .when(engine == Engine::Coeiroink, |bar| bar
                                         .child("話者UUID（任意）").child(div().flex_1().min_w_0().child(row.voice.0.clone()))))
                                 .when_some(row.color.as_ref(), |body, field| {

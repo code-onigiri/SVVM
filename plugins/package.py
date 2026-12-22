@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Build deterministic .svvmp archives and the matching local catalog.json."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import tomllib
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+ROOT = Path(__file__).resolve().parent
+EXAMPLES = ROOT / "examples"
+DIST = ROOT / "dist"
+CATALOG = ROOT / "catalog.json"
+DEFAULT_BASE = "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist"
+
+
+def archive(example, target):
+    manifest = tomllib.loads((example / "plugin.toml").read_text(encoding="utf-8"))
+    info = manifest["plugin"]
+    plugin_id = info["id"]
+    entries = [(Path("plugin.toml"), example / "plugin.toml")]
+    entries += [(path.relative_to(example), path) for path in example.rglob("*")
+                if path.is_file() and path.name != "plugin.toml"]
+    if any(path.is_symlink() for _, path in entries):
+        raise ValueError(f"{plugin_id}: symlinks are not supported")
+    names = [str(name) for name, _ in entries]
+    if len(names) > 1024 or len(names) != len(set(names)):
+        raise ValueError(f"{plugin_id}: invalid archive entries")
+    for command in manifest.get("commands", []):
+        entry = command["entry"]
+        if Path(entry).is_absolute() or ".." in Path(entry).parts or entry not in names:
+            raise ValueError(f"{plugin_id}: missing or unsafe entry {entry!r}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with ZipFile(target, "w", compression=ZIP_DEFLATED, compresslevel=9) as bundle:
+        for name, path in sorted(entries, key=lambda pair: str(pair[0])):
+            data = path.read_bytes()
+            if len(data) > 32 * 1024 * 1024:
+                raise ValueError(f"{plugin_id}: {name} exceeds 32 MiB")
+            mode = stat.S_IFREG | (0o755 if os.access(path, os.X_OK) else 0o644)
+            item = ZipInfo(str(name), date_time=(1980, 1, 1, 0, 0, 0))
+            item.compress_type = ZIP_DEFLATED
+            item.external_attr = mode << 16
+            bundle.writestr(item, data, compress_type=ZIP_DEFLATED, compresslevel=9)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-url", default=DEFAULT_BASE,
+                        help="raw URL prefix used by catalog entries")
+    args = parser.parse_args()
+    catalog = []
+    for example in sorted(EXAMPLES.iterdir()):
+        if not example.is_dir() or not (example / "plugin.toml").is_file():
+            continue
+        manifest = tomllib.loads((example / "plugin.toml").read_text(encoding="utf-8"))
+        info = manifest["plugin"]
+        package = DIST / f"{info['id']}.svvmp"
+        archive(example, package)
+        digest = hashlib.sha256(package.read_bytes()).hexdigest()
+        catalog.append({
+            "id": info["id"], "name": info["name"], "version": info["version"],
+            "description": info.get("description", ""),
+            "url": f"{args.base_url.rstrip('/')}/{package.name}", "sha256": digest,
+        })
+    CATALOG.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

@@ -303,6 +303,10 @@ impl Workspace {
             asterisk_word_sets: &self.asterisk_word_sets,
         })
         .map_err(io::Error::other)?;
+        Self::write_config(path, &contents)
+    }
+
+    pub(crate) fn write_config(path: &Path, contents: &[u8]) -> io::Result<()> {
 
         let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
@@ -318,7 +322,7 @@ impl Workspace {
             }
         };
         let result = (|| {
-            file.write_all(&contents)?;
+            file.write_all(contents)?;
             file.sync_all()?;
             fs::rename(&temporary, path)
         })();
@@ -327,6 +331,32 @@ impl Workspace {
             let _ = fs::remove_file(temporary);
         }
         result
+    }
+}
+
+fn character_path() -> Option<PathBuf> {
+    config_path().map(|path| path.with_file_name("characters.json"))
+}
+
+pub(super) fn with_characters(mut project: crate::Project) -> crate::Project {
+    if let Some(path) = character_path() && path.exists() {
+        match crate::scenario::speakers(&path) {
+            Ok(characters) => project.voice_characters = characters,
+            Err(error) => eprintln!("{error}"),
+        }
+    }
+    project
+}
+
+pub(super) fn save_characters(view: &mut crate::Gallery) {
+    let result = character_path()
+        .ok_or_else(|| io::Error::other("neither XDG_CONFIG_HOME nor HOME is set"))
+        .and_then(|path| {
+            let bytes = serde_json::to_vec_pretty(&view.project.voice_characters)?;
+            Workspace::write_config(&path, &bytes)
+        });
+    if let Err(error) = result {
+        crate::report_project_error(view, "キャラクター設定を新規プロジェクト用に保存できませんでした", error.to_string());
     }
 }
 
@@ -351,7 +381,7 @@ fn valid_dimension(value: &Value) -> Option<f32> {
     (dimension.is_finite() && dimension > 0.0).then_some(dimension)
 }
 
-fn config_path() -> Option<PathBuf> {
+pub(crate) fn config_path() -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|path| path.is_absolute());
     let root = xdg.or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
     Some(root.join("svvm/workspace.json"))
@@ -360,6 +390,22 @@ fn config_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn character_config_round_trips_and_can_be_cleared() {
+        let root = std::env::temp_dir().join(format!("svvm-characters-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let path = root.join("characters.json");
+        let data = br#"{"A":{"style":3,"source":{"engine":"nemo"},"portrait":"/tmp/A","defaults":{"color":4278255360}}}"#;
+        Workspace::write_config(&path, data).unwrap();
+        let profiles = crate::scenario::speakers(&path).unwrap();
+        assert_eq!(profiles["A"].settings().0, 3);
+        assert_eq!(profiles["A"].source().engine, crate::voice::Engine::Nemo);
+        assert_eq!(profiles["A"].portrait(), Some("/tmp/A"));
+        Workspace::write_config(&path, b"{}").unwrap();
+        assert!(crate::scenario::speakers(&path).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn pinned_waveform_overrides_global_auto_display() {

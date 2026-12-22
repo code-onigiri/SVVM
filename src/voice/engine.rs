@@ -13,11 +13,12 @@ pub(crate) enum Engine {
     #[serde(rename = "style_bert_vits2")]
     StyleBertVits2,
     Irodori,
+    Plugin,
 }
 
 impl Engine {
-    pub const ALL: [Self; 7] = [Self::Voicevox, Self::Nemo, Self::AivisSpeech, Self::Sharevox,
-        Self::Coeiroink, Self::StyleBertVits2, Self::Irodori];
+    pub const ALL: [Self; 8] = [Self::Voicevox, Self::Nemo, Self::AivisSpeech, Self::Sharevox,
+        Self::Coeiroink, Self::StyleBertVits2, Self::Irodori, Self::Plugin];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -28,6 +29,7 @@ impl Engine {
             Self::Coeiroink => "COEIROINK",
             Self::StyleBertVits2 => "Style-Bert-VITS2",
             Self::Irodori => "Irodori-TTS",
+            Self::Plugin => "プラグイン音声",
         }
     }
 
@@ -45,6 +47,7 @@ impl Engine {
             Self::Coeiroink => ("SVVM_COEIROINK_URL", 50032),
             Self::StyleBertVits2 => ("SVVM_STYLE_BERT_VITS2_URL", 5000),
             Self::Irodori => ("SVVM_IRODORI_URL", 8088),
+            Self::Plugin => return Err("プラグイン音声に接続先URLはありません".into()),
         };
         match env::var(key) {
             Ok(url) => super::validate_base_url(&url).map_err(|e| format!("{key} {e}")),
@@ -81,9 +84,23 @@ impl Source {
             Engine::Irodori if !self.model.is_empty() && !matches!(self.voice.as_str(), "" | "none") =>
                 Err("Irodori-TTS の登録音声と声質の説明は同時に指定できません。".into()),
             Engine::Irodori | Engine::StyleBertVits2 => Ok(()),
+            Engine::Plugin if crate::plugins::valid_id(&self.model) && !self.voice.is_empty() => Ok(()),
+            Engine::Plugin => Err("プラグインIDと話者IDを指定してください。".into()),
             Engine::Coeiroink if self.model.is_empty() => Ok(()),
             _ if self.model.is_empty() && self.voice.is_empty() => Ok(()),
             _ => Err(format!("{} のモデルまたは話者指定が不正です。", self.engine.label())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Engine, Source};
+
+    #[test]
+    fn plugin_source_requires_id_and_speaker() {
+        assert!(Source { engine: Engine::Plugin, model: "org.example.voice".into(), voice: "v1".into() }.validate().is_ok());
+        assert!(Source { engine: Engine::Plugin, model: String::new(), voice: "v1".into() }.validate().is_err());
+        assert!(Source { engine: Engine::Plugin, model: "org.example.voice".into(), voice: String::new() }.validate().is_err());
     }
 }

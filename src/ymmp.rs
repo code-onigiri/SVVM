@@ -744,6 +744,7 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
         }
         let mut clip = Clip {
             item_color,
+            plugin_effect: None,
             timer,
             portrait: if matches!(kind, "TachieItem" | "TachieFaceItem") {
                 Some(crate::document::PortraitClip {

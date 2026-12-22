@@ -1,0 +1,30 @@
+[plugin]
+id = "org.svvm.waves"
+name = "波形ジェネレーター"
+version = "1.0.0"
+author = "SVVM"
+description = "何も選択していない状態でも色の波を生成します。"
+api_version = 1
+
+[[commands]]
+id = "waves"
+name = "色の波を生成"
+kind = "shader"
+entry = "waves.wgsl"
+generator = true
+
+[[commands.parameters]]
+id = "speed"
+name = "速度"
+type = "float"
+default = 1.0
+min = 0.0
+max = 4.0
+
+[[commands.parameters]]
+id = "hue"
+name = "色相"
+type = "float"
+default = 0.62
+min = 0.0
+max = 1.0

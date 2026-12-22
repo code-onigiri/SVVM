@@ -98,6 +98,14 @@ fn extension(output: &Path, expected: &[&str]) -> Result<(), String> {
 }
 
 pub(super) fn call(name: &str, root: &Path, args: &Value, project: &mut Project) -> Result<Value, String> {
+    if matches!(name, "svvm_preview_frame" | "svvm_snapshot" | "svvm_export_video")
+        && std::env::var("SVVM_MCP_PLUGINS").as_deref() != Ok("1")
+        && std::iter::once(&*project).chain(&project.additional_scenes)
+            .flat_map(|scene| &scene.tracks).flat_map(|track| &track.clips)
+            .any(|clip| clip.plugin_effect.as_ref().is_some_and(|effect| effect.enabled))
+    {
+        return Err("Plugin rendering requires SVVM_MCP_PLUGINS=1".into());
+    }
     let scene = args["scene"].as_u64().unwrap_or(0) as usize;
     let frame = args["frame"].as_u64().unwrap_or(0);
     let output = root.join(text(args, "output"));

@@ -1,0 +1,28 @@
+[plugin]
+id = "org.svvm.lua-captions"
+name = "Lua 連続字幕"
+version = "1.0.0"
+author = "SVVM"
+description = "区切り文字ごとに字幕を分け、再生位置から順に配置します。"
+api_version = 1
+
+[[commands]]
+id = "captions"
+name = "字幕をまとめて配置"
+kind = "lua"
+entry = "captions.lua"
+description = "字幕を | で区切ります。空の字幕はスキップします。"
+
+[[commands.parameters]]
+id = "text"
+name = "字幕"
+type = "string"
+default = "こんにちは|SVVM へようこそ"
+
+[[commands.parameters]]
+id = "duration"
+name = "長さ（フレーム）"
+type = "int"
+default = 90
+min = 1
+max = 3600

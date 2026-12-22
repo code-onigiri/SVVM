@@ -87,6 +87,8 @@ pub(crate) fn attach(view: &mut Gallery, window: &mut Window, cx: &mut Context<G
 
 fn busy(v: &Gallery) -> bool {
     v.dialogue_busy
+        || v.plugin_edit.is_some()
+        || v.plugin_busy
         || v.export_dialog_open
         || v.editing.is_some()
         || v.inline_text_edit.is_some()
@@ -284,30 +286,12 @@ pub(super) fn call(
         "svvm_live_edit" => {
             let results = timeline_edit(root, tools, args, &mut project, index)?;
             let scene = scene_mut(&mut project, &json!({"scene":index}))?;
-            let size = [scene.width, scene.height];
-            let rate = [scene.frame_rate_num, scene.frame_rate_den];
-            let background = scene.background_argb;
-            let audio_sample_rate = scene.audio_sample_rate;
-            let tracks = std::mem::take(&mut scene.tracks);
+            let mut scene = std::mem::replace(scene, blank());
             editor.update(revision, move |v, _, cx| {
                 if v.active_scene_index != index || v.is_playing {
                     return Err("Scene changed or playing; pause and inspect again".into());
                 }
-                let old_rate = [v.project.frame_rate_num, v.project.frame_rate_den];
-                v.history.execute(
-                    &mut v.project,
-                    EditCommand::SetTimelineVideo {
-                        size,
-                        rate,
-                        background,
-                        audio_sample_rate,
-                        retimed_tracks: Some(tracks),
-                    },
-                )?;
-                crate::retime_timeline_cursor(v, old_rate);
-                crate::select_only(v, None);
-                crate::invalidate_media(v);
-                crate::schedule_autosave(v, cx);
+                crate::plugins::apply_timeline(v, &mut scene, cx)?;
                 v.status = "MCP でタイムラインを編集しました";
                 cx.notify();
                 let mut result = results;

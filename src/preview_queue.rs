@@ -19,7 +19,16 @@ pub(super) fn queue_preview(view: &mut Gallery, invalidate: bool, cx: &mut Conte
                     if view.preview_image.is_none() { cx.notify(); }
                     return None;
                 };
-                let (project, scene) = project_for_render(view);
+                let (mut project, scene) = project_for_render(view);
+                // Slider drafts are private to this preview, never part of save, export or undo.
+                if let Some((index, id, effect)) = &view.plugin_preview
+                    && *index == view.active_scene_index && Some(*id) == view.selected_clip
+                {
+                    let active = if scene == 0 { &mut project } else { &mut project.additional_scenes[scene - 1] };
+                    if let Some(clip) = active.tracks.iter_mut().flat_map(|t| &mut t.clips).find(|c| c.id == *id) {
+                        clip.plugin_effect = Some(effect.clone());
+                    }
+                }
                 let position = view.preview_position_drag.as_ref().and_then(|drag| drag.command(&view.project));
                 Some((job, project, scene, view.project.current_frame, view.is_playing, cx.svg_renderer(), position))
             })

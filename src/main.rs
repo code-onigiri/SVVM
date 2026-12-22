@@ -65,6 +65,10 @@ mod item_arrange;
 mod item_duplicate;
 mod item_placement;
 mod character_editor;
+mod plugins;
+mod plugin_editor;
+use plugins::launch_plugin;
+use plugins::live::{apply_plugin_effect, clear_plugin_preview, preview_plugin_effect};
 mod scenario_editor;
 mod mouth_editor;
 mod srt_actions;
@@ -198,6 +202,7 @@ enum HelpPage {
     QuickStart,
     Shortcuts,
     About,
+    PluginResult,
     ProjectError,
 }
 
@@ -1122,6 +1127,7 @@ fn select_only(view: &mut Gallery, clip: Option<u64>) {
     view.active_layer = None;
     view.extra_layers.clear();
     if view.selected_clip != clip {
+        view.plugin_preview = None;
         view.effect_rows = [0; 2];
         view.mesh_point = 0;
     }
@@ -1374,6 +1380,12 @@ struct Gallery {
     inline_text_edit: Option<InlineTextEdit>,
     playback_edit: Option<playback_editor::Edit>,
     character_edit: Option<character_editor::Edit>,
+    plugin_edit: Option<plugin_editor::Edit>,
+    plugin_panels: plugin_editor::Panels,
+    plugin_preview: Option<(usize, u64, plugins::Effect)>,
+    plugin_busy: bool,
+    plugin_report: String,
+    plugin_menu: Vec<plugins::Plugin>,
     video_info_edit: Option<project_open::VideoInfoEdit>,
     scenario_edit: Option<scenario_editor::Edit>,
     mouth_edit: Option<mouth_editor::Edit>,
@@ -1921,6 +1933,7 @@ impl Render for Gallery {
             .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if plugin_editor::panel_key(this, event, window, cx) { return; }
                 let key = event.keystroke.key.as_str();
                 if this.preview_position_drag.is_some() {
                     if key == "escape" {
@@ -1992,6 +2005,7 @@ impl Render for Gallery {
                     .or_else(|| this.expression_edit.as_ref().map(|edit| &edit.focus))
                     .or_else(|| this.effects_edit.as_ref().map(|edit| &edit.focus))
                     .or_else(|| this.character_edit.as_ref().map(|edit| &edit.focus))
+                    .or_else(|| this.plugin_edit.as_ref().map(|edit| &edit.focus))
                     .or_else(|| this.video_info_edit.as_ref().map(|edit| &edit.focus))
                     .or_else(|| this.scenario_edit.as_ref().map(|edit| &edit.focus))
                     .or_else(|| this.mouth_edit.as_ref().map(|edit| &edit.focus))
@@ -2024,6 +2038,8 @@ impl Render for Gallery {
                         } else if let Some(edit) = &this.character_edit
                             && !edit.is_composing(cx) {
                             character_editor::cancel(this, window, cx);
+                        } else if let Some(edit) = &this.plugin_edit && !edit.is_composing(cx) {
+                            plugin_editor::cancel(this, window, cx);
                         } else if let Some(edit) = &this.video_info_edit && !edit.is_composing(cx) {
                             project_open::cancel(this, window, cx);
                         } else if let Some(edit) = &this.scenario_edit
@@ -2491,7 +2507,8 @@ impl Render for Gallery {
                             format!("{}×{}  {rate}fps  {}Hz", p.width, p.height, p.audio_sample_rate),
                             "status-video-info", palette, cx.listener(|view, _, window, cx| project_open::edit_video_info(view, window, cx)))
                             .ml(px(8.)).h(px(21.)).text_size(px(11.)).flex_shrink_0())
-                            .child(div().ml(px(10.)).min_w_0().truncate().child(self.status));
+                            .child(div().ml(px(10.)).min_w_0().truncate().child(self.status)
+                                .when(self.status == "プラグインの実行が完了しました", |s| s.child(format!("　{}", self.plugin_report))));
                         if let Some(error) = self.scenario_error.as_ref().filter(|_| {
                             matches!(self.status, "話者設定を読み込めませんでした" | "台本を開けませんでした"
                                 | "セリフを追加できませんでした" | "字幕を読み込めませんでした" | "字幕を書き出せませんでした"
@@ -2510,6 +2527,7 @@ impl Render for Gallery {
             .when_some(self.effects_edit.as_ref(), |root, edit| root.child(effect_editor::dialog(edit, palette, cx)))
             .when_some(self.caption_edit.as_ref(), |root, edit| root.child(caption_dialog(edit, &self.project, palette, cx)))
             .when_some(self.character_edit.as_ref(), |root, edit| root.child(character_editor::dialog(edit, palette, cx)))
+            .when_some(self.plugin_edit.as_ref(), |root, edit| root.child(plugin_editor::dialog(edit, palette, cx)))
             .when_some(self.video_info_edit.as_ref(), |root, edit| root.child(project_open::dialog(edit, self.dirty, palette, cx)))
             .when_some(self.scenario_edit.as_ref(), |root, edit| root.child(scenario_editor::dialog(edit, &self.project, palette, cx)))
             .when_some(self.mouth_edit.as_ref(), |root, edit| root.child(mouth_editor::dialog(edit, palette, cx)))
@@ -2573,6 +2591,9 @@ impl Gallery {
 
     fn toggle_menu(&mut self, menu: EditorMenu, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = (self.open_menu != Some(menu)).then_some(menu);
+        if self.open_menu == Some(EditorMenu::Tools) {
+            self.plugin_menu = plugins::registry::list().unwrap_or_default();
+        }
         self.edit_branch = None;
         self.item_flyout = None;
         self.dialogue_menu_open = false;
@@ -2759,6 +2780,7 @@ impl Gallery {
                                                     Ok(()) => {
                                                         view.status = "話者設定を読み込みました";
                                                         schedule_autosave(view, cx);
+                                                        workspace::save_characters(view);
                                                     }
                                                     Err(error) => {
                                                         view.status = "話者設定を読み込めませんでした";
@@ -3777,12 +3799,17 @@ impl Gallery {
                                 items.child(inspector_section(self, "映像エフェクト", palette, cx,
                                     |cx| effect_editor::property(self, clip, false, palette, cx)))
                             })
+                            .when_some(clip.plugin_effect.as_ref(), |items, effect| {
+                                items.child(inspector_section(self, "プラグイン映像エフェクト", palette, cx,
+                                    |cx| plugins::live::inspector(effect, palette, cx)))
+                            })
                             .when(clip.transition.is_none() && clip.supports_audio_effects(), |items| {
                                 items.child(inspector_section(self, "音声エフェクト", palette, cx,
                                     |cx| effect_editor::property(self, clip, true, palette, cx)))
                             }))
                     })
             ))
+            .child(plugin_editor::panels(self, palette, window_width, window_height, cx))
             .when_some(popup, |this, popup| {
                 let dismiss = |this: &mut Self, _: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| {
                     this.open_menu = None;
@@ -3890,6 +3917,19 @@ fn editor_menu_popup(
                 editor_menu_command(pane.title(), None, pane.visible(view), true, theme, cx,
                     move |view, _, cx| pane.set_visible(view, !pane.visible(view), cx))
                     .when(matches!(pane, EditorPane::Preview), |row| row.track_focus(&view.edit_pane_focus))
+            }))
+            .child(controls::menu_separator(theme))
+            .child(editor_menu_command("プラグイン管理…", None, false, !view.plugin_busy, theme, cx, plugin_editor::open))
+            .children(view.plugin_menu.iter().enumerate().filter(|(_, p)| p.enabled).flat_map(|(index, plugin)| {
+                plugin.manifest.commands.iter().enumerate()
+                    .filter(move |(_, command)| !(plugin.manifest.voice && command.id == "voice"))
+                    .map(move |(i, command)| (index, i, format!("{} / {}…", plugin.manifest.plugin.name, command.name)))
+            }).enumerate().map(|(id, (index, i, label))| {
+                editor_menu_command_element(("plugin-command", id), label, None, false, !view.plugin_busy, theme, cx,
+                    move |view, window, cx| {
+                        let plugin = &view.plugin_menu[index];
+                        plugin_editor::configure(view, plugin.clone(), plugin.manifest.commands[i].clone(), window, cx);
+                    })
             }))
             .child(controls::menu_separator(theme))
             .child(controls::menu_group_label("音声合成", theme))
@@ -4984,6 +5024,8 @@ fn help_dialog(page: HelpPage, view: &Gallery, palette: Palette, cx: &mut Contex
         HelpPage::About => (concat!("SVVM ", env!("CARGO_PKG_VERSION")), div().flex().flex_col().gap(px(4.))
             .child("Linux 向け動画編集ソフト")
             .child("GUI: DynamicAero2 for GPUI")),
+        HelpPage::PluginResult => ("プラグインの実行結果", div().child(div()
+            .id("plugin-result-detail").max_h(px(240.)).overflow_y_scroll().child(view.plugin_report.clone()))),
         HelpPage::ProjectError => ("プロジェクト操作のエラー", div().child(div()
             .id("project-io-error-detail").max_h(px(200.)).overflow_y_scroll()
             .child(view.project_io_error.clone().unwrap_or_default()))),
@@ -8153,6 +8195,11 @@ fn timeline_track(
                 .on_mouse_down(MouseButton::Left, seek)
                 .on_drop(cx.listener(move |view, files: &gpui::ExternalPaths, window, cx| {
                     if files.paths().is_empty() || view.open_menu.is_some() { return; }
+                    if let [path] = files.paths() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svvmp")) {
+                        if !view.plugin_busy { plugin_editor::install_file(view, path.clone(), window, cx); }
+                        cx.stop_propagation();
+                        return;
+                    }
                     let x = (f32::from(window.mouse_position().x) - timeline_window_x).max(0.);
                     let frame = origin.saturating_add((x / scale).round() as u64);
                     import_paths(view, None, Some((track_id, frame)), std::future::ready(Ok(files.paths().to_vec())), cx);
@@ -8920,6 +8967,8 @@ fn reset_scene_local_state(gallery: &mut Gallery) {
     gallery.inspector_number_drag = None;
     gallery.inline_text_edit = None;
     gallery.character_edit = None;
+    gallery.plugin_edit = None;
+    gallery.plugin_preview = None;
     gallery.scenario_edit = None;
     gallery.mouth_edit = None;
     gallery.relink_edit = None;
@@ -9086,11 +9135,13 @@ fn switch_active_scene(
     gallery.active_scene_index = scene_index;
     gallery.project.selected_timeline_index = scene_index;
     reset_scene_local_state(gallery);
+    gallery.plugin_preview = None;
     gallery.status = "シーンを切り替えました";
     schedule_preview(gallery, cx);
 }
 
 fn schedule_autosave(gallery: &mut Gallery, cx: &mut Context<Gallery>) {
+    gallery.plugin_preview = None;
     schedule_preview(gallery, cx);
     gallery.dirty = true;
     gallery.autosave_generation = gallery.autosave_generation.wrapping_add(1);
@@ -9158,7 +9209,7 @@ fn main() {
         let layout = workspace::Workspace::load();
         let mut project = initial_project.unwrap_or_else(|| {
             let [width, height, fps] = layout.new_project_video;
-            empty_timeline("無題".into(), [width, height], [fps, 1], 0xff00_0000, layout.new_project_audio_rate)
+            workspace::with_characters(empty_timeline("無題".into(), [width, height], [fps, 1], 0xff00_0000, layout.new_project_audio_rate))
         });
         let active_scene_index = restore_active_scene(&mut project);
         project.prepare_editor_layers();
@@ -9232,6 +9283,12 @@ fn main() {
                 inline_text_edit: None,
                 playback_edit: None,
                 character_edit: None,
+                plugin_edit: None,
+                plugin_panels: Default::default(),
+                plugin_preview: None,
+                plugin_busy: false,
+                plugin_report: String::new(),
+                plugin_menu: Vec::new(),
                 video_info_edit: None,
                 scenario_edit: None,
                 mouth_edit: None,

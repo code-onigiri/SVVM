@@ -1,0 +1,22 @@
+[plugin]
+id = "org.svvm.glow"
+name = "グロー効果"
+version = "1.0.0"
+author = "SVVM"
+description = "選択クリップに適用する、時間で揺らぐ青い発光色効果です。"
+api_version = 1
+
+[[commands]]
+id = "glow"
+name = "青いグロー"
+kind = "shader"
+entry = "glow.wgsl"
+description = "選択した画像・動画へ時間変化する色を合成します。"
+
+[[commands.parameters]]
+id = "strength"
+name = "強さ"
+type = "float"
+default = 0.35
+min = 0.0
+max = 1.0

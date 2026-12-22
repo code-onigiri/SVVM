@@ -107,6 +107,16 @@ impl Tools {
                 handlers.push(Operation { run, mode });
             }
         }
+        list.push(json!({"name":"svvm_list_plugins","description":"List installed, enabled SVVM plugins and their commands. Does not run plugins.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false}}));
+        list.push(json!({"name":"svvm_plugin_command","description":"Run one explicitly enabled plugin command against a project and save a new JSON output. Execution additionally requires SVVM_MCP_PLUGINS=1. Never runs from project contents.","inputSchema":{"type":"object","properties":{
+            "project":{"type":"string","minLength":1},"output":{"type":"string","minLength":1},
+            "plugin":{"type":"string","minLength":1},"command":{"type":"string","minLength":1},
+            "parameters":{"type":"object"},"scene":{"type":"integer","minimum":0},
+            "non_destructive":{"type":"boolean","description":"Attach a shader effect to the selected clip instead of adding a rendered movie."},
+            "frame":{"type":"integer","minimum":0},
+            "selected_clips":{"type":"array","items":{"type":"integer","minimum":0}}
+        },"required":["project","output","plugin","command"],"additionalProperties":false}}));
+        handlers.extend([Operation { run: basic, mode: Mode::Read }, Operation { run: basic, mode: Mode::Generate }]);
         Self {
             list,
             handlers,
@@ -248,7 +258,7 @@ fn validate(schema: &Value, args: &Value, batch: bool) -> Result<(), String> {
             Some("object") => value.is_object(),
             Some("number") => value.is_number(),
             Some("array") => value.as_array().is_some_and(|values| {
-                !values.is_empty()
+                (!values.is_empty() || key == "selected_clips")
                     && match key.as_str() {
                         "steps" => {
                             values.len() <= 100
@@ -258,7 +268,7 @@ fn validate(schema: &Value, args: &Value, batch: bool) -> Result<(), String> {
                                         && s["arguments"].is_object()
                                 })
                         }
-                        "ids" => values.iter().all(Value::is_u64),
+                        "ids" | "selected_clips" => values.iter().all(Value::is_u64),
                         _ => false,
                     }
             }),
@@ -319,6 +329,12 @@ fn call(
     args: &Value,
 ) -> Result<Value, String> {
     validate(schema, args, false)?;
+    if name == "svvm_list_plugins" {
+        return enabled_plugins();
+    }
+    if name == "svvm_plugin_command" && std::env::var("SVVM_MCP_PLUGINS").as_deref() != Ok("1") {
+        return Err("Plugin execution requires SVVM_MCP_PLUGINS=1".into());
+    }
     let output = args["output"]
         .as_str()
         .map(|file| {
@@ -374,6 +390,7 @@ fn call(
     let mut result = match name {
         "svvm_create" | "svvm_import_ymmp" => json!({}),
         "svvm_batch" => batch(root, tools, args, &mut project)?,
+        "svvm_plugin_command" => plugin_command(root, args, &mut project)?,
         _ => run(name, root, args, &mut project)?,
     };
     if let Some(out) = output
@@ -387,6 +404,43 @@ fn call(
         result["output"] = saved["output"].clone();
     }
     Ok(result)
+}
+
+fn enabled_plugins() -> Result<Value, String> {
+    Ok(json!(crate::plugins::registry::list()?.into_iter().filter(|plugin| plugin.enabled).map(|plugin| json!({
+        "id":plugin.manifest.plugin.id,
+        "name":plugin.manifest.plugin.name,
+        "version":plugin.manifest.plugin.version,
+        "description":plugin.manifest.plugin.description,
+        "commands":plugin.manifest.commands.iter().filter(|command| command.id != "voice").map(|command| json!({
+            "id":command.id,"name":command.name,"kind":command.kind,
+            "parameters":command.parameters.iter().map(|parameter| json!({
+                "id":parameter.id,"name":parameter.name,"type":parameter.kind,"default":parameter.default,
+                "min":parameter.min,"max":parameter.max,"choices":parameter.choices
+            })).collect::<Vec<_>>()
+        })).collect::<Vec<_>>()
+    })).collect::<Vec<_>>()))
+}
+
+fn plugin_command(root: &Path, args: &Value, project: &mut Project) -> Result<Value, String> {
+    let plugins = crate::plugins::registry::list()?;
+    let plugin = plugins.iter().find(|plugin| plugin.enabled && plugin.manifest.plugin.id == text(args, "plugin"))
+        .ok_or("Plugin is not installed and enabled")?;
+    let command = plugin.manifest.commands.iter().find(|command| command.id == text(args, "command") && command.id != "voice")
+        .ok_or("Plugin command not found")?;
+    let empty = json!({});
+    let parameters = crate::plugins::parameters(command, args.get("parameters").unwrap_or(&empty))?;
+    let index = args["scene"].as_u64().unwrap_or(0) as usize;
+    let selected = args["selected_clips"].as_array().map(|ids| ids.iter().map(|id| id.as_u64().ok_or("Invalid selected clip ID")).collect::<Result<Vec<_>, _>>()).transpose()?.unwrap_or_default();
+    if args["non_destructive"] == true {
+        let [id] = selected.as_slice() else { return Err("Select one image or video clip".into()) };
+        let scene = scene_mut(project, args)?;
+        let effect = crate::plugins::Effect::new(plugin, command, parameters)?;
+        scene.execute(effect.attach(scene, *id)?)?;
+        return Ok(json!({"clip_id":id}));
+    }
+    let (_, message) = crate::plugins::execute(plugin, command, &parameters, project, root, index, args["frame"].as_u64().unwrap_or(project.current_frame), &selected)?;
+    Ok(json!({"message":message}))
 }
 
 fn basic(name: &str, root: &Path, args: &Value, project: &mut Project) -> Result<Value, String> {
@@ -442,6 +496,35 @@ fn basic(name: &str, root: &Path, args: &Value, project: &mut Project) -> Result
     }
     scene.execute(command)?;
     Ok(result)
+}
+
+pub(crate) fn plugin_edit(root: &Path, project: &mut Project, index: usize, steps: &Value) -> Result<(), String> {
+    let steps = steps.as_array().ok_or("Plugin steps must be an array")?;
+    if steps.is_empty() || steps.len() > 100 {
+        return Err("Plugin steps must contain 1–100 edits".into());
+    }
+    let tools = Tools::new();
+    for (i, step) in steps.iter().enumerate() {
+        let name = step["name"].as_str().ok_or_else(|| format!("Step {} has no tool name", i + 1))?;
+        let args = step["arguments"].as_object().ok_or_else(|| format!("Step {} has no arguments object", i + 1))?;
+        if step.as_object().is_none_or(|object| object.len() != 2) {
+            return Err(format!("Step {} has unexpected fields", i + 1));
+        }
+        let (schema, Operation { run, mode }) = tools.find(name).ok_or_else(|| format!("Step {}: unknown tool", i + 1))?;
+        if mode != Mode::Edit
+            || schema["properties"].get("scene").is_none()
+            || matches!(name, "svvm_add_scene" | "svvm_delete_scene" | "svvm_rename_scene" | "svvm_extract_scene")
+            || args.contains_key("scene")
+        {
+            return Err(format!("Step {}: edit only the active timeline; omit scene", i + 1));
+        }
+        let mut fields = Value::Object(args.clone());
+        validate(schema, &fields, true).map_err(|error| format!("Step {} ({name}): {error}", i + 1))?;
+        fields["scene"] = json!(index);
+        run(name, root, &fields, project).map_err(|error| format!("Step {} ({name}): {error}", i + 1))?;
+        project.validate().map_err(|error| format!("Step {} ({name}): {error}", i + 1))?;
+    }
+    Ok(())
 }
 
 fn error(id: &Value, code: i32, message: &str) -> Value {
@@ -558,6 +641,34 @@ pub(super) fn run(root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_tool_contract_is_explicit_and_plugin_steps_are_safe() {
+        let tools = Tools::new();
+        let (list, _) = tools.find("svvm_list_plugins").unwrap();
+        assert!(validate(list, &json!({}), false).is_ok());
+        let (command, operation) = tools.find("svvm_plugin_command").unwrap();
+        assert!(operation.mode == Mode::Generate);
+        assert!(validate(command, &json!({
+            "project":"project.json","output":"next.json","plugin":"org.example.test",
+            "command":"edit","selected_clips":[1,2]
+        }), false).is_ok());
+        assert!(validate(command, &json!({
+            "project":"project.json","output":"next.json","plugin":"org.example.test",
+            "command":"edit","executable":"/tmp/evil"
+        }), false).is_err());
+        let root = std::env::temp_dir();
+        let mut project = blank();
+        let mut media = document::clip(1, "existing media", 0, 30, ClipKind::Image);
+        media.source = Some("not-present.png".into());
+        project.tracks[0].clips.push(media);
+        assert!(plugin_edit(&root, &mut project, 0, &json!([{"name":"svvm_add_text","arguments":{
+            "track_id":1,"frame":30,"duration":30,"text":"plugin"
+        }}])).is_ok());
+        assert_eq!(project.tracks[0].clips[1].name, "plugin");
+        assert!(plugin_edit(&root, &mut project, 0, &json!([{"name":"svvm_export_subtitles","arguments":{}}])).is_err());
+        assert!(plugin_edit(&root, &mut project, 0, &json!([{"name":"svvm_add_text","arguments":[]}])).is_err());
+    }
 
     #[test]
     fn speech_tool_schemas_accept_optional_engine_and_source_objects() {

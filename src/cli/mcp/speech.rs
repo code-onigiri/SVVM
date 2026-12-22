@@ -103,6 +103,18 @@ fn load_profiles(
     Ok(profiles)
 }
 
+fn plugin_voice_opted_in() -> bool {
+    std::env::var("SVVM_MCP_PLUGINS").as_deref() == Ok("1")
+}
+
+fn require_plugin_voice() -> Result<(), String> {
+    plugin_voice_opted_in().then_some(()).ok_or_else(|| "Plugin speech requires SVVM_MCP_PLUGINS=1".into())
+}
+
+fn profiles_use_plugin(profiles: &std::collections::BTreeMap<String, document::VoiceProfile>) -> bool {
+    profiles.values().any(|profile| profile.source().engine == voice::Engine::Plugin)
+}
+
 pub(super) fn call(name: &str, root: &Path, args: &Value, project: &mut Project) -> Result<Value, String> {
     match name {
         "svvm_import_zundamon" => {
@@ -119,10 +131,12 @@ pub(super) fn call(name: &str, root: &Path, args: &Value, project: &mut Project)
                 })
                 .transpose()?
                 .unwrap_or_default();
+            if engine == voice::Engine::Plugin { require_plugin_voice()?; }
             Ok(json!({"speakers":voice::speakers(engine)?}))
         }
         "svvm_set_voice_profiles" => {
             let profiles = load_profiles(root, project, text(args, "profile_path"))?;
+            if profiles_use_plugin(&profiles) { require_plugin_voice()?; }
             project.voice_characters = profiles;
             Ok(json!({"characters":project.voice_characters.keys().collect::<Vec<_>>() }))
         }
@@ -161,11 +175,16 @@ pub(super) fn call(name: &str, root: &Path, args: &Value, project: &mut Project)
                     "No voice profile configured for {character:?}; provide style_id"
                 ));
             }
+            if source.as_ref().is_some_and(|source| source.engine == voice::Engine::Plugin)
+                || existing.is_some_and(|profile| profile.source().engine == voice::Engine::Plugin)
+            {
+                require_plugin_voice()?;
+            }
             let profile = match existing {
                 Some(profile) if source.is_none() && style.is_none() => profile.clone(),
                 _ => document::VoiceProfile::Configured {
                     source: source.unwrap_or_else(|| existing.map(|p| p.source().clone()).unwrap_or_default()),
-                    style: style.unwrap_or_else(|| existing.unwrap().settings().0),
+                    style: style.unwrap_or_else(|| existing.map(|p| p.settings().0).unwrap_or_default()),
                     tuning: existing.map(|p| p.settings().1).unwrap_or_default(),
                     portrait: existing.and_then(|p| p.portrait()).map(str::to_owned),
                     defaults: existing.and_then(|p| p.defaults()).cloned().map(Box::new),
@@ -192,6 +211,7 @@ pub(super) fn call(name: &str, root: &Path, args: &Value, project: &mut Project)
             if profiles.is_empty() {
                 return Err("Configure voice profiles or provide profile_path".into());
             }
+            if profiles_use_plugin(&profiles) { require_plugin_voice()?; }
             let script = input(root, text(args, "script"))?;
             let dir = generated_dir(root)?;
             let prepared = scenario::prepare(
@@ -216,6 +236,11 @@ pub(super) fn call(name: &str, root: &Path, args: &Value, project: &mut Project)
                 .map_err(|e| format!("Invalid tuning: {e}"))?;
             let style = args.get("style_id").and_then(Value::as_u64).map(|id| id.to_string());
             let character = args.get("character").and_then(Value::as_str);
+            let line = project.tracks.iter().flat_map(|track| &track.clips).find(|clip| clip.id == clip_id)
+                .and_then(|clip| clip.voice.as_ref()).ok_or("Dialogue clip not found")?;
+            let source = character.and_then(|name| project.voice_characters.get(name))
+                .map(document::VoiceProfile::source).unwrap_or(&line.source);
+            if source.engine == voice::Engine::Plugin { require_plugin_voice()?; }
             let retake = scenario::Retake::new(project, clip_id, reading, tuning, style.as_deref(), character)?;
             let text = text_override.unwrap_or_else(|| {
                 project
@@ -278,6 +303,20 @@ fn place(project: &mut Project, mut prepared: scenario::PreparedScenario, dir: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_speech_listing_requires_mcp_opt_in() {
+        if plugin_voice_opted_in() {
+            return;
+        }
+        let error = call(
+            "svvm_voicevox_speakers",
+            Path::new("."),
+            &json!({"engine":"plugin"}),
+            &mut blank(),
+        ).unwrap_err();
+        assert!(error.contains("SVVM_MCP_PLUGINS=1"));
+    }
 
     #[test]
     fn rejects_unknown_engine_before_network_access() {

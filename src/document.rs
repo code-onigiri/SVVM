@@ -1117,6 +1117,8 @@ pub struct Clip {
     pub decorations: Vec<TextDecoration>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<ClipEffect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) plugin_effect: Option<crate::plugins::Effect>,
     #[serde(default, skip_serializing_if = "is_default_clip_audio")]
     pub sound: ClipAudio,
     #[serde(default, skip_serializing_if = "is_default_clip_echo")]
@@ -2953,6 +2955,7 @@ pub enum ItemReplacement {
     RichText(String, Vec<TextDecoration>, bool),
     RestoreCaption(String, Vec<TextDecoration>, bool, Option<TextStyle>),
     Remark(String),
+    PluginEffect(Option<crate::plugins::Effect>),
     Shape(Shape),
     Effect(usize, ClipEffect),
     Source(String),
@@ -4773,6 +4776,7 @@ impl Project {
                             && style.as_ref().is_none_or(TextStyle::validate),
                         Timer(timer) => clip.timer.is_some() && timer.valid(),
                         Remark(_) => true,
+                        PluginEffect(effect) => effect.as_ref().is_none_or(|e| e.valid_for(clip)),
                         Shape(shape) => clip.shape.is_some() && (clip.source.is_none() || shape.kind == ShapeKind::AudioSpectrum)
                             && shape.validate() && clip.check_shape_animation(Some(shape.kind)).is_ok(),
                         CaptionStyle(style) => matches!(clip.kind, ClipKind::Text) && style.as_ref().is_none_or(TextStyle::validate),
@@ -4824,6 +4828,7 @@ impl Project {
                             style.and_then(|style| clip.text_style.replace(style)),
                         ),
                         Remark(remark) => Remark(std::mem::replace(&mut clip.remark, remark)),
+                        PluginEffect(effect) => PluginEffect(std::mem::replace(&mut clip.plugin_effect, effect)),
                         Shape(shape) => Shape(clip.shape.replace(shape).unwrap()),
                         CaptionStyle(style) => CaptionStyle(std::mem::replace(&mut clip.text_style, style)),
                         Timer(timer) => Timer(clip.timer.replace(timer).unwrap()),
@@ -6096,6 +6101,9 @@ impl History {
 }
 
 pub(crate) fn validate_clip(clip: &Clip) -> Result<(), String> {
+    if clip.plugin_effect.as_ref().is_some_and(|e| !e.valid_for(clip)) {
+        return Err(format!("Invalid plugin effect for clip {}", clip.id));
+    }
     if clip.portrait.as_ref().is_some_and(|p| !clip.accepts_portrait(p)) {
         return Err(format!("Invalid portrait for clip {}", clip.id));
     }
@@ -6315,6 +6323,7 @@ pub(crate) fn clip(id: u64, name: impl Into<String>, start_frame: u64, duration_
     decorations: Vec::new(),
     group_id: None,
     effects: Vec::new(),
+    plugin_effect: None,
     scale_keyframes: Vec::new(),
     shared_keyframes: Vec::new(),
     position_x_keyframes: Vec::new(),

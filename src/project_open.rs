@@ -155,7 +155,7 @@ fn confirm(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
         }
         return;
     }
-    let project = super::empty_timeline("無題".into(), size, rate, background, audio_rate);
+    let project = crate::workspace::with_characters(super::empty_timeline("無題".into(), size, rate, background, audio_rate));
     match replace_project(view, project) {
         Ok(()) => {
             view.project_path = None;

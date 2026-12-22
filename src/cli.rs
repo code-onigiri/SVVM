@@ -1,4 +1,5 @@
 pub(crate) mod mcp;
+pub(crate) use mcp::plugin_edit;
 
 use crate::document::ClipPlayback;
 use crate::document::{
@@ -1233,12 +1234,12 @@ fn real(value: &OsString, name: &str) -> Result<f32, String> {
         .ok_or_else(|| format!("Invalid {name}: expected a finite number"))
 }
 
-fn next_track_id(project: &Project) -> Result<u64, String> {
+pub(crate) fn next_track_id(project: &Project) -> Result<u64, String> {
     project.tracks.iter().map(|track| track.id).max().unwrap_or(0)
         .checked_add(1).ok_or_else(|| "No track IDs left".into())
 }
 
-fn next_clip_id(project: &Project) -> Result<u64, String> {
+pub(crate) fn next_clip_id(project: &Project) -> Result<u64, String> {
     project
         .tracks
         .iter()
