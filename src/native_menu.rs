@@ -309,10 +309,10 @@ fn layout_menu(view: &Gallery) -> Builder {
 
 fn tools_menu(view: &Gallery) -> Builder {
     let enabled = |package| view.packages.enabled(package);
-    let plugins = view.plugin_menu.iter().enumerate().filter(|(_, plugin)| plugin.enabled).flat_map(|(index, plugin)| {
-        plugin.manifest.commands.iter().enumerate()
-            .filter(move |(_, command)| !(plugin.manifest.voice && command.id == "voice"))
-            .map(move |(i, command)| (index, i, format!("{} / {}…", plugin.manifest.plugin.name, command.name)))
+    let plugins = view.plugin_menu.iter().filter(|plugin| plugin.enabled).flat_map(|plugin| {
+        plugin.manifest.commands.iter()
+            .filter(move |command| !(plugin.manifest.voice && command.id == "voice"))
+            .map(move |command| (plugin, command))
     });
     Builder::default()
         .fold(dock::PANES, |menu, pane| {
@@ -332,11 +332,14 @@ fn tools_menu(view: &Gallery) -> Builder {
         .item("OBS ホットキー…", enabled("recording"), obs_keys::open)
         .item("台本のクラウド同期…", enabled("dialogue"), cloud_sync::open)
         .item("プラグイン管理…", !view.plugin_busy, plugin_editor::open)
-        .fold(plugins, |menu, (index, i, label)| menu.item(label, !view.plugin_busy, move |view, window, cx| {
-            view.plugin_effect_index = None;
-            let plugin = &view.plugin_menu[index];
-            plugin_editor::configure(view, plugin.clone(), plugin.manifest.commands[i].clone(), window, cx);
-        }))
+        .fold(plugins, |menu, (plugin, command)| {
+            let label = format!("{} / {}…", plugin.manifest.plugin.name, command.name);
+            let (plugin, command) = (plugin.clone(), command.clone());
+            menu.item(label, !view.plugin_busy, move |view, window, cx| {
+                view.plugin_effect_index = None;
+                plugin_editor::configure(view, plugin.clone(), command.clone(), window, cx);
+            })
+        })
         .separator()
         .item("キャラクター設定…", true, character_editor::open)
         .item("読み上げ辞書…", enabled("speech"), character_editor::open_pronunciation)
