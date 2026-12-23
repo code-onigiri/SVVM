@@ -247,8 +247,12 @@ impl Render for Preview {
         let editor = owner.read(cx);
         let palette = editor.theme.palette();
         let scene = editor.project.editor_timeline(index, editor.active_scene_index).unwrap();
-        let title = format!("SVVM — {} — プレビュー", editor.project.scene(index).unwrap().title);
-        window.set_window_title(&title);
+        let title = if editor.project.additional_scenes.is_empty() {
+            format!("SVVM — {} — プレビュー", editor.project_title())
+        } else {
+            format!("SVVM — {} — {} — プレビュー", editor.project_title(), editor.project.scene(index).unwrap().title)
+        };
+        if window.window_title() != title { window.set_window_title(&title); }
         let size = window.viewport_size();
         let (_, _, fit) = crate::preview_canvas(size.width.into(), f32::from(size.height) - 58., scene.width, scene.height, None);
         self.fit = fit;

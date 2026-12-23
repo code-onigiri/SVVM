@@ -55,7 +55,7 @@ nix develop --command cargo run --locked -p svvm
 
 ### macOS（開発用）
 
-Xcode（Metal Toolchain を含む）、Rust stable、Python 3、Fontconfig、FFmpeg 7 以降（drawtext・libass・libx264・VideoToolbox・FFplay を含む）が必要です。Homebrew では `brew install ffmpeg-full fontconfig` 後、`export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"` を実行します。`cargo test` はテスト用フォントとして DejaVu と Noto Sans CJK JP の可変フォントを使います（`brew install --cask font-dejavu` と、[NotoSansCJK-VF.otf.ttc](https://github.com/notofonts/noto-cjk/raw/main/Sans/Variable/OTC/NotoSansCJK-VF.otf.ttc) を `~/Library/Fonts` へ配置）。メイリオが無い環境のメイリオ字幕は、Noto Sans CJK JP があればそれで、無ければヒラギノで代替します。上記と同様にサブモジュールを取得し、リポジトリ直下で実行してください。
+Xcode（Metal Toolchain を含む）、Rust stable、Python 3、Fontconfig、FFmpeg 7 以降（drawtext・libass・libx264・VideoToolbox・FFplay を含む）が必要です。Homebrew では `brew install ffmpeg-full fontconfig` 後、`export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"` を実行します。`cargo test` はテスト用フォントとして DejaVu と Noto Sans CJK JP の可変フォントを使います（`brew install --cask font-dejavu` と、[NotoSansCJK-VF.otf.ttc](https://github.com/notofonts/noto-cjk/raw/main/Sans/Variable/OTC/NotoSansCJK-VF.otf.ttc) を `~/Library/Fonts` へ配置）。メイリオが無い環境のメイリオ字幕は、Noto Sans CJK JP があればそれで、無ければヒラギノで代替します。macOS の libass は可変フォントの太さを選べず、書き出した字幕が最も細い字形（Thin など）になります。字幕に使うフォントは、太さごとに分かれた静的フォント（OTF・TTF）を入れてください。上記と同様にサブモジュールを取得し、リポジトリ直下で実行してください。
 
 ```sh
 bash tools/check-desktop.sh
