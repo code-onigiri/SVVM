@@ -9276,6 +9276,20 @@ fn schedule_autosave(gallery: &mut Gallery, cx: &mut Context<Gallery>) {
     .detach();
 }
 
+// An unbundled binary has no Info.plist icon, so the Dock would show a terminal icon.
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::{AllocAnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+    let Some(main_thread) = MainThreadMarker::new() else { return };
+    let data = NSData::with_bytes(include_bytes!("../assets/svvm.png"));
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+        // SAFETY: called on the main thread with a fully initialised image.
+        unsafe { NSApplication::sharedApplication(main_thread).setApplicationIconImage(Some(&image)) };
+    }
+}
+
 // GPUI's start_window_move/resize are compositor requests, not AppKit operations.
 fn native_titlebar() -> Option<gpui::TitlebarOptions> {
     cfg!(target_os = "macos").then(gpui::TitlebarOptions::default)
@@ -9313,6 +9327,8 @@ fn main() {
         }
     };
     Application::new().with_assets(icons::Assets).run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        set_dock_icon();
         text_input::bind_keys(cx);
         let layout = workspace::Workspace::load();
         let mut project = initial_project.unwrap_or_else(|| {
