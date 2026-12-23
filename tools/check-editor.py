@@ -190,6 +190,18 @@ with ExitStack() as stack:
     try:
         clean = launch()
         capture(editor, 'opened')
+        def video_settings(theme):
+            click(editor, 37, 35)
+            text(editor, '205x19+8+185', 40)
+            click(editor, 64, 201)
+            video = wait('video settings', lambda: active() if title(active()) == 'SVVM — 動画設定' else None)
+            text(video, '310x32+10+35', 60)
+            capture(video, 'video-' + theme)
+            background = pixels(video, '1x1+2+100')
+            assert background == pixels(video, '1x1+13+300'), 'nested frame or dimmed margin'
+            dismiss(video)
+            return background
+        light = video_settings('normalcolor')
         click(editor, 385, 35)
         manager = wait('plugin manager', lambda: active() if title(active()) == 'SVVM — プラグイン管理' else None)
         for height in (380, 880):
@@ -231,6 +243,13 @@ with ExitStack() as stack:
             raise AssertionError('Project filename changed after reload')
         save(8)
         capture(editor, 'reloaded')
+        close_editor()
+        workspace = settings.with_name('workspace.json')
+        state = json.loads(workspace.read_text()) if workspace.exists() else {}
+        workspace.write_text(json.dumps(dict(state, theme='black')))
+        launch()
+        assert video_settings('black') != light, 'dialog background ignored theme'
+        capture(editor, 'editor-black')
         dialog = tools(2)
         text(dialog, '510x65+12+66', 250)
         capture(dialog, 'obs')

@@ -1,7 +1,7 @@
 use super::{Gallery, file_button, project_for_save, reset_scene_local_state, schedule_autosave, schedule_preview};
 use crate::{document::Project, recovery};
-use dynamic_aero2_for_gpui::{Palette, controls, text_input::{TextInput, TextInputEvent}};
-use gpui::{App, Context, Entity, FocusHandle, Focusable, IntoElement, PathPromptOptions, Subscription, Window, div, prelude::*, px, rgba};
+use dynamic_aero2_for_gpui::{Palette, text_input::{TextInput, TextInputEvent}};
+use gpui::{App, Context, Entity, FocusHandle, Focusable, IntoElement, PathPromptOptions, Subscription, Window, div, prelude::*, px};
 use std::path::Path;
 
 use crate::ymmp::is_ymmp;
@@ -46,7 +46,7 @@ pub(super) fn discard_scene_copy(view: &mut Gallery) {
 
 pub(super) struct VideoInfoEdit {
     pub(super) focus: FocusHandle,
-    create: bool,
+    pub(super) create: bool,
     fields: [(Entity<TextInput>, Subscription); 5],
     error: Option<String>,
 }
@@ -181,7 +181,6 @@ fn confirm(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
 }
 
 pub(super) fn dialog(edit: &VideoInfoEdit, dirty: bool, palette: Palette, cx: &mut Context<Gallery>) -> impl IntoElement {
-    let theme = palette.theme();
     let presets = [("1920×1080", "1920", "1080"), ("1080×1920", "1080", "1920"), ("3840×2160", "3840", "2160")]
         .into_iter().map(|(label, width, height)| file_button(label, label, palette,
             cx.listener(move |view, _, _, cx| {
@@ -200,10 +199,8 @@ pub(super) fn dialog(edit: &VideoInfoEdit, dirty: bool, palette: Palette, cx: &m
             cx.notify();
         }
     }));
-    div().absolute().inset_0().occlude().bg(rgba(0x00000050)).flex().items_center().justify_center().p(px(12.))
+    div().absolute().inset_0().occlude().bg(palette.surface)
         .child(crate::popup::movable(div().id("new-project").track_focus(&edit.focus).tab_index(-1).tab_stop(false).tab_group()
-            .w(px(400.)).max_w_full().border_1().border_color(palette.border).bg(palette.surface).shadow_sm()
-            .child(controls::pane_header(if edit.create { "新規プロジェクト" } else { "動画設定" }, theme).cursor(gpui::CursorStyle::OpenHand))
             .child(div().flex().flex_col().gap(px(8.)).p(px(12.)).text_size(px(12.))
                 .child(div().flex().gap(px(6.)).children(presets))
                 .children(["幅 (px)", "高さ (px)", "フレームレート (fps)"].into_iter().zip(&edit.fields[..3]).map(|(label, (field, _))| {

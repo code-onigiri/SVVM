@@ -3422,7 +3422,7 @@ impl Gallery {
                                     .ml(px(TIMELINE_WINDOW_X))
                                     .h(px(17.))
                                     .flex_shrink_0()
-                                    .bg(palette.track)
+                                    .bg(palette.theme().color_resource("ScrollBar.Static.Background").unwrap_or(palette.track))
                                     .child(
                                         div()
                                             .absolute()
@@ -3430,7 +3430,10 @@ impl Gallery {
                                             .top(px(2.))
                                             .w(px(timeline_thumb_width))
                                             .h(px(13.))
-                                            .bg(palette.border),
+                                            .id("timeline-scroll-thumb")
+                                            .bg(palette.theme().color_resource("ScrollBar.Static.Thumb").unwrap_or(palette.raised))
+                                            .hover(|s| s.bg(palette.theme().color_resource("ScrollBar.MouseOver.Thumb").unwrap_or(palette.hover)))
+                                            .active(|s| s.bg(palette.theme().color_resource("ScrollBar.Pressed.Thumb").unwrap_or(palette.pressed))),
                                     )
                                     .cursor_col_resize()
                                     .id("timeline-horizontal-scrollbar")

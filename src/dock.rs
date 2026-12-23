@@ -444,7 +444,7 @@ impl Geometry {
                 .when(view.tool_titles_visible, |panel| panel.child(pane.header(palette, cx)))
                 .drag_over::<EditorPane>(move |s, source, window, _| {
                     if *source == pane { return s; }
-                    let s = s.border_color(rgb(0x308cec));
+                    let s = s.border_color(palette.pressed);
                     match edge(rect, window.mouse_position()) {
                         (true, true) => s.border_t(px(4.)), (true, false) => s.border_b(px(4.)),
                         (false, true) => s.border_l(px(4.)), (false, false) => s.border_r(px(4.)),
@@ -465,8 +465,12 @@ impl Geometry {
             .when(self.panels.iter().all(|r| r.w == 0.), |root| root.flex().items_center().justify_center()
                 .text_color(palette.muted).text_size(px(13.)).child("「ツール」からパネルを表示できます"))
             .children(self.dividers.iter().copied().map(|bar| {
-                bar.bounds.element().id(("dock-divider", bar.id)).bg(palette.border)
-                    .hover(|s| s.bg(rgb(0x308cec)))
+                bar.bounds.element().id(("dock-divider", bar.id))
+                    .bg(palette.window).flex().items_center().justify_center()
+                    .child(div().bg(palette.theme().color_resource("ToolBarSeparatorFill").unwrap_or(palette.border))
+                        .map(|line| if bar.vertical { line.w_full().h(px(1.)) } else { line.h_full().w(px(1.)) }))
+                    .hover(|s| s.bg(palette.hover))
+                    .active(|s| s.bg(palette.pressed))
                     .map(|d| if bar.vertical { d.cursor_row_resize() } else { d.cursor_col_resize() })
                     .on_drag(bar.id, |_, _, _, cx| cx.new(|_| DragPreview))
                     .on_drag_move(cx.listener(move |view, event: &gpui::DragMoveEvent<usize>, _, cx| {

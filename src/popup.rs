@@ -5,7 +5,9 @@ use gpui::{
 };
 
 pub(super) fn movable(panel: Stateful<Div>) -> impl IntoElement {
-    panel.size_full().min_w_0().min_h_0().overflow_scroll()
+    // Fill the host, including the padding left by the old inline overlay.
+    panel.absolute().inset_0().size_full().min_w_0().min_h_0()
+        .border(px(0.)).shadow(Vec::new()).overflow_scroll()
 }
 
 #[derive(Default)]
@@ -47,9 +49,7 @@ pub(super) fn sync(view: &mut Gallery, main: &mut Window, cx: &mut Context<Galle
             let window_owner = owner.clone();
             let observer = owner_entity.clone();
             let handle = match cx.open_window(options, move |window, cx| {
-                window.set_window_title(window_owner.upgrade().and_then(|owner|
-                    owner.read(cx).plugin_edit.as_ref().map(crate::plugin_editor::window_title)
-                ).unwrap_or("SVVM — 編集"));
+                window.set_window_title(dialog_title(observer.read(cx)));
                 window.focus(&initial_focus);
                 let close = window_owner.clone();
                 window.on_window_should_close(cx, move |window, cx| cancel(&close, window, cx));
@@ -103,6 +103,14 @@ pub(super) fn has_modal(view: &Gallery) -> bool {
         || view.production.is_some() || view.obs_keys.is_some()
 }
 
+fn dialog_title(view: &Gallery) -> &'static str {
+    if let Some(edit) = &view.video_info_edit {
+        if edit.create { "SVVM — 新規プロジェクト" } else { "SVVM — 動画設定" }
+    } else {
+        view.plugin_edit.as_ref().map(crate::plugin_editor::window_title).unwrap_or("SVVM — 編集")
+    }
+}
+
 struct DialogWindow {
     owner: WeakEntity<Gallery>,
 }
@@ -126,7 +134,7 @@ impl Render for DialogWindow {
             window.remove_window();
             return div();
         };
-        let title = owner.read(cx).plugin_edit.as_ref().map(crate::plugin_editor::window_title).unwrap_or("SVVM — 編集");
+        let title = dialog_title(owner.read(cx));
         let palette = owner.read(cx).theme.palette();
         let close_owner = self.owner.clone();
         let close = move |_: &gpui::ClickEvent, window: &mut Window, app: &mut App| {
@@ -137,7 +145,8 @@ impl Render for DialogWindow {
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
                 let _ = view.owner.update(cx, |v, cx| v.key_down(event, window, cx));
             }))
-            .child(div().flex().items_center().flex_none().h(px(28.)).pl(px(10.)).text_size(px(12.))
+            .child(dynamic_aero2_for_gpui::controls::toolbar(palette.theme())
+                .h(px(28.)).pl(px(10.)).pr_0().text_size(px(12.)).border_b_1().border_color(palette.border)
                 .child(div().flex_1().min_w_0().truncate().child(title)
                     .on_mouse_down(MouseButton::Left, |event, window, _| {
                         if event.click_count >= 2 { window.zoom_window(); } else { window.start_window_move(); }
