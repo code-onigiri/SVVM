@@ -8115,12 +8115,15 @@ fn temporary_assets_path(output: &Path) -> PathBuf {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    // macOS clocks tick in microseconds, so concurrent exports can share a timestamp.
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     parent.join(format!(
-        ".dynamic-aero-render-{}-{nonce}",
+        ".dynamic-aero-render-{}-{nonce}-{sequence}",
         std::process::id()
     ))
 }

@@ -1,6 +1,7 @@
 //! macOS keeps the editor menus in the system menu bar instead of the window.
 use super::*;
 use gpui::{Menu, MenuItem, SystemMenuType};
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Index into the commands of the last menu bar handed to AppKit.
@@ -8,10 +9,23 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 #[action(namespace = svvm, no_json)]
 pub(crate) struct NativeCommand(usize);
 
+/// Gives an item its key equivalent. The binding's context never matches, so GPUI only uses it to
+/// label the menu; the keystroke itself reaches the editor's key handler as before.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = svvm, no_json)]
+pub(crate) struct NativeShortcut { label: SharedString, keys: SharedString }
+
+const SHORTCUT_CONTEXT: &str = "svvm_menu_label";
+
 /// Nothing listens for this, so AppKit greys the item out.
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = svvm, no_json)]
 struct DisabledCommand;
+
+/// A greyed-out item that still shows its key equivalent.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = svvm, no_json)]
+struct DisabledShortcut { label: SharedString, keys: SharedString }
 
 type Run = Rc<dyn Fn(&mut Gallery, &mut Window, &mut Context<Gallery>)>;
 
@@ -19,10 +33,17 @@ type Run = Rc<dyn Fn(&mut Gallery, &mut Window, &mut Context<Gallery>)>;
 pub(crate) struct NativeMenus {
     key: Option<u64>,
     commands: Vec<Run>,
+    /// Command index, and whether the editor already handles the keystroke itself.
+    shortcuts: HashMap<SharedString, (usize, bool)>,
+    bound: HashSet<(bool, SharedString, SharedString)>,
 }
 
+/// A key equivalent in GPUI keystroke syntax, and whether the editor handles it.
+#[derive(Clone, Hash)]
+struct Keys(SharedString, bool);
+
 enum Entry {
-    Item { label: SharedString, enabled: bool, run: Run },
+    Item { label: SharedString, enabled: bool, keys: Option<Keys>, run: Run },
     Separator,
     Services,
     Submenu(SharedString, Vec<Entry>),
@@ -34,7 +55,25 @@ struct Builder(Vec<Entry>);
 impl Builder {
     fn item(mut self, label: impl Into<SharedString>, enabled: bool,
         run: impl Fn(&mut Gallery, &mut Window, &mut Context<Gallery>) + 'static) -> Self {
-        self.0.push(Entry::Item { label: label.into(), enabled, run: Rc::new(run) });
+        self.0.push(Entry::Item { label: label.into(), enabled, keys: None, run: Rc::new(run) });
+        self
+    }
+
+    /// An item whose shortcut (in the editor's "Ctrl+Shift+S" notation) the editor already handles.
+    fn keyed(self, label: impl Into<SharedString>, shortcut: Option<&str>, enabled: bool,
+        run: impl Fn(&mut Gallery, &mut Window, &mut Context<Gallery>) + 'static) -> Self {
+        self.with_keys(label, shortcut.and_then(keystroke).map(|keys| Keys(keys, true)), enabled, run)
+    }
+
+    /// An item whose shortcut (in GPUI notation) only the menu handles.
+    fn menu_keyed(self, label: impl Into<SharedString>, keys: &'static str, enabled: bool,
+        run: impl Fn(&mut Gallery, &mut Window, &mut Context<Gallery>) + 'static) -> Self {
+        self.with_keys(label, Some(Keys(keys.into(), false)), enabled, run)
+    }
+
+    fn with_keys(mut self, label: impl Into<SharedString>, keys: Option<Keys>, enabled: bool,
+        run: impl Fn(&mut Gallery, &mut Window, &mut Context<Gallery>) + 'static) -> Self {
+        self.0.push(Entry::Item { label: label.into(), enabled, keys, run: Rc::new(run) });
         self
     }
 
@@ -44,8 +83,11 @@ impl Builder {
         self.item(format!("{}{label}", if checked { "✓ " } else { "　 " }), enabled, run)
     }
 
-    fn command(self, (command, label, _, enabled): (EditorCommand, &'static str, Option<&'static str>, bool)) -> Self {
-        self.item(label, enabled, move |view, window, cx| run_editor_command(view, command, window, cx))
+    fn command(self, view: &Gallery,
+        (command, label, shortcut, enabled): (EditorCommand, &'static str, Option<&'static str>, bool)) -> Self {
+        let configured = configured_command_action(command).map(|action| view.shortcuts.label(action));
+        self.keyed(label, configured.as_deref().or(shortcut), enabled,
+            move |view, window, cx| run_editor_command(view, command, window, cx))
     }
 
     fn separator(mut self) -> Self {
@@ -66,7 +108,7 @@ impl Builder {
 fn hash(entries: &[Entry], state: &mut DefaultHasher) {
     for entry in entries {
         match entry {
-            Entry::Item { label, enabled, .. } => (0, label, enabled).hash(state),
+            Entry::Item { label, enabled, keys, .. } => (0, label, enabled, keys).hash(state),
             Entry::Separator => 1.hash(state),
             Entry::Services => 3.hash(state),
             Entry::Submenu(label, items) => {
@@ -77,16 +119,44 @@ fn hash(entries: &[Entry], state: &mut DefaultHasher) {
     }
 }
 
-fn items(entries: Vec<Entry>, commands: &mut Vec<Run>) -> Vec<MenuItem> {
+/// Converts the editor's "Ctrl+Shift+←" notation into a GPUI keystroke, if it uses Command.
+fn keystroke(shortcut: &str) -> Option<SharedString> {
+    let mut parts: Vec<&str> = shortcut.split('+').collect();
+    let key = parts.pop()?;
+    // Plain keys and Command+Tab never reach the window as menu key equivalents.
+    if !parts.contains(&"Ctrl") || key.is_empty() || key.contains(['-', ' ']) || key.eq_ignore_ascii_case("tab") {
+        return None;
+    }
+    let mut keys = String::new();
+    for modifier in parts {
+        keys.push_str(match modifier { "Ctrl" => "cmd-", "Shift" => "shift-", "Alt" => "alt-", _ => return None });
+    }
+    keys.push_str(&match key { "←" => "left".into(), "→" => "right".into(), "↑" => "up".into(), "↓" => "down".into(),
+        key => key.to_ascii_lowercase() });
+    // Shortcuts come from the user's settings, and GPUI panics on a binding it cannot parse.
+    gpui::Keystroke::parse(&keys).ok()?;
+    Some(keys.into())
+}
+
+fn items(entries: Vec<Entry>, menus: &mut NativeMenus) -> Vec<MenuItem> {
     entries.into_iter().map(|entry| match entry {
-        Entry::Item { label, enabled: true, run } => {
-            commands.push(run);
-            MenuItem::action(label, NativeCommand(commands.len() - 1))
+        Entry::Item { label, enabled: true, keys, run } => {
+            menus.commands.push(run);
+            let index = menus.commands.len() - 1;
+            match keys {
+                Some(Keys(keys, editor)) => {
+                    menus.shortcuts.insert(label.clone(), (index, editor));
+                    MenuItem::action(label.clone(), NativeShortcut { label, keys })
+                }
+                None => MenuItem::action(label, NativeCommand(index)),
+            }
         }
+        Entry::Item { label, keys: Some(Keys(keys, _)), .. } =>
+            MenuItem::action(label.clone(), DisabledShortcut { label, keys }),
         Entry::Item { label, .. } => MenuItem::action(label, DisabledCommand),
         Entry::Separator => MenuItem::separator(),
         Entry::Services => MenuItem::os_submenu("サービス", SystemMenuType::Services),
-        Entry::Submenu(name, entries) => MenuItem::submenu(Menu { name, items: items(entries, commands) }),
+        Entry::Submenu(name, entries) => MenuItem::submenu(Menu { name, items: items(entries, menus) }),
     }).collect()
 }
 
@@ -105,12 +175,59 @@ pub(crate) fn sync(view: &mut Gallery, cx: &mut Context<Gallery>) {
     if view.native_menus.key == Some(key) {
         return;
     }
-    let mut commands = Vec::new();
-    let menus = menus.into_iter()
-        .map(|(name, menu)| Menu { name: name.into(), items: items(menu.0, &mut commands) })
+    let native = &mut view.native_menus;
+    native.key = Some(key);
+    native.commands.clear();
+    native.shortcuts.clear();
+    let menus: Vec<Menu> = menus.into_iter()
+        .map(|(name, menu)| Menu { name: name.into(), items: items(menu.0, native) })
         .collect();
-    view.native_menus = NativeMenus { key: Some(key), commands };
+    let mut bindings = Vec::new();
+    for item in &menus {
+        collect_shortcuts(item, &mut bindings);
+    }
+    bindings.retain(|(enabled, label, keys, _)| native.bound.insert((*enabled, label.clone(), keys.clone())));
+    cx.bind_keys(bindings.into_iter().map(|(.., binding)| binding));
     cx.set_menus(menus);
+    register_window_menu();
+}
+
+fn collect_shortcuts(menu: &Menu, found: &mut Vec<(bool, SharedString, SharedString, gpui::KeyBinding)>) {
+    for item in &menu.items {
+        match item {
+            MenuItem::Action { action, .. } => {
+                let any = action.as_any();
+                if let Some(shortcut) = any.downcast_ref::<NativeShortcut>() {
+                    found.push((true, shortcut.label.clone(), shortcut.keys.clone(),
+                        gpui::KeyBinding::new(&shortcut.keys, shortcut.clone(), Some(SHORTCUT_CONTEXT))));
+                } else if let Some(shortcut) = any.downcast_ref::<DisabledShortcut>() {
+                    found.push((false, shortcut.label.clone(), shortcut.keys.clone(),
+                        gpui::KeyBinding::new(&shortcut.keys, shortcut.clone(), Some(SHORTCUT_CONTEXT))));
+                }
+            }
+            MenuItem::Submenu(menu) => collect_shortcuts(menu, found),
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn run_shortcut(view: &mut Gallery, action: &NativeShortcut, window: &mut Window, cx: &mut Context<Gallery>) {
+    let Some(&(index, editor)) = view.native_menus.shortcuts.get(&action.label) else { return };
+    // The editor's key handler has already seen this keystroke; running it again would repeat it.
+    if editor && keyboard_event() { return; }
+    run(view, &NativeCommand(index), window, cx);
+}
+
+fn keyboard_event() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSApplication, NSEventType};
+        objc2::MainThreadMarker::new()
+            .and_then(|main_thread| NSApplication::sharedApplication(main_thread).currentEvent())
+            .is_some_and(|event| event.r#type() == NSEventType::KeyDown)
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 pub(crate) fn run(view: &mut Gallery, &NativeCommand(index): &NativeCommand, window: &mut Window, cx: &mut Context<Gallery>) {
@@ -127,6 +244,7 @@ fn menus(view: &Gallery) -> Vec<(&'static str, Builder)> {
         ("編集", edit_menu(view)),
         ("レイアウト", layout_menu(view)),
         ("ツール", tools_menu(view)),
+        (WINDOW_MENU, window_menu()),
         ("ヘルプ", help_menu(view)),
     ]
 }
@@ -138,10 +256,10 @@ fn app_menu() -> Builder {
     menu.0.push(Entry::Services);
     menu.separator()
         .item("SVVM を隠す", true, |_, _, cx| cx.hide())
-        .item("ほかを隠す", true, |_, _, cx| cx.hide_other_apps())
+        .menu_keyed("ほかを隠す", "alt-cmd-h", true, |_, _, cx| cx.hide_other_apps())
         .item("すべてを表示", true, |_, _, cx| cx.unhide_other_apps())
         .separator()
-        .item("SVVM を終了", true, |view, _, cx| view.request_quit(cx))
+        .menu_keyed("SVVM を終了", "cmd-q", true, |view, _, cx| view.request_quit(cx))
 }
 
 fn file_menu(view: &Gallery) -> Builder {
@@ -150,11 +268,11 @@ fn file_menu(view: &Gallery) -> Builder {
         .chain(view.project.additional_scenes.iter().map(|scene| scene.title.clone()))
         .enumerate();
     Builder::default()
-        .item("新規プロジェクト…", true, project_open::create)
-        .item("プロジェクトを開く…", true, project_open::open)
+        .keyed("新規プロジェクト…", Some("Ctrl+N"), true, project_open::create)
+        .keyed("プロジェクトを開く…", view.open_shortcut().then_some("Ctrl+O"), true, project_open::open)
         .item("PSD・OBS・EXO・VOICEVOX・AivisSpeech を変換…", true, project_open::convert)
-        .item("上書き保存", true, |view, window, cx| save_project(view, window, cx, false))
-        .item("名前を付けて保存…", true, |view, window, cx| save_project(view, window, cx, true))
+        .keyed("上書き保存", Some("Ctrl+S"), true, |view, window, cx| save_project(view, window, cx, false))
+        .keyed("名前を付けて保存…", Some("Ctrl+Shift+S"), true, |view, window, cx| save_project(view, window, cx, true))
         .separator()
         .item("書き出し…", true, export_dialog::open)
         .item("動画設定…", true, project_open::edit_video_info)
@@ -204,8 +322,9 @@ fn edit_menu(view: &Gallery) -> Builder {
         .is_some_and(|(_, clip)| clip.voice.is_some() || regenerate::editor_pair(&view.project, clip).is_some());
     let speakers = view.project.voice_characters.len() > 1;
     let scenes = view.project.additional_scenes.len();
+    let command = |menu: Builder, entry| menu.command(view, entry);
     let preview = Builder::default()
-        .command((PlayPause, "再生 / 一時停止", None, true))
+        .command(view, (PlayPause, "再生 / 一時停止", None, true))
         .item("別ウィンドウでプレビュー", true, |view, _, cx| scene_preview::open(view, view.active_scene_index, cx))
         .check("リピート再生", view.repeat_preview, true, |view, window, cx| run_editor_command(view, ToggleRepeat, window, cx))
         .check("プレビューで吸着", view.preview_snap, true, |view, _, _| {
@@ -214,34 +333,34 @@ fn edit_menu(view: &Gallery) -> Builder {
         })
         .fold([
             (StopPlayback, "停止して先頭に戻る", None, true),
-            (ReloadPlayer, "プレイヤーを再読み込み", None, true),
+            (ReloadPlayer, "プレイヤーを再読み込み", Some("F5"), true),
             (SeekStart, "先頭に移動", None, true),
             (SeekEnd, "末尾に移動", None, true),
-            (SeekEditPoint { forward: false }, "前の編集点へ", None, true),
-            (SeekEditPoint { forward: true }, "次の編集点へ", None, true),
+            (SeekEditPoint { forward: false }, "前の編集点へ", Some("Ctrl+←"), true),
+            (SeekEditPoint { forward: true }, "次の編集点へ", Some("Ctrl+→"), true),
             (StepFrame { forward: false }, "前のフレームへ", None, true),
             (StepFrame { forward: true }, "次のフレームへ", None, true),
             (StepSecond { forward: false }, "1秒戻る", None, true),
             (StepSecond { forward: true }, "1秒進む", None, true),
-        ], Builder::command)
+        ], command)
         .separator()
         .fold([
             (PreviewSpeed { step: -1 }, "プレビューを遅くする", None, view.preview_speed > playback_clock::PREVIEW_SPEEDS[0].0),
             (PreviewSpeed { step: 1 }, "プレビューを速くする", None, view.preview_speed < playback_clock::PREVIEW_SPEEDS.last().unwrap().0),
             (PreviewSpeed { step: 0 }, "プレビューを等速に戻す", None, view.preview_speed != 100),
-        ], Builder::command)
+        ], command)
         .separator()
         .fold([
             (PreviewZoom { factor: Some(1.25) }, "プレビューを拡大", None, view.preview_zoom.is_none_or(|scale| scale < MAX_PREVIEW_ZOOM)),
             (PreviewZoom { factor: Some(0.8) }, "プレビューを縮小", None, view.preview_zoom.is_none_or(|scale| scale > 0.01)),
             (PreviewZoom { factor: None }, "プレビューをフィット", None, view.preview_zoom.is_some()),
-        ], Builder::command);
+        ], command);
     let items = Builder::default()
-        .fold(item_commands(view), Builder::command)
+        .fold(item_commands(view), command)
         .separator()
         .item("アイテムのテキストを編集…", !view.inspector_visible || caption_edit_label(view).is_some(), focus_item_text_edit)
-        .item("検索…", true, |view, window, cx| search_editor::open(view, false, window, cx))
-        .item("置換…", true, |view, window, cx| search_editor::open(view, true, window, cx));
+        .keyed("検索…", Some("Ctrl+F"), true, |view, window, cx| search_editor::open(view, false, window, cx))
+        .keyed("置換…", Some("Ctrl+H"), true, |view, window, cx| search_editor::open(view, true, window, cx));
     let voice = Builder::default()
         .item("セリフ入力へ移動", true, |view, window, cx| focus_dialogue(view, window, cx))
         .item("キャラクター設定…", true, character_editor::open)
@@ -257,19 +376,20 @@ fn edit_menu(view: &Gallery) -> Builder {
         .separator()
         .fold([("話者を順に切り替え", false, true), ("前の話者へ", true, false), ("次の話者へ", false, false)],
             |menu, (label, prev, wrap)| menu.item(label, speakers, move |view, _, cx| dialogue::change_speaker(view, prev, wrap, cx)))
-        .check("追加してシーク", view.seek_after_voice, true, |view, _, cx| dialogue::toggle_seek(view, cx));
+        .with_keys(format!("{}追加してシーク", if view.seek_after_voice { "✓ " } else { "　 " }),
+            keystroke("Ctrl+M").map(|keys| Keys(keys, true)), true, |view, _, cx| dialogue::toggle_seek(view, cx));
     let timeline = Builder::default()
         .item("シーンを追加", true, |view, _, cx| create_scene(view, cx))
         .item("シーンの名前を変更", true, |view, window, cx| field_editor::open(view, view.active_scene_index, window, cx))
         .fold([
-            (SwitchScene { forward: false }, "前のシーンを選択", None, adjacent_scene(view.active_scene_index, scenes, false).is_some()),
-            (SwitchScene { forward: true }, "次のシーンを選択", None, adjacent_scene(view.active_scene_index, scenes, true).is_some()),
+            (SwitchScene { forward: false }, "前のシーンを選択", Some("Ctrl+PageUp"), adjacent_scene(view.active_scene_index, scenes, false).is_some()),
+            (SwitchScene { forward: true }, "次のシーンを選択", Some("Ctrl+PageDown"), adjacent_scene(view.active_scene_index, scenes, true).is_some()),
             (ResizeLayer { taller: true }, "レイヤーを高くする", None, view.layer_height < MAX_LAYER_HEIGHT),
             (ResizeLayer { taller: false }, "レイヤーを低くする", None, view.layer_height > 14.),
-        ], Builder::command);
+        ], command);
     Builder::default()
-        .command((Undo, "元に戻す", None, view.history.can_undo()))
-        .command((Redo, "やり直す", None, view.history.can_redo()))
+        .command(view, (Undo, "元に戻す", None, view.history.can_undo()))
+        .command(view, (Redo, "やり直す", None, view.history.can_redo()))
         .separator()
         .submenu("プレビュー操作", preview)
         .submenu("アイテム操作", items)
@@ -358,6 +478,69 @@ fn tools_menu(view: &Gallery) -> Builder {
         .item("書き出し…", true, export_dialog::open)
 }
 
+const WINDOW_MENU: &str = "ウィンドウ";
+
+#[derive(Clone, Copy)]
+enum WindowOp { Close, Minimize, Zoom, FullScreen, BringAllToFront }
+
+/// AppKit adds tiling and the list of open windows around these items.
+fn window_menu() -> Builder {
+    let op = |op| move |_: &mut Gallery, _: &mut Window, cx: &mut Context<Gallery>| {
+        // Closing the editor runs its close handler, which needs the editor that is running this item.
+        cx.defer(move |_| apply(op));
+    };
+    Builder::default()
+        .menu_keyed("閉じる", "cmd-w", true, op(WindowOp::Close))
+        .item("しまう", true, op(WindowOp::Minimize))
+        .item("拡大／縮小", true, op(WindowOp::Zoom))
+        .menu_keyed("フルスクリーンにする／解除", "ctrl-cmd-f", true, op(WindowOp::FullScreen))
+        .separator()
+        .item("すべてを手前に移動", true, op(WindowOp::BringAllToFront))
+}
+
+#[cfg(target_os = "macos")]
+fn apply(op: WindowOp) {
+    use objc2_app_kit::NSApplication;
+    let Some(main_thread) = objc2::MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(main_thread);
+    if let WindowOp::BringAllToFront = op {
+        app.arrangeInFront(None);
+        return;
+    }
+    let Some(window) = app.keyWindow() else { return };
+    match op {
+        WindowOp::Close => window.performClose(None),
+        WindowOp::Minimize => window.miniaturize(None),
+        WindowOp::Zoom => window.zoom(None),
+        WindowOp::FullScreen => window.toggleFullScreen(None),
+        WindowOp::BringAllToFront => {}
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply(_: WindowOp) {}
+
+/// Lets AppKit add the window list and its own window commands to the menu.
+#[cfg(target_os = "macos")]
+fn register_window_menu() {
+    use objc2_app_kit::NSApplication;
+    let Some(main_thread) = objc2::MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(main_thread);
+    let menu = app.mainMenu()
+        .and_then(|menu| menu.itemWithTitle(&objc2_foundation::NSString::from_str(WINDOW_MENU)))
+        .and_then(|item| item.submenu());
+    let Some(menu) = menu else { return };
+    app.setWindowsMenu(Some(&menu));
+    // AppKit only adds its own full screen item to the first menu it sees, and the menus are rebuilt,
+    // so the menu keeps SVVM's item instead.
+    for item in menu.itemArray().iter() {
+        if item.action() == Some(objc2::sel!(toggleFullScreen:)) { menu.removeItem(&item); }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn register_window_menu() {}
+
 fn help_menu(view: &Gallery) -> Builder {
     Builder::default()
         .item("コマンド検索…", view.packages.enabled("workspace"), plugin_editor::search_commands)
@@ -365,4 +548,22 @@ fn help_menu(view: &Gallery) -> Builder {
         .item("キーボードショートカット…", true, |view, _, _| view.help_page = Some(HelpPage::Shortcuts))
         .item("ショートカット設定を読み込む…", true, import_shortcuts)
         .item("既定のショートカットに戻す", true, reset_shortcuts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keystroke;
+
+    #[test]
+    fn menu_keystrokes_need_command() {
+        assert_eq!(keystroke("Ctrl+Shift+S").as_ref().map(|keys| keys.as_ref()), Some("cmd-shift-s"));
+        assert_eq!(keystroke("Ctrl+Alt+Shift+←").as_ref().map(|keys| keys.as_ref()), Some("cmd-alt-shift-left"));
+        assert_eq!(keystroke("Ctrl+PageDown").as_ref().map(|keys| keys.as_ref()), Some("cmd-pagedown"));
+        assert_eq!(keystroke("Ctrl+Z").as_ref().map(|keys| keys.as_ref()), Some("cmd-z"));
+        assert_eq!(keystroke("Space"), None);
+        assert_eq!(keystroke("Shift+Delete"), None);
+        assert_eq!(keystroke("Ctrl+Tab"), None);
+        assert_eq!(keystroke("Ctrl+Page-Down"), None);
+        assert_eq!(keystroke("Ctrl+Page Down"), None);
+    }
 }
