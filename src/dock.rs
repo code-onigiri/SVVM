@@ -9,6 +9,8 @@ pub(super) enum EditorPane { Preview, Timeline, Inspector, Dialogue, Media }
 pub(super) const PANES: [EditorPane; 5] = [Preview, Timeline, Inspector, Dialogue, Media];
 const GAP: f32 = 5.;
 pub(super) const HEADER: f32 = 18.;
+/// Title and menu rows above the docked panes; macOS shows both in the system chrome.
+pub(super) const WINDOW_CHROME: f32 = if cfg!(target_os = "macos") { 0. } else { 43. };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Dock {
@@ -216,7 +218,7 @@ impl Gallery {
         let size = window.viewport_size();
         let bounds = Rect {
             w: (f32::from(size.width) - 2.).max(1.),
-            h: (f32::from(size.height) - 45. - if self.status_bar_hidden { 0. } else { 26. }).max(1.),
+            h: (f32::from(size.height) - WINDOW_CHROME - 2. - if self.status_bar_hidden { 0. } else { 26. }).max(1.),
             ..Default::default()
         };
         let shown = PANES.map(|p| p.visible(self) && self.detached[p as usize].is_none());
@@ -430,7 +432,7 @@ impl Render for Moving {
 // Pick the nearest edge in normalized coordinates, even for long, thin strips.
 fn edge(rect: Rect, mouse: gpui::Point<gpui::Pixels>) -> (bool, bool) {
     let x = (f32::from(mouse.x) - 1. - rect.x) / rect.w - 0.5;
-    let y = (f32::from(mouse.y) - 44. - rect.y) / rect.h - 0.5;
+    let y = (f32::from(mouse.y) - WINDOW_CHROME - 1. - rect.y) / rect.h - 0.5;
     if y.abs() > x.abs() { (true, y < 0.) } else { (false, x < 0.) }
 }
 

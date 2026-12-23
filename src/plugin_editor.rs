@@ -186,6 +186,7 @@ fn install_async(
                     Ok((plugins, preferences)) => {
                         edit.preferences = preferences;
                         edit.versions = archived_versions(&plugins);
+                        view.plugin_menu = plugins.clone();
                         edit.plugins = plugins;
                         crate::preview_queue::invalidate_cache();
                         crate::schedule_preview(view, cx);
@@ -417,6 +418,7 @@ fn perform_confirm(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gal
             Ok((plugins, preferences)) => {
                 edit.preferences = preferences;
                 edit.versions = archived_versions(&plugins);
+                view.plugin_menu = plugins.clone();
                 edit.plugins = plugins;
                 edit.error = None;
             }
