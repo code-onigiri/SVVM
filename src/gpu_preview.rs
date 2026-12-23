@@ -320,6 +320,7 @@ pub(super) fn render(
                 || !clip.effects.is_empty()
                 || clip.layer_item.is_some()
                 || clip.clipping
+                || clip.matte.is_some()
                 || clip.always_on_top
                 || !clip.blend.is_normal()
                 || clip
