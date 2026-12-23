@@ -512,7 +512,8 @@ pub(super) fn render(
                         r: premultiply(background >> 16),
                         g: premultiply(background >> 8),
                         b: premultiply(background),
-                        a: f64::from(background_alpha) / 255.,
+                        // The CPU preview flattens the background onto black (preserve_alpha: false).
+                        a: 1.,
                     }),
                     store: wgpu::StoreOp::Store,
                 },
