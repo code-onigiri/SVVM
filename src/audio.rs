@@ -1371,9 +1371,12 @@ mod tests {
         // first silent positions with a clip longer than the source.
         project.tracks[0].clips[0].echo.attenuation = 40.;
         let pcm = render(&project, 0);
-        assert_eq!(sample(&pcm, 30), [34, 17]);
+        // FFmpeg builds round the last echo by one LSB differently (x86-64 vs Apple silicon).
+        let near = |got: [i16; 2]| got.iter().zip([34, 17]).all(|(g, w): (&i16, i16)| g.abs_diff(w) <= 1);
+        assert!(near(sample(&pcm, 30)), "{:?}", sample(&pcm, 30));
         assert_eq!(sample(&pcm, 35), [0, 0]);
-        assert_eq!(sample(&render(&project, 30), 0), [34, 17]);
+        let seek = sample(&render(&project, 30), 0);
+        assert!(near(seek), "{seek:?}");
         let mut child = project.clone();
         let voice = &mut child.tracks[0].clips[0];
         voice.echo = Default::default();
@@ -1729,8 +1732,13 @@ mod tests {
             )
         };
         assert_eq!(sample_at(0.5), (0, 0)); // Gap before the scene clip.
-        assert_eq!(sample_at(1.1), (707, 354)); // Parent sound and both track gains multiply.
-        assert_eq!(sample_at(2.9), (354, 177)); // The parent clip stops at 3 s.
+        // FFmpeg builds round gains by one LSB differently (x86-64 vs Apple silicon).
+        let near = |time, (l, r): (i16, i16)| {
+            let (left, right) = sample_at(time);
+            assert!(left.abs_diff(l) <= 1 && right.abs_diff(r) <= 1, "{time}s: left={left}, right={right}");
+        };
+        near(1.1, (707, 354)); // Parent sound and both track gains multiply.
+        near(2.9, (354, 177)); // The parent clip stops at 3 s.
         assert_eq!(output.stdout.len(), (3 * MIX_RATE * 4) as usize);
         assert!(seek.status.success(), "{}", String::from_utf8_lossy(&seek.stderr));
         assert_eq!(seek.stdout.len(), (MIX_RATE * 5 / 4 * 4) as usize);

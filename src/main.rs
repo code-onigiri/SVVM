@@ -2692,7 +2692,7 @@ impl Gallery {
     }
 
     fn open_shortcut(&self) -> bool {
-        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        let ctrl = gpui::Modifiers::secondary_key();
         self.shortcuts.action_for("o", ctrl).is_none() && self.shortcuts.speaker_for(&self.project, "o", ctrl).is_none()
     }
 

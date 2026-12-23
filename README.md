@@ -53,9 +53,9 @@ nix develop --command cargo run --locked -p svvm
 
 初回は依存関係の取得とビルドに時間がかかります。ルート flake は Rust、GPUI の Linux 実行依存（XCB / Wayland / Vulkan など）、FFmpeg / FFplay / ffprobe、DejaVu / Noto CJK フォントを提供します。
 
-### macOS 実機検証（未検証・開発用）
+### macOS（開発用）
 
-Xcode（Metal Toolchain を含む）、Rust stable、Python 3、Fontconfig、FFmpeg 7 以降（drawtext・libass・libx264・VideoToolbox・FFplay を含む）が必要です。Homebrew では `brew install ffmpeg-full fontconfig` 後、`export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"` を実行します。上記と同様にサブモジュールを取得し、リポジトリ直下で実行してください。
+Xcode（Metal Toolchain を含む）、Rust stable、Python 3、Fontconfig、FFmpeg 7 以降（drawtext・libass・libx264・VideoToolbox・FFplay を含む）が必要です。Homebrew では `brew install ffmpeg-full fontconfig` 後、`export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"` を実行します。`cargo test` はテスト用フォントとして DejaVu と Noto Sans CJK JP の可変フォントを使います（`brew install --cask font-dejavu` と、[NotoSansCJK-VF.otf.ttc](https://github.com/notofonts/noto-cjk/raw/main/Sans/Variable/OTC/NotoSansCJK-VF.otf.ttc) を `~/Library/Fonts` へ配置）。メイリオが無い環境のメイリオ字幕は、Noto Sans CJK JP があればそれで、無ければヒラギノで代替します。上記と同様にサブモジュールを取得し、リポジトリ直下で実行してください。
 
 ```sh
 bash tools/check-desktop.sh

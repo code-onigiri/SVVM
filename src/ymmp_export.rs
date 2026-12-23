@@ -3120,6 +3120,7 @@ mod tests {
             SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
         ));
         fs::create_dir(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
         fs::write(dir.join("rule.png"), b"fixture").unwrap();
         let input = dir.join("source.ymmp");
         fs::write(&input, serde_json::to_vec(&json!({
