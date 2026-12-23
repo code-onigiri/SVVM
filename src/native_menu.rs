@@ -400,9 +400,13 @@ fn edit_menu(view: &Gallery) -> Builder {
 fn layout_menu(view: &Gallery) -> Builder {
     let side = view.dock.inspector_side();
     Builder::default()
-        .submenu("テーマ", Builder::default().fold(ThemeKind::ALL, |menu, item| {
-            menu.check(item.name(), view.theme == item, true, move |view, _, cx| set_theme(view, item, cx))
-        }))
+        .submenu("テーマ", Builder::default()
+            .check("システムに合わせる", view.follow_system_theme, true, toggle_system_theme)
+            .separator()
+            .fold(ThemeKind::ALL, |menu, item| {
+                let checked = !view.follow_system_theme && view.theme == item;
+                menu.check(item.name(), checked, true, move |view, _, cx| set_theme(view, item, cx))
+            }))
         .separator()
         .check("ツールのタイトルを表示", view.tool_titles_visible, true, |view, _, _| {
             view.tool_titles_visible = !view.tool_titles_visible;
