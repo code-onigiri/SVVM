@@ -9442,7 +9442,8 @@ fn main() {
                 packages: packages::Packages::load(),
                 plugin_report: String::new(),
                 motion_report: String::new(),
-                plugin_menu: Vec::new(),
+                // The macOS menu bar lists plugin commands without opening the in-window Tools menu.
+                plugin_menu: if cfg!(target_os = "macos") { plugins::registry::list().unwrap_or_default() } else { Vec::new() },
                 video_info_edit: None,
                 scenario_edit: None,
                 mouth_edit: None,
