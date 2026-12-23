@@ -25,6 +25,9 @@
 !/zundamon.py
 !/bench_export.py
 !/bench_regression.py
+!/assets/
+/assets/*
+!/assets/svvm.png
 !/tools/
 /tools/*
 !/tools/package-source.sh
