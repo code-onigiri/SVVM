@@ -61,6 +61,7 @@ impl ControlPointVisibility {
 pub(crate) struct Workspace {
     pub(crate) dock: Option<crate::dock::Dock>,
     pub(crate) theme: ThemeKind,
+    pub(crate) follow_system_theme: bool,
     pub(crate) preview_width: Option<f32>,
     pub(crate) preview_height: f32,
     pub(crate) preview_visible: bool,
@@ -97,6 +98,7 @@ impl Default for Workspace {
         Self {
             dock: None,
             theme: ThemeKind::NormalColor,
+            follow_system_theme: true,
             preview_width: None,
             preview_height: 358.0,
             preview_visible: true,
@@ -135,6 +137,7 @@ impl Default for Workspace {
 struct StoredWorkspace<'a> {
     dock: &'a Option<crate::dock::Dock>,
     theme: &'a str,
+    follow_system_theme: bool,
     preview_width: Option<f32>,
     preview_height: f32,
     preview_visible: bool,
@@ -194,6 +197,9 @@ impl Workspace {
                 _ => ThemeKind::NormalColor,
             };
         }
+        // Workspaces saved before this setting existed keep the theme the user chose.
+        workspace.follow_system_theme = object.get("follow_system_theme").and_then(Value::as_bool)
+            .unwrap_or(!object.contains_key("theme"));
         workspace.preview_visible = object.get("preview_visible").and_then(Value::as_bool).unwrap_or(true);
         workspace.inspector_visible = object.get("inspector_visible").and_then(Value::as_bool).unwrap_or(true);
         workspace.inspector_dock = object.get("inspector_dock")
@@ -273,6 +279,7 @@ impl Workspace {
         let contents = serde_json::to_vec_pretty(&StoredWorkspace {
             dock: &self.dock,
             theme,
+            follow_system_theme: self.follow_system_theme,
             preview_width: self.preview_width.filter(|value| value.is_finite() && *value > 0.0),
             preview_height: if self.preview_height.is_finite() && self.preview_height > 0.0 {
                 self.preview_height
@@ -450,6 +457,7 @@ mod tests {
         let workspace = Workspace {
             dock: Some(crate::dock::Dock::legacy(None, 240., InspectorDock::Left)),
             theme: ThemeKind::Dark,
+            follow_system_theme: false,
             preview_width: Some(412.5),
             preview_height: 301.0,
             preview_visible: false,
@@ -491,6 +499,7 @@ mod tests {
 
         workspace.save_to(&path).unwrap();
         assert_eq!(Workspace::load_from(&path).theme, ThemeKind::Dark);
+        assert!(!Workspace::load_from(&path).follow_system_theme);
         let loaded = Workspace::load_from(&path);
         assert_eq!(loaded.dock, workspace.dock);
         assert_eq!(loaded.preview_width, Some(412.5));
@@ -564,7 +573,7 @@ mod tests {
         let legacy = Workspace::load_from(&path);
         assert!(legacy.preview_visible && legacy.inspector_visible);
         assert!(legacy.tool_titles_visible && legacy.always_show_scene_tabs);
-        assert!(!legacy.status_bar_hidden);
+        assert!(!legacy.status_bar_hidden && !legacy.follow_system_theme);
         assert_eq!(legacy.inspector_dock, InspectorDock::Right);
         assert_eq!(legacy.control_points, ControlPointVisibility::Selected);
         assert!(!legacy.horizontal_media);

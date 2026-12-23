@@ -1355,6 +1355,7 @@ impl Drop for ExportJob {
 
 struct Gallery {
     theme: ThemeKind,
+    follow_system_theme: bool,
     status: &'static str,
     export_error: Option<String>,
     export_job: Option<ExportJob>,
@@ -1558,6 +1559,7 @@ fn set_inspector_dock(view: &mut Gallery, dock: workspace::InspectorDock, cx: &m
 fn save_workspace(view: &mut Gallery) {
     if let Err(error) = (workspace::Workspace {
             theme: view.theme,
+            follow_system_theme: view.follow_system_theme,
             dock: Some(view.dock.clone()),
             preview_width: Some(view.panel_bounds[EditorPane::Preview as usize].w),
             preview_height: view.preview_size().1,
@@ -3856,8 +3858,10 @@ fn editor_menu_popup(
         | EditorMenu::AddEffect { .. } | EditorMenu::EffectAnimation { .. }
         | EditorMenu::Interpolation { .. } => unreachable!("handled in the editor"),
         EditorMenu::Layout => popup.child(controls::menu_group_label("テーマ", theme))
+            .child(editor_menu_command("システムに合わせる", None, view.follow_system_theme, true, theme, cx, toggle_system_theme))
             .children(ThemeKind::ALL.into_iter().map(|item| {
-                editor_menu_command(item.name(), None, theme == item, true, theme, cx, move |view, _, cx| set_theme(view, item, cx)).when(theme == item, |row| row.track_focus(&view.edit_pane_focus))
+                let checked = !view.follow_system_theme && theme == item;
+                editor_menu_command(item.name(), None, checked, true, theme, cx, move |view, _, cx| set_theme(view, item, cx)).when(theme == item, |row| row.track_focus(&view.edit_pane_focus))
             }))
             .child(controls::menu_separator(theme))
             .child(editor_menu_command("ツールのタイトルを表示", None, view.tool_titles_visible, true, theme, cx,
@@ -4281,9 +4285,30 @@ fn toggle_compact_dialogue(view: &mut Gallery, _: &mut Window, cx: &mut Context<
     cx.notify();
 }
 
-fn set_theme(view: &mut Gallery, item: ThemeKind, cx: &mut Context<Gallery>) {
+fn system_theme(appearance: gpui::WindowAppearance) -> ThemeKind {
+    match appearance {
+        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark => ThemeKind::Dark,
+        gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight => ThemeKind::NormalColor,
+    }
+}
+
+fn apply_theme(view: &mut Gallery, item: ThemeKind, cx: &mut Context<Gallery>) {
     view.theme = item;
     view.dialogue_input.update(cx, |input, cx| input.set_theme(item, cx));
+}
+
+fn set_theme(view: &mut Gallery, item: ThemeKind, cx: &mut Context<Gallery>) {
+    view.follow_system_theme = false;
+    apply_theme(view, item, cx);
+    view.status = "テーマを変更しました";
+    save_workspace(view);
+}
+
+fn toggle_system_theme(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
+    view.follow_system_theme = !view.follow_system_theme;
+    if view.follow_system_theme {
+        apply_theme(view, system_theme(window.appearance()), cx);
+    }
     view.status = "テーマを変更しました";
     save_workspace(view);
 }
@@ -9382,7 +9407,7 @@ fn main() {
             let focus_handle = cx.focus_handle();
             window.focus(&focus_handle);
             let recoveries = recovery::list();
-            let theme = layout.theme;
+            let theme = if layout.follow_system_theme { system_theme(window.appearance()) } else { layout.theme };
             let dialogue_input = cx.new(|cx| {
                 TextInput::new("", theme, cx).with_height(22.).fill_height().with_placeholder("ここにセリフを入力")
             });
@@ -9392,6 +9417,7 @@ fn main() {
             let item_headers = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
             let view = cx.new(|_| Gallery {
                 theme,
+                follow_system_theme: layout.follow_system_theme,
                 status: if startup_is_ymmp { "YMM4プロジェクトを読み込みました。編集はSVVM形式で保存できます" }
                     else if startup_project_path.is_none() { "Ctrl+S で保存してから話者を設定してください" }
                     else { "プロジェクトを開きました" },
@@ -9553,6 +9579,15 @@ fn main() {
                 workspace_resized: false,
                 shape_edit: None,
             });
+            let owner = view.downgrade();
+            window.observe_window_appearance(move |window, cx| {
+                let _ = owner.update(cx, |view, cx| {
+                    if view.follow_system_theme {
+                        apply_theme(view, system_theme(window.appearance()), cx);
+                        cx.notify();
+                    }
+                });
+            }).detach();
             if cfg!(target_os = "macos") {
                 let owner = view.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
