@@ -2294,7 +2294,9 @@ impl Gallery {
                     cx.stop_propagation();
                     return;
                 }
+                // ⌃⌘F is the macOS full screen shortcut.
                 if matches!(key, "f" | "h") && modifiers.secondary() && !modifiers.alt && !modifiers.shift
+                    && !(cfg!(target_os = "macos") && modifiers.control)
                     && !this.dialogue_input.read(cx).is_composing() {
                     if !event.is_held {
                         this.open_menu = None;

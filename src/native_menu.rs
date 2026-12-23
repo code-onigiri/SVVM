@@ -22,6 +22,11 @@ const SHORTCUT_CONTEXT: &str = "svvm_menu_label";
 #[action(namespace = svvm, no_json)]
 struct DisabledCommand;
 
+/// A greyed-out item that still shows its key equivalent.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = svvm, no_json)]
+struct DisabledShortcut { label: SharedString, keys: SharedString }
+
 type Run = Rc<dyn Fn(&mut Gallery, &mut Window, &mut Context<Gallery>)>;
 
 #[derive(Default)]
@@ -30,7 +35,7 @@ pub(crate) struct NativeMenus {
     commands: Vec<Run>,
     /// Command index, and whether the editor already handles the keystroke itself.
     shortcuts: HashMap<SharedString, (usize, bool)>,
-    bound: HashSet<(SharedString, SharedString)>,
+    bound: HashSet<(bool, SharedString, SharedString)>,
 }
 
 /// A key equivalent in GPUI keystroke syntax, and whether the editor handles it.
@@ -119,13 +124,17 @@ fn keystroke(shortcut: &str) -> Option<SharedString> {
     let mut parts: Vec<&str> = shortcut.split('+').collect();
     let key = parts.pop()?;
     // Plain keys and Command+Tab never reach the window as menu key equivalents.
-    if !parts.contains(&"Ctrl") || key.eq_ignore_ascii_case("tab") { return None; }
+    if !parts.contains(&"Ctrl") || key.is_empty() || key.contains(['-', ' ']) || key.eq_ignore_ascii_case("tab") {
+        return None;
+    }
     let mut keys = String::new();
     for modifier in parts {
         keys.push_str(match modifier { "Ctrl" => "cmd-", "Shift" => "shift-", "Alt" => "alt-", _ => return None });
     }
     keys.push_str(&match key { "←" => "left".into(), "→" => "right".into(), "↑" => "up".into(), "↓" => "down".into(),
         key => key.to_ascii_lowercase() });
+    // Shortcuts come from the user's settings, and GPUI panics on a binding it cannot parse.
+    gpui::Keystroke::parse(&keys).ok()?;
     Some(keys.into())
 }
 
@@ -142,6 +151,8 @@ fn items(entries: Vec<Entry>, menus: &mut NativeMenus) -> Vec<MenuItem> {
                 None => MenuItem::action(label, NativeCommand(index)),
             }
         }
+        Entry::Item { label, keys: Some(Keys(keys, _)), .. } =>
+            MenuItem::action(label.clone(), DisabledShortcut { label, keys }),
         Entry::Item { label, .. } => MenuItem::action(label, DisabledCommand),
         Entry::Separator => MenuItem::separator(),
         Entry::Services => MenuItem::os_submenu("サービス", SystemMenuType::Services),
@@ -173,22 +184,26 @@ pub(crate) fn sync(view: &mut Gallery, cx: &mut Context<Gallery>) {
         .collect();
     let mut bindings = Vec::new();
     for item in &menus {
-        collect_shortcuts(item, &mut |action: &NativeShortcut| {
-            if native.bound.insert((action.label.clone(), action.keys.clone())) {
-                bindings.push(gpui::KeyBinding::new(&action.keys, action.clone(), Some(SHORTCUT_CONTEXT)));
-            }
-        });
+        collect_shortcuts(item, &mut bindings);
     }
-    cx.bind_keys(bindings);
+    bindings.retain(|(enabled, label, keys, _)| native.bound.insert((*enabled, label.clone(), keys.clone())));
+    cx.bind_keys(bindings.into_iter().map(|(.., binding)| binding));
     cx.set_menus(menus);
     register_window_menu();
 }
 
-fn collect_shortcuts(menu: &Menu, found: &mut impl FnMut(&NativeShortcut)) {
+fn collect_shortcuts(menu: &Menu, found: &mut Vec<(bool, SharedString, SharedString, gpui::KeyBinding)>) {
     for item in &menu.items {
         match item {
             MenuItem::Action { action, .. } => {
-                if let Some(action) = action.as_any().downcast_ref::<NativeShortcut>() { found(action); }
+                let any = action.as_any();
+                if let Some(shortcut) = any.downcast_ref::<NativeShortcut>() {
+                    found.push((true, shortcut.label.clone(), shortcut.keys.clone(),
+                        gpui::KeyBinding::new(&shortcut.keys, shortcut.clone(), Some(SHORTCUT_CONTEXT))));
+                } else if let Some(shortcut) = any.downcast_ref::<DisabledShortcut>() {
+                    found.push((false, shortcut.label.clone(), shortcut.keys.clone(),
+                        gpui::KeyBinding::new(&shortcut.keys, shortcut.clone(), Some(SHORTCUT_CONTEXT))));
+                }
             }
             MenuItem::Submenu(menu) => collect_shortcuts(menu, found),
             _ => {}
@@ -254,7 +269,7 @@ fn file_menu(view: &Gallery) -> Builder {
         .enumerate();
     Builder::default()
         .keyed("新規プロジェクト…", Some("Ctrl+N"), true, project_open::create)
-        .item("プロジェクトを開く…", true, project_open::open)
+        .keyed("プロジェクトを開く…", view.open_shortcut().then_some("Ctrl+O"), true, project_open::open)
         .item("PSD・OBS・EXO・VOICEVOX・AivisSpeech を変換…", true, project_open::convert)
         .keyed("上書き保存", Some("Ctrl+S"), true, |view, window, cx| save_project(view, window, cx, false))
         .keyed("名前を付けて保存…", Some("Ctrl+Shift+S"), true, |view, window, cx| save_project(view, window, cx, true))
@@ -468,7 +483,7 @@ const WINDOW_MENU: &str = "ウィンドウ";
 #[derive(Clone, Copy)]
 enum WindowOp { Close, Minimize, Zoom, FullScreen, BringAllToFront }
 
-/// AppKit lists the open windows below these items.
+/// AppKit adds tiling and the list of open windows around these items.
 fn window_menu() -> Builder {
     let op = |op| move |_: &mut Gallery, _: &mut Window, cx: &mut Context<Gallery>| {
         // Closing the editor runs its close handler, which needs the editor that is running this item.
@@ -514,7 +529,13 @@ fn register_window_menu() {
     let menu = app.mainMenu()
         .and_then(|menu| menu.itemWithTitle(&objc2_foundation::NSString::from_str(WINDOW_MENU)))
         .and_then(|item| item.submenu());
-    if let Some(menu) = menu { app.setWindowsMenu(Some(&menu)) };
+    let Some(menu) = menu else { return };
+    app.setWindowsMenu(Some(&menu));
+    // AppKit only adds its own full screen item to the first menu it sees, and the menus are rebuilt,
+    // so the menu keeps SVVM's item instead.
+    for item in menu.itemArray().iter() {
+        if item.action() == Some(objc2::sel!(toggleFullScreen:)) { menu.removeItem(&item); }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -542,5 +563,7 @@ mod tests {
         assert_eq!(keystroke("Space"), None);
         assert_eq!(keystroke("Shift+Delete"), None);
         assert_eq!(keystroke("Ctrl+Tab"), None);
+        assert_eq!(keystroke("Ctrl+Page-Down"), None);
+        assert_eq!(keystroke("Ctrl+Page Down"), None);
     }
 }
