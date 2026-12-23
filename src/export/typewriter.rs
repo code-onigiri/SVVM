@@ -11,6 +11,14 @@ static HAS_MEIRYO: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).split(',').any(meiryo))
 });
 
+// ADVANCE below was measured against Noto Sans CJK JP; macOS defaults to Hiragino.
+static MEIRYO_FALLBACK: std::sync::LazyLock<&str> = std::sync::LazyLock::new(|| {
+    const NOTO: &str = "Noto Sans CJK JP";
+    let installed = std::process::Command::new("fc-match").args(["-f", "%{family}", NOTO]).output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).split(',').any(|family| family == NOTO));
+    if installed { NOTO } else { crate::JAPANESE_FONT }
+});
+
 pub(super) fn style(clip: &Clip, tagged: bool) -> Option<std::borrow::Cow<'_, TextStyle>> {
     use std::borrow::Cow;
     match clip.text_style.as_ref() {
@@ -169,7 +177,9 @@ pub(super) fn filter(
     let size = (f32::from(style.font_size) * scale).round().max(1.);
     let native_layout = meiryo(&style.font_family) && !style.vertical;
     let fallback = native_layout && !*HAS_MEIRYO;
-    let family = if fallback || style.font_family.is_empty() || style.font_family.contains(',') {
+    let family = if fallback {
+        *MEIRYO_FALLBACK
+    } else if style.font_family.is_empty() || style.font_family.contains(',') {
         crate::JAPANESE_FONT
     } else {
         &style.font_family

@@ -112,7 +112,9 @@ fn read_sidecar(audio: &Path, extension: &str) -> Result<Option<String>, String>
         return Err(format!("{} is not a regular text file", sidecar.display()));
     }
     let canonical = sidecar.canonicalize().map_err(|error| format!("{}: {error}", sidecar.display()))?;
-    if canonical.parent() != audio.parent() {
+    let directory = audio.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let directory = directory.canonicalize().map_err(|error| format!("{}: {error}", directory.display()))?;
+    if canonical.parent() != Some(directory.as_path()) {
         return Err(format!("{} resolves outside the audio directory", sidecar.display()));
     }
     let metadata = canonical.metadata().map_err(|error| error.to_string())?;

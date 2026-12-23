@@ -211,6 +211,7 @@ mod tests {
             .duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         let original = root.join("original");
         fs::create_dir_all(&original).unwrap();
+        let (root, original) = (root.canonicalize().unwrap(), original.canonicalize().unwrap());
         let media = original.join("image.png");
         fs::write(&media, b"image").unwrap();
 
@@ -269,6 +270,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("svvm-effect-template-{}", SystemTime::now()
             .duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
         let media = root.join("image.png");
         fs::write(&media, b"image").unwrap();
 
