@@ -2496,6 +2496,7 @@ impl Gallery {
         let palette = self.theme.palette();
         self.surface(palette, cx)
             .on_action(cx.listener(native_menu::run))
+            .on_action(cx.listener(native_menu::run_shortcut))
             .when(!cfg!(target_os = "macos"), |root| root.child(
                 div()
                     .h(px(25.))
@@ -9562,6 +9563,12 @@ fn main() {
                 cx.on_action(move |command: &native_menu::NativeCommand, cx| {
                     let _ = handle.update(cx, |_, window, cx| {
                         owner.update(cx, |view, cx| native_menu::run(view, command, window, cx))
+                    });
+                });
+                let (handle, owner) = (window.window_handle(), view.downgrade());
+                cx.on_action(move |shortcut: &native_menu::NativeShortcut, cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        owner.update(cx, |view, cx| native_menu::run_shortcut(view, shortcut, window, cx))
                     });
                 });
             }
