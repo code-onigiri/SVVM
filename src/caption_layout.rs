@@ -110,8 +110,8 @@ fn wrapped_words<'a>(text: &'a str, style: &TextStyle) -> Cow<'a, str> {
 
 // YMM4 centers a stroke of 1/7 or 1/14 em on the glyph edge.
 // drawtext takes the visible outer half in whole pixels.
-pub(crate) fn border_widths(font_size: u16) -> [u8; 2] {
-    [14, 28].map(|divisor| (font_size / divisor).max(1) as u8)
+pub(crate) fn border_widths(font_size: u16) -> [u16; 2] {
+    [14, 28].map(|divisor| (font_size / divisor).max(1))
 }
 
 pub(crate) fn dialogue_style(text: &str, width: u32, height: u32) -> TextStyle {
@@ -144,10 +144,52 @@ pub(crate) fn style_dialogue(caption: &mut Clip, width: u32, height: u32) {
     caption.position_y = (height as f32 * 0.43).min(1920.);
     caption.always_on_top = true;
 }
+pub(crate) fn auto_fit(style: &mut TextStyle, text: &str, width: u32, height: u32, margin_percent: u8, min_size: u16) -> bool {
+    let measured = text.split('<').scan(false, |inside, part| {
+        if *inside {
+            *inside = !part.contains('>');
+            Some(if *inside { "" } else { part.split_once('>').map_or("", |(_, tail)| tail) })
+        } else if let Some((_, tail)) = part.split_once('>') {
+            *inside = true;
+            Some(tail)
+        } else {
+            Some(part)
+        }
+    }).collect::<String>();
+    let text = measured.as_str();
+    let margin = u32::from(margin_percent.min(40));
+    style.wrap_width = (width.saturating_mul(100 - margin * 2) / 100).max(1);
+    while style.font_size > min_size.max(1) {
+        let rows = wrapped(text, Some(style)).lines().count();
+        if rows.saturating_mul(usize::from(style.font_size)) <= height.saturating_mul(100 - margin * 2) as usize / 100 {
+            return true;
+        }
+        style.font_size -= 1;
+    }
+    let fits = wrapped(text, Some(style)).lines().count().saturating_mul(usize::from(style.font_size)) <= height.saturating_mul(100 - margin * 2) as usize / 100;
+    if !fits { style.font_size = min_size.max(1); }
+    fits
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_fit_ignores_markup_for_measurement() {
+        let mut style = TextStyle { font_size: 20, ..Default::default() };
+        assert!(auto_fit(&mut style, "<very-long-style-tag>短</very-long-style-tag>", 100, 8, 0, 8));
+    }
+
+    #[test]
+    fn auto_fit_wraps_then_shrinks_and_reports_minimum_overflow() {
+        let mut style = TextStyle { font_size: 40, ..Default::default() };
+        assert!(auto_fit(&mut style, "これは長い字幕です", 240, 100, 10, 8));
+        assert_eq!(style.wrap_width, 192);
+        let mut style = TextStyle { font_size: 40, ..Default::default() };
+        assert!(!auto_fit(&mut style, &"長".repeat(100), 80, 20, 10, 8));
+        assert_eq!(style.font_size, 8);
+    }
 
     #[test]
     fn trims_only_at_explicit_line_ends_before_wrapping() {

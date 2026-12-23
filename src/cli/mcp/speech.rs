@@ -111,8 +111,17 @@ fn require_plugin_voice() -> Result<(), String> {
     plugin_voice_opted_in().then_some(()).ok_or_else(|| "Plugin speech requires SVVM_MCP_PLUGINS=1".into())
 }
 
-fn profiles_use_plugin(profiles: &std::collections::BTreeMap<String, document::VoiceProfile>) -> bool {
-    profiles.values().any(|profile| profile.source().engine == voice::Engine::Plugin)
+fn check_source(source: &voice::Source) -> Result<(), String> {
+    if source.engine == voice::Engine::Plugin {
+        require_plugin_voice()?;
+        require_exposed(&source.model, "voice")?;
+    }
+    Ok(())
+}
+
+fn check_profiles(profiles: &std::collections::BTreeMap<String, document::VoiceProfile>) -> Result<(), String> {
+    for profile in profiles.values() { check_source(profile.source())?; }
+    Ok(())
 }
 
 pub(super) fn call(name: &str, root: &Path, args: &Value, project: &mut Project) -> Result<Value, String> {
@@ -131,12 +140,18 @@ pub(super) fn call(name: &str, root: &Path, args: &Value, project: &mut Project)
                 })
                 .transpose()?
                 .unwrap_or_default();
-            if engine == voice::Engine::Plugin { require_plugin_voice()?; }
+            if engine == voice::Engine::Plugin {
+                require_plugin_voice()?;
+                // The speaker query invokes every enabled provider.
+                for plugin in crate::plugins::registry::list()?.iter().filter(|p| p.enabled && p.manifest.voice) {
+                    require_exposed(&plugin.manifest.plugin.id, "voice")?;
+                }
+            }
             Ok(json!({"speakers":voice::speakers(engine)?}))
         }
         "svvm_set_voice_profiles" => {
             let profiles = load_profiles(root, project, text(args, "profile_path"))?;
-            if profiles_use_plugin(&profiles) { require_plugin_voice()?; }
+            check_profiles(&profiles)?;
             project.voice_characters = profiles;
             Ok(json!({"characters":project.voice_characters.keys().collect::<Vec<_>>() }))
         }
@@ -175,10 +190,8 @@ pub(super) fn call(name: &str, root: &Path, args: &Value, project: &mut Project)
                     "No voice profile configured for {character:?}; provide style_id"
                 ));
             }
-            if source.as_ref().is_some_and(|source| source.engine == voice::Engine::Plugin)
-                || existing.is_some_and(|profile| profile.source().engine == voice::Engine::Plugin)
-            {
-                require_plugin_voice()?;
+            if let Some(source) = source.as_ref().or_else(|| existing.map(document::VoiceProfile::source)) {
+                check_source(source)?;
             }
             let profile = match existing {
                 Some(profile) if source.is_none() && style.is_none() => profile.clone(),
@@ -211,7 +224,7 @@ pub(super) fn call(name: &str, root: &Path, args: &Value, project: &mut Project)
             if profiles.is_empty() {
                 return Err("Configure voice profiles or provide profile_path".into());
             }
-            if profiles_use_plugin(&profiles) { require_plugin_voice()?; }
+            check_profiles(&profiles)?;
             let script = input(root, text(args, "script"))?;
             let dir = generated_dir(root)?;
             let prepared = scenario::prepare(
@@ -240,7 +253,7 @@ pub(super) fn call(name: &str, root: &Path, args: &Value, project: &mut Project)
                 .and_then(|clip| clip.voice.as_ref()).ok_or("Dialogue clip not found")?;
             let source = character.and_then(|name| project.voice_characters.get(name))
                 .map(document::VoiceProfile::source).unwrap_or(&line.source);
-            if source.engine == voice::Engine::Plugin { require_plugin_voice()?; }
+            check_source(source)?;
             let retake = scenario::Retake::new(project, clip_id, reading, tuning, style.as_deref(), character)?;
             let text = text_override.unwrap_or_else(|| {
                 project

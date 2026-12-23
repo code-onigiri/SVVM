@@ -21,14 +21,35 @@ pub(super) struct Edit {
     error: Option<String>,
 }
 
-struct CurveEdit {
-    inputs: [Entity<TextInput>; 4],
+pub(super) struct CurveEdit {
+    pub(super) inputs: [Entity<TextInput>; 4],
     _subscriptions: Vec<Subscription>,
-    dragging: Option<(usize, f32, f32)>,
+    pub(super) dragging: Option<(usize, f32, f32)>,
+}
+
+pub(super) fn current_curve_mut(view: &mut Gallery) -> Option<&mut CurveEdit> {
+    view.field_edit.as_mut().and_then(|edit| edit.curve.as_mut())
+        .or_else(|| view.curves.as_mut().map(|edit| &mut edit.curve))
+}
+
+pub(super) fn make_curve(points: [f32; 4], theme: dynamic_aero2_for_gpui::ThemeKind,
+    window: &mut Window, cx: &mut Context<Gallery>) -> CurveEdit
+{
+    let inputs = points.map(|value| cx.new(|cx| TextInput::new(value.to_string(), theme, cx).with_height(24.)));
+    let subscriptions = inputs.iter().flat_map(|input| [
+        cx.observe(input, |_, _, cx| cx.notify()),
+        cx.subscribe_in(input, window, |view, _, event, window, cx| match event {
+            TextInputEvent::Cancel if view.curves.is_some() => super::curves::cancel(view, window, cx),
+            TextInputEvent::Submit if view.curves.is_some() => super::curves::apply(view, window, cx),
+            TextInputEvent::Cancel => cancel(view, window, cx),
+            TextInputEvent::Submit => apply(view, window, cx),
+        }),
+    ]).collect();
+    CurveEdit { inputs, _subscriptions: subscriptions, dragging: None }
 }
 
 impl CurveEdit {
-    fn points(&self, cx: &App) -> Result<[f32; 4], String> {
+    pub(super) fn points(&self, cx: &App) -> Result<[f32; 4], String> {
         let mut points = [0.; 4];
         for (value, input) in points.iter_mut().zip(&self.inputs) {
             *value = crate::input_number(input.read(cx).text()).ok_or("制御点を数値で入力してください。")?;
@@ -84,20 +105,13 @@ pub(super) fn open_bezier(view: &mut Gallery, clip_id: u64, target: super::Numbe
     window: &mut Window, cx: &mut Context<Gallery>)
 {
     let Some(points) = super::bezier_points(view, clip_id, target, frame) else { return };
-    let inputs = points.map(|value| cx.new(|cx| TextInput::new(value.to_string(), view.theme, cx).with_height(24.)));
-    let subscriptions = inputs.iter().flat_map(|input| [
-        cx.observe(input, |_, _, cx| cx.notify()),
-        cx.subscribe_in(input, window, |view, _, event, window, cx| match event {
-            TextInputEvent::Cancel => cancel(view, window, cx),
-            TextInputEvent::Submit => apply(view, window, cx),
-        }),
-    ]).collect();
-    let first = inputs[0].clone();
+    let curve = make_curve(points, view.theme, window, cx);
+    let first = curve.inputs[0].clone();
     let focus = first.read(cx).focus_handle(cx);
     window.focus(&focus);
     view.field_edit = Some(Edit {
         focus: cx.focus_handle(), target: Target::Bezier { clip_id, target, frame }, input: first,
-        _subscription: None, curve: Some(CurveEdit { inputs, _subscriptions: subscriptions, dragging: None }),
+        _subscription: None, curve: Some(curve),
         error: None,
     });
     cx.notify();
@@ -154,7 +168,7 @@ fn apply(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
     cancel(view, window, cx);
 }
 
-fn curve_graph(curve: &CurveEdit, cx: &mut Context<Gallery>) -> impl IntoElement {
+pub(super) fn curve_graph(curve: &CurveEdit, cx: &mut Context<Gallery>) -> impl IntoElement {
     const WIDTH: f32 = 280.;
     const HEIGHT: f32 = 180.;
     let points = curve.points(cx);
@@ -206,7 +220,7 @@ fn curve_graph(curve: &CurveEdit, cx: &mut Context<Gallery>) -> impl IntoElement
                         }).min_by(|a, b| a.1.total_cmp(&b.1));
                         let Some((index, _)) = nearest.filter(|(_, distance)| *distance <= 16.) else { return };
                         editor.update(cx, |view, cx| {
-                            if let Some(curve) = view.field_edit.as_mut().and_then(|edit| edit.curve.as_mut()) {
+                            if let Some(curve) = current_curve_mut(view) {
                                 curve.dragging = Some((index, min_y, max_y));
                             }
                             cx.stop_propagation();
@@ -217,11 +231,13 @@ fn curve_graph(curve: &CurveEdit, cx: &mut Context<Gallery>) -> impl IntoElement
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase != DispatchPhase::Capture { return; }
                         let Some(entity) = editor.upgrade() else { return };
-                        let Some((index, min_y, max_y)) = entity.read(cx).field_edit.as_ref()
-                            .and_then(|edit| edit.curve.as_ref()?.dragging) else { return };
+                        let view = entity.read(cx);
+                        let Some((index, min_y, max_y)) = view.field_edit.as_ref().and_then(|edit| edit.curve.as_ref())
+                            .or_else(|| view.curves.as_ref().map(|edit| &edit.curve))
+                            .and_then(|curve| curve.dragging) else { return };
                         if event.pressed_button != Some(MouseButton::Left) {
                             editor.update(cx, |view, cx| {
-                                if let Some(curve) = view.field_edit.as_mut().and_then(|edit| edit.curve.as_mut()) { curve.dragging = None; }
+                                if let Some(curve) = current_curve_mut(view) { curve.dragging = None; }
                                 cx.notify();
                             }).ok();
                             return;
@@ -230,7 +246,7 @@ fn curve_graph(curve: &CurveEdit, cx: &mut Context<Gallery>) -> impl IntoElement
                         let x = ((f32::from(local.x) - 12.) / 256.).clamp(0., 1.);
                         let y = (min_y + (156. - f32::from(local.y)) * (max_y - min_y) / 144.).clamp(-10., 10.);
                         editor.update(cx, |view, cx| {
-                            if let Some(curve) = view.field_edit.as_mut().and_then(|edit| edit.curve.as_mut()) {
+                            if let Some(curve) = current_curve_mut(view) {
                                 curve.inputs[index * 2].update(cx, |input, cx| input.set_text(format!("{x:.4}"), cx));
                                 curve.inputs[index * 2 + 1].update(cx, |input, cx| input.set_text(format!("{y:.4}"), cx));
                             }
@@ -242,7 +258,7 @@ fn curve_graph(curve: &CurveEdit, cx: &mut Context<Gallery>) -> impl IntoElement
                     window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
                             let _ = editor.update(cx, |view, cx| {
-                                if let Some(curve) = view.field_edit.as_mut().and_then(|edit| edit.curve.as_mut()) {
+                                if let Some(curve) = current_curve_mut(view) {
                                     if curve.dragging.take().is_some() { cx.notify(); }
                                 }
                             });

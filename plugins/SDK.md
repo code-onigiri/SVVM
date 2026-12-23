@@ -29,9 +29,54 @@ type = "string"
 default = "こんにちは"
 ```
 
-`plugin` は `id`, `name`, `version`, `api_version = 1` が必須です。`author` と `description` は任意です。コマンドの `id`, `name`, `kind`, `entry` が必須で、`description` は任意です。`kind` は `external`, `wasm`, `lua`, `shader` のいずれかです。パラメーターは `id`, `name`, `type`, `default` が必須。型は `float`, `int`, `bool`, `string`, `color`（`#rrggbb`）, `choice`（`choices = ["a", "b"]`）です。数値には `min`, `max` を指定できます。`file` は external コマンド専用のファイルパス入力です。各コマンドの設定画面は同じパラメーター定義から作られ、ピン留めして移動できます。
+`plugin` は `id`, `name`, `version`, `api_version` が必須です。API v1 の既存マニフェストはそのまま有効です。`author` と `description` は任意です。API v2 は次の任意フィールドを認識します（省略時は空配列）。
+
+```toml
+[plugin]
+id = "org.example.sample"
+name = "サンプル"
+version = "2.0.0"
+api_version = 2
+capabilities = ["timeline.edit"]
+dependencies = ["org.example.library"]
+platforms = ["linux"]
+permissions = ["process"]
+```
+
+v2 の `platforms` は `linux`、`macos`、`any` のいずれかを指定します。省略・空配列・`any` は制限なしです。ホストと一致しない指定、未知の値、重複、自己依存は拒否します。`macos` は対象 OS の宣言で、Metal の実機動作を保証するものではありません。依存先は先にインストールして有効にしてください。更新・ロールバック後には再度有効化が必要です。
+
+| コマンド | permission | capability |
+|---|---|---|
+| external | `process` | `timeline.edit`（音声は `voice`） |
+| wasm / lua | `wasm` / `lua` | `timeline.edit` |
+| shader | `shader` | `shader.effect`（生成には `media.generate` も必要） |
+
+コマンドの `id`, `name`, `kind`, `entry` が必須で、`description` は任意です。パラメーターは `id`, `name`, `type`, `default` が必須。型は `float`, `int`, `bool`, `string`, `color`（`#rrggbb`）, `choice`（`choices = ["a", "b"]`）です。数値には `min`, `max` を指定できます。`file` は external と importer のファイル入力です。設定画面は同じ定義から作られ、ピン留めして移動できます。
 
 音声プロバイダーは `voice = true` を `[plugin]` より前のトップレベルに記述し、`id = "voice"` の external command を定義します。これは通常のコマンド一覧には表示されません。
+
+## API v2 security contract
+
+SDK v2 checks `linux`, `macos` or `any` against the host at install and load. An empty or omitted list is unrestricted. This is not a macOS certification. Dependencies must already be enabled. Permissions declare runner requirements; they do not sandbox external commands. Safe mode disables execution. Updates and rollbacks require fresh approval.
+
+## v2 の拡張登録
+
+[SDK Studio](examples/org.svvm.studio/plugin.toml) はパネル・解析・トランジション・合成の実例です。`svvm --plugin-validate DIRECTORY` の `extensions` で登録内容を確認できます。MCP から使う v2 コマンドだけに `expose = true` を指定します。実行には別途 `SVVM_MCP_PLUGINS=1` が必要です。
+
+`[[commands]]` の `kind` に対応する capability と permission を `[plugin]` に列挙します。次の Lua 拡張は `lua` 権限が必要で、編集を返すものには `timeline.edit` も必要です。
+
+| kind | capability・追加権限 | 入出力 |
+|---|---|---|
+| panel | panel | `layout = [{title="項目", fields=["title"]}]` で入力をグループ化。編集 steps を返す |
+| importer | importer, file.read | file 1 個の UTF-8 本文（最大 1 MiB）を `input.content` で受け取る |
+| motion / expression / property | 同名 | 選択クリップの変形・キーの設定と削除 |
+| audio_effect | audio.effect, audio.read | 選択クリップの音声設定、エコー、フェード |
+| character | character | `character` に選択立ち絵の変更先名を返す |
+| asset | asset, asset.read | `input.asset` の ID・サイズ・SHA-256 を参照し、備考を変更 |
+| analyzer | audio.analyze, audio.read | `input.audio` の peak、rms、100 ms ごとの windows を解析。`message` と `analysis` を返す。編集不可 |
+| exporter / job | 同名, file.write | `filename` と UTF-8 の `output` を新規生成フォルダーに保存。編集不可 |
+
+`transition` は `shader.transition`、`shader` は `shader.effect` と、いずれも `shader` 権限を使います。`inputs = [{id="base",name="元",kind="texture"},{id="second",name="合成",kind="texture"}]` の順に素材を指定します。`texture` は画像と動画の両方、`image` / `video` は片方だけです。トランジションは2入力、通常の効果は最大8入力。WGSL の `sample_input(1u, uv)` は2番目の素材、`uniforms.progress` は進行率です。非破壊効果の追加素材は `parameters.inputs = {"second": 123}` のようにパスではなくクリップ ID で保存します。
 
 ## external コマンド
 
@@ -103,11 +148,15 @@ fn effect(uv: vec2<f32>, color: vec4<f32>, time: f32) -> vec4<f32> {
 
 **非破壊で適用** は元クリップの `plugin_effect` にプラグイン ID、コマンド ID、設定値、有効状態を保存します。ソースコードは保存しません。通常速度でループしない静止画・動画ファイルが対象で、元の素材サイズで処理してから組み込みの映像エフェクトや変形をかけます。範囲書き出しでも `time` と `from` / `to` の基準はクリップ全体です。MCP では `svvm_plugin_command` に `non_destructive: true` と 1 件の `selected_clips` を渡します。省略時は別素材として出力します。
 
+複数の非破壊エフェクトでは `plugin_effect` が先頭、`plugin_effect.stack` が 2 件目以降の配列です。有効な行を上から順に処理し、直前の出力を次の入力にします。数値のキーは `{"keyframes":[{"frame":0,"value":0.0},{"frame":30,"value":1.0}]}` のようにクリップ先頭からの相対フレームで指定します。区間内は線形補間し、区間外は端点の値を保ちます。
+
 ## 音声プロバイダー
 
 `examples/org.svvm.espeak` は `espeak-ng` を使う任意依存のサンプルです。実行環境に `espeak-ng` が必要です。`action = "speakers"` には `{ "speakers": [{"name":"...","voice":"...","style":0}] }`、`action = "synthesize"` には `{}` を返します。合成入力には `text`, `voice`, `style`, `tuning`, 絶対 `output` WAV パスがあります。
 
 ## ローカルパッケージとカタログ
+
+カタログ項目に任意の文字列 `category` を指定できます。旧版の SVVM でも利用するカタログでは省略してください。
 
 ```sh
 python3 plugins/package.py

@@ -57,7 +57,9 @@ pub(crate) fn prepare(
         if let Some(images) = &images {
             let portrait_track_id = text_track_id.checked_add(1).ok_or("No track IDs left")?;
             let placement = crate::lipsync::Placement::for_audio(&audio, fps_num, fps_den, last_id, portrait_track_id)?;
-            let lab = read_sidecar(&source, "lab").ok().flatten();
+            let lab_path = source.with_extension("lab");
+            if lab_path.symlink_metadata().is_ok() { validate_lab(&lab_path)?; }
+            let lab = read_sidecar(&source, "lab")?;
             let mut track = crate::lipsync::dialogue(placement, images, -(width as f32 / 4.).min(1920.),
                 lab.as_deref().and_then(crate::lipsync::lab_intervals), source_frames)?;
             last_id = track.clips.last().map_or(last_id, |clip| clip.id);
@@ -77,7 +79,7 @@ pub(crate) fn prepare(
     Ok(tracks)
 }
 
-fn sidecar_caption(audio: &Path) -> Result<String, String> {
+pub(crate) fn sidecar_caption(audio: &Path) -> Result<String, String> {
     let Some(text) = read_sidecar(audio, "txt")? else {
         return audio.file_stem().and_then(|stem| stem.to_str()).filter(|stem| !stem.trim().is_empty())
             .map(str::to_owned).ok_or_else(|| format!("{} has no usable filename stem", audio.display()));
@@ -88,6 +90,17 @@ fn sidecar_caption(audio: &Path) -> Result<String, String> {
     Ok(text)
 }
 
+pub(crate) fn validate_lab(path: &Path) -> Result<(), String> {
+    let audio = path.with_extension("wav");
+    let Some(text) = read_sidecar(&audio, "lab")? else {
+        return Err(format!("{} is missing", path.display()));
+    };
+    if text.lines().any(|line| !line.trim().is_empty() && line.split_whitespace().count() != 3)
+        || crate::lipsync::lab_intervals(&text).is_none() {
+        return Err(format!("{} contains malformed LAB data", path.display()));
+    }
+    Ok(())
+}
 fn read_sidecar(audio: &Path, extension: &str) -> Result<Option<String>, String> {
     let sidecar = audio.with_extension(extension);
     let metadata = match fs::symlink_metadata(&sidecar) {

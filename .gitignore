@@ -24,9 +24,13 @@
 !/flake.lock
 !/zundamon.py
 !/bench_export.py
+!/bench_regression.py
 !/tools/
 /tools/*
 !/tools/package-source.sh
+!/tools/check-desktop.sh
+!/tools/check-editor.py
+!/tools/check-plan.py
 !/plugins/
 /plugins/**/__pycache__/
 !/src/

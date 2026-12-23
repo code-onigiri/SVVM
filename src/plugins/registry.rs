@@ -43,6 +43,20 @@ fn plugin_dir(id: &str) -> Result<PathBuf, String> {
     Ok(data_dir()?.join(id))
 }
 
+fn version_dir(id: &str, version: &str) -> Result<PathBuf, String> {
+    if !valid_id(id) {
+        return Err("invalid plugin id".into());
+    }
+    // Preserve existing hex paths up to the 255-byte component limit.
+    let version = if version.len() <= 127 {
+        version.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()
+    } else {
+        use sha2::{Digest, Sha256};
+        format!("sha256-{:x}", Sha256::digest(version.as_bytes()))
+    };
+    Ok(data_dir()?.join(".versions").join(id).join(version))
+}
+
 fn load_plugin(dir: PathBuf, enabled: bool) -> Result<Plugin, String> {
     if fs::symlink_metadata(&dir)
         .map_err(|e| format!("plugin directory: {e}"))?
@@ -53,27 +67,64 @@ fn load_plugin(dir: PathBuf, enabled: bool) -> Result<Plugin, String> {
     }
     let manifest = fs::read_to_string(dir.join("plugin.toml")).map_err(|e| format!("plugin manifest: {e}"))?;
     let manifest = parse_manifest(&manifest)?;
-    if plugin_dir(&manifest.plugin.id)? != dir {
+    if plugin_dir(&manifest.plugin.id)? != dir
+        && (enabled || version_dir(&manifest.plugin.id, &manifest.plugin.version)? != dir)
+    {
         return Err("plugin id does not match its directory".into());
     }
     Ok(Plugin { dir, manifest, enabled })
 }
 
 pub(super) fn enabled(id: &str) -> Result<Plugin, String> {
+    if super::safe_mode() {
+        return Err("プラグインはセーフモードでは利用できません。".into());
+    }
     if !read_enabled()?.get(id).copied().unwrap_or(false) {
         return Err(format!("プラグインが無効か、インストールされていません: {id}"));
     }
-    load_plugin(plugin_dir(id)?, true)
+    let plugin = load_plugin(plugin_dir(id)?, true)?;
+    if !plugin.manifest.plugin.dependencies.is_empty() && !dependencies_available(&plugin, &list()?) {
+        return Err(format!("plugin dependencies are unavailable: {id}"));
+    }
+    Ok(plugin)
+}
+
+fn dependencies_available(plugin: &Plugin, installed: &[Plugin]) -> bool {
+    fn visit(id: &str, installed: &[Plugin], visiting: &mut HashMap<String, bool>) -> bool {
+        match visiting.get(id) {
+            Some(false) => return false,
+            Some(true) => return true,
+            None => {}
+        }
+        let Some(plugin) = installed.iter().find(|p| p.manifest.plugin.id == id && p.enabled) else {
+            return false;
+        };
+        visiting.insert(id.to_owned(), false);
+        for dependency in &plugin.manifest.plugin.dependencies {
+            if !visit(dependency, installed, visiting) {
+                return false;
+            }
+        }
+        visiting.insert(id.to_owned(), true);
+        true
+    }
+    let mut visiting = HashMap::new();
+    plugin.manifest.plugin.dependencies.iter().all(|id| visit(id, installed, &mut visiting))
 }
 
 pub(crate) fn list() -> Result<Vec<Plugin>, String> {
+    list_with_preferences().map(|(plugins, _)| plugins)
+}
+
+pub(crate) fn list_with_preferences() -> Result<(Vec<Plugin>, HashMap<String, bool>), String> {
     let root = data_dir()?;
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), HashMap::new())),
         Err(e) => return Err(format!("plugin directory: {e}")),
     };
     let enabled = read_enabled()?;
+    let safe_mode = super::safe_mode();
     let mut plugins = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("plugin directory: {e}"))?;
@@ -88,12 +139,16 @@ pub(crate) fn list() -> Result<Vec<Plugin>, String> {
         if id.starts_with('.') {
             continue;
         }
-        if let Ok(plugin) = load_plugin(entry.path(), enabled.get(&id).copied().unwrap_or(false)) {
+        if let Ok(plugin) = load_plugin(entry.path(), !safe_mode && enabled.get(&id).copied().unwrap_or(false)) {
             plugins.push(plugin);
         }
     }
     plugins.sort_by(|a, b| a.manifest.plugin.id.cmp(&b.manifest.plugin.id));
-    Ok(plugins)
+    let blocked: Vec<_> = plugins.iter().enumerate().filter_map(|(i, plugin)| {
+        (plugin.enabled && !plugin.manifest.plugin.dependencies.is_empty() && !dependencies_available(plugin, &plugins)).then_some(i)
+    }).collect();
+    for index in blocked { plugins[index].enabled = false; }
+    Ok((plugins, enabled))
 }
 
 pub(crate) fn install(path: &Path) -> Result<Plugin, String> {
@@ -229,24 +284,22 @@ pub(crate) fn install_bytes(bytes: &[u8], expected: Option<(&str, &str)>) -> Res
                 }
             }
         }
-        let backup = root.join(format!(".{id}.backup-{}", crate::recovery::new_session_key()));
-        let mut enabled = read_enabled()?;
-        enabled.insert(id.clone(), false);
-        write_enabled(&enabled)?;
         let had_target = target.exists();
-        if had_target {
-            fs::rename(&target, &backup).map_err(|e| format!("plugin upgrade: {e}"))?;
-        }
-        if let Err(e) = fs::rename(&temp, &target) {
-            if had_target {
-                let _ = fs::rename(&backup, &target);
+        let previous_version = if had_target {
+            Some(load_plugin(target.clone(), false)?.manifest.plugin.version)
+        } else {
+            None
+        };
+        let history = previous_version.as_deref().map(|version| version_dir(id, version)).transpose()?;
+        if let Some(history) = &history {
+            if let Some(parent) = history.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("plugin history: {e}"))?;
             }
-            return Err(format!("plugin install: {e}"));
+            if history.exists() {
+                remove_tree(history)?;
+            }
         }
-        if had_target {
-            remove_tree(&backup)?;
-        }
-        load_plugin(target.clone(), false)
+        publish(id, &temp, &target, history.as_deref())
     })();
     if result.is_err() {
         let _ = remove_tree(&temp);
@@ -271,7 +324,88 @@ fn remove_tree(path: &Path) -> Result<(), String> {
     fs::remove_dir_all(path).map_err(|e| format!("plugin removal: {e}"))
 }
 
+pub(crate) fn versions(id: &str) -> Result<Vec<String>, String> {
+    let current = load_plugin(plugin_dir(id)?, false)?.manifest.plugin.version;
+    let path = data_dir()?.join(".versions").join(id);
+    let mut versions = vec![current];
+    let Ok(entries) = fs::read_dir(path) else { return Ok(versions) };
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        if let Ok(plugin) = load_plugin(entry.path(), false)
+            && plugin.manifest.plugin.id == id
+        {
+            versions.push(plugin.manifest.plugin.version);
+        }
+    }
+    versions.sort();
+    versions.dedup();
+    Ok(versions)
+}
+
+pub(crate) fn rollback(id: &str, version: &str) -> Result<Plugin, String> {
+    let current = load_plugin(plugin_dir(id)?, false)?;
+    if current.manifest.plugin.version == version {
+        return Ok(current);
+    }
+    let source = version_dir(id, version)?;
+    let archived = load_plugin(source.clone(), false)?;
+    if archived.manifest.plugin.id != id || archived.manifest.plugin.version != version {
+        return Err("plugin version archive mismatch".into());
+    }
+    let target = plugin_dir(id)?;
+    let old = version_dir(id, &current.manifest.plugin.version)?;
+    if let Some(parent) = old.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("plugin history: {e}"))?;
+    }
+    if old.exists() {
+        remove_tree(&old)?;
+    }
+    publish(id, &source, &target, Some(&old))
+}
+
+fn publish(id: &str, staged: &Path, target: &Path, history: Option<&Path>) -> Result<Plugin, String> {
+    let mut settings = read_enabled()?;
+    let trusted = settings.get(id) == Some(&true);
+    if let Some(old) = history {
+        fs::rename(target, old).map_err(|e| format!("plugin archive: {e}"))?;
+    }
+    // The new executable must never inherit a grant, including on rollback.
+    let mut published = false;
+    let result = (|| {
+        if trusted {
+            settings.insert(id.to_owned(), false);
+            write_enabled(&settings)?;
+        }
+        fs::rename(staged, target).map_err(|e| format!("plugin install: {e}"))?;
+        published = true;
+        load_plugin(target.to_owned(), false)
+    })();
+    if let Err(error) = &result {
+        if published {
+            fs::rename(target, staged).map_err(|e| format!("{error}; plugin staging restore: {e}"))?;
+        }
+        if let Some(old) = history {
+            fs::rename(old, target).map_err(|e| format!("{error}; plugin restore: {e}"))?;
+            if trusted {
+                settings.insert(id.to_owned(), true);
+                write_enabled(&settings)?;
+            }
+        }
+    }
+    result
+}
+
 pub(crate) fn set_enabled(id: &str, enabled: bool) -> Result<(), String> {
+    if enabled && super::safe_mode() { return Err("セーフモードではプラグインを有効化できません。".into()); }
+    let plugin = load_plugin(plugin_dir(id)?, enabled)?;
+    if enabled && plugin.manifest.plugin.api_version == 2
+        && !dependencies_available(&plugin, &list()?)
+    {
+        return Err(format!("plugin dependencies are unavailable: {id}"));
+    }
     let dir = plugin_dir(id)?;
     let _ = load_plugin(dir, enabled)?;
     let mut settings = read_enabled()?;
@@ -295,6 +429,108 @@ pub(crate) fn uninstall(id: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use zip::ZipWriter;
+
+    #[test]
+    fn version_directory_encodes_path_components() {
+        let safe = version_dir("org.svvm.demo", "1/../../bad").unwrap();
+        assert!(safe.ends_with("312f2e2e2f2e2e2f626164"));
+        assert!(version_dir("../escape", "1").is_err());
+        let id = "org.svvm.demo";
+        assert!(version_dir(id, &"a".repeat(127)).unwrap().ends_with("61".repeat(127)));
+        let long = version_dir(id, &"a".repeat(128)).unwrap();
+        assert_eq!(long.file_name().unwrap().len(), 71);
+        assert_ne!(long, version_dir(id, &"a".repeat(129)).unwrap());
+    }
+    #[test]
+    fn dependency_cycles_and_disabled_dependencies_are_unavailable() {
+        let make = |id: &str, dependency: &str| Plugin {
+            dir: PathBuf::new(),
+            manifest: parse_manifest(&format!(r#"
+[plugin]
+id = "org.example.{id}"
+name = "{id}"
+version = "1"
+api_version = 2
+capabilities = ["timeline.edit"]
+permissions = ["process"]
+dependencies = ["org.example.{dependency}"]
+[[commands]]
+id = "run"
+name = "Run"
+kind = "external"
+entry = "run"
+"#)).unwrap(),
+            enabled: true,
+        };
+        let a = make("a", "b");
+        let b = make("b", "a");
+        assert!(!dependencies_available(&a, &[a.clone(), b.clone()]));
+        let disabled = Plugin { enabled: false, ..b };
+        assert!(!dependencies_available(&a, &[a.clone(), disabled]));
+    }
+
+
+    #[test]
+    fn upgrade_and_rollback_require_fresh_trust() {
+        // Never install into the developer's registry or change another test's environment.
+        if std::env::var_os("SVVM_TEST_PLUGIN_REGISTRY").is_none() {
+            let dir = std::env::temp_dir().join(crate::recovery::new_session_key());
+            fs::create_dir(&dir).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "plugins::registry::tests::upgrade_and_rollback_require_fresh_trust"])
+                .env("SVVM_TEST_PLUGIN_REGISTRY", "1")
+                .env_remove("SVVM_SAFE_MODE")
+                .env("XDG_CONFIG_HOME", &dir).env("XDG_DATA_HOME", &dir)
+                .status().unwrap();
+            fs::remove_dir_all(dir).unwrap();
+            assert!(status.success());
+            return;
+        }
+        let id = "org.svvm.glow";
+        let bytes = include_bytes!("../../plugins/dist/org.svvm.glow.svvmp");
+        let plugin = install_bytes(bytes, None).unwrap();
+        let path = plugin.dir.join("plugin.toml");
+        let manifest = fs::read_to_string(&path).unwrap();
+        let previous = "a".repeat(256);
+        fs::write(path, manifest.replace(&plugin.manifest.plugin.version, &previous)).unwrap();
+        set_enabled(id, true).unwrap();
+        let dependent = "org.example.dependent";
+        let dir = plugin_dir(dependent).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("plugin.toml"), r#"
+[plugin]
+id = "org.example.dependent"
+name = "Dependent"
+version = "1"
+api_version = 2
+capabilities = ["timeline.edit"]
+permissions = ["process"]
+dependencies = ["org.svvm.glow"]
+[[commands]]
+id = "run"
+name = "Run"
+kind = "external"
+entry = "run"
+"#).unwrap();
+        set_enabled(dependent, true).unwrap();
+        let old = version_dir(id, &previous).unwrap();
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        assert!(publish(id, &plugin.dir.join("not-staged"), &plugin.dir, Some(&old)).is_err());
+        assert_eq!(enabled(id).unwrap().manifest.plugin.version, previous);
+        let updated = install_bytes(bytes, None).unwrap();
+        assert!(enabled(id).is_err());
+        assert!(versions(id).unwrap().contains(&previous));
+        let (plugins, preferences) = list_with_preferences().unwrap();
+        assert_eq!(preferences.get(dependent), Some(&true));
+        assert!(!plugins.iter().find(|p| p.manifest.plugin.id == dependent).unwrap().enabled);
+        set_enabled(dependent, false).unwrap();
+        set_enabled(id, true).unwrap();
+        assert_eq!(list_with_preferences().unwrap().1.get(dependent), Some(&false));
+        assert!(enabled(dependent).is_err());
+        assert_eq!(rollback(id, &previous).unwrap().manifest.plugin.version, previous);
+        assert!(enabled(id).is_err());
+        assert!(versions(id).unwrap().contains(&updated.manifest.plugin.version));
+    }
 
     #[test]
     fn install_rejects_parent_paths_before_writing() {

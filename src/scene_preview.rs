@@ -39,8 +39,9 @@ pub(super) fn open(view: &mut Gallery, index: usize, cx: &mut Context<Gallery>) 
     cx.defer(move |cx| {
         let Some(editor) = owner.upgrade() else { return };
         let options = WindowOptions {
+            kind: gpui::WindowKind::Floating,
             window_decorations: Some(gpui::WindowDecorations::Client),
-            titlebar: None,
+            titlebar: crate::native_titlebar(),
             window_bounds: Some(WindowBounds::centered(size(px(760.), px(486.)), cx)),
             window_min_size: Some(size(px(320.), px(180.))),
             ..Default::default()
@@ -301,5 +302,6 @@ impl Render for Preview {
                 .when_some(self.error.clone(), |d, message| d.child(div().text_color(gpui::white()).child(message))))
             .child(controls::bar(self, palette, cx))
             .when_some(self.menu_position, |root, position| root.child(controls::context_menu(self, position, size.height, palette, cx)))
+            .child(crate::popup::resize_edges())
     }
 }

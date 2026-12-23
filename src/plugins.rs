@@ -1,5 +1,6 @@
-//! Plugin API v1. Commands produce regular, undoable timeline edits, never executable project data.
+//! Unified plugin API v1/v2 registration and validation. Commands produce regular, undoable timeline edits, never executable project data.
 pub(crate) mod catalog;
+pub(crate) mod dev;
 mod external;
 mod host;
 pub(crate) mod live;
@@ -8,7 +9,8 @@ pub(crate) use live::{Effect, render_effect};
 pub(crate) mod registry;
 mod shader;
 mod wasm;
-pub(crate) use host::{apply_timeline, launch_plugin};
+pub(crate) use host::{apply_timeline, launch_plugin, launch_with_inputs};
+mod extensions;
 
 use crate::{
     Project,
@@ -49,6 +51,14 @@ pub(crate) struct Info {
     pub author: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -61,9 +71,30 @@ pub(crate) struct Command {
     #[serde(default)]
     pub generator: bool,
     #[serde(default)]
+    pub inputs: Vec<Input>,
+    #[serde(default)]
+    pub layout: Vec<PanelGroup>,
+    #[serde(default)]
+    pub expose: bool,
+    #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub parameters: Vec<Parameter>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Input {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PanelGroup {
+    pub title: String,
+    pub fields: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -78,6 +109,11 @@ pub(crate) struct Parameter {
     pub max: Option<f64>,
     #[serde(default)]
     pub choices: Vec<String>,
+}
+
+/// Safe mode disables third-party extension execution/discovery without changing installed state.
+pub(crate) fn safe_mode() -> bool {
+    std::env::var_os("SVVM_SAFE_MODE").is_some_and(|value| value == "1")
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -97,8 +133,31 @@ fn label(s: &str) -> bool {
 pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let manifest: Manifest = toml::from_str(text).map_err(|e| format!("plugin.toml: {e}"))?;
     let info = &manifest.plugin;
-    if info.api_version != 1 {
+    if !matches!(info.api_version, 1 | 2) {
         return Err(format!("未対応のプラグイン API: {}", info.api_version));
+    }
+    if info.api_version == 1
+        && (!info.capabilities.is_empty() || !info.dependencies.is_empty()
+            || !info.platforms.is_empty() || !info.permissions.is_empty())
+    {
+        return Err("SDK v1 manifests cannot declare SDK v2 fields".into());
+    }
+    if info.api_version == 2 {
+        let known_permissions = ["process", "wasm", "lua", "shader", "audio.read", "asset.read", "file.read", "file.write"];
+        if info.capabilities.iter().any(|v| !extensions::known(v))
+            || info.permissions.iter().any(|v| !known_permissions.contains(&v.as_str()))
+            || info.dependencies.iter().any(|v| !valid_id(v) || v == &info.id)
+            || info.platforms.iter().any(|v| !matches!(v.as_str(), "linux" | "macos" | "any"))
+            || info.capabilities.iter().collect::<HashSet<_>>().len() != info.capabilities.len()
+            || info.dependencies.iter().collect::<HashSet<_>>().len() != info.dependencies.len()
+            || info.platforms.iter().collect::<HashSet<_>>().len() != info.platforms.len()
+            || info.permissions.iter().collect::<HashSet<_>>().len() != info.permissions.len()
+        {
+            return Err("invalid SDK v2 capability, dependency, platform, or permission declaration".into());
+        }
+        if !info.platforms.is_empty() && !info.platforms.iter().any(|v| v == "any" || v == std::env::consts::OS) {
+            return Err("plugin is not supported on this platform".into());
+        }
     }
     if !valid_id(&info.id)
         || !label(&info.name)
@@ -116,10 +175,33 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
             || cmd.entry.starts_with('.')
             || cmd.entry.contains(['/', '\\'])
             || cmd.parameters.len() > 64
-            || !matches!(cmd.kind.as_str(), "external" | "wasm" | "lua" | "shader")
             || (cmd.generator && cmd.kind != "shader")
+            || (info.api_version == 1 && (!matches!(cmd.kind.as_str(), "external" | "wasm" | "lua" | "shader")
+                || !cmd.layout.is_empty() || cmd.expose))
         {
             return Err(format!("無効なコマンド: {}", cmd.id));
+        }
+        if info.api_version == 2 {
+            extensions::validate(cmd, info, manifest.voice)?;
+        }
+        let mut input_ids = HashSet::new();
+        if (info.api_version == 1 && !cmd.inputs.is_empty())
+            || ((!matches!(cmd.kind.as_str(), "transition" | "shader") || cmd.generator) && !cmd.inputs.is_empty())
+            || cmd.inputs.len() > 8
+            || (cmd.kind == "transition" && cmd.inputs.len() != 2)
+            || cmd.inputs.iter().any(|input| {
+                !valid_id(&input.id)
+                    || !input_ids.insert(&input.id)
+                    || !label(&input.name)
+                    || !matches!(input.kind.as_str(), "image" | "texture" | "video")
+            })
+        {
+            return Err(format!("無効な入力スロット: {}", cmd.id));
+        }
+        let mut grouped = HashSet::new();
+        if cmd.layout.iter().any(|group| !label(&group.title) || group.fields.is_empty()
+            || group.fields.iter().any(|id| !grouped.insert(id) || !cmd.parameters.iter().any(|p| &p.id == id))) {
+            return Err(format!("無効なパネル配置: {}", cmd.id));
         }
         let mut fields = HashSet::new();
         for p in &cmd.parameters {
@@ -127,8 +209,9 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
             if !valid_id(&p.id)
                 || !fields.insert(&p.id)
                 || !label(&p.name)
-                || (cmd.kind == "shader" && !number)
-                || (p.kind == "file" && cmd.kind != "external")
+                || (matches!(cmd.kind.as_str(), "shader" | "transition") && !number)
+                || (p.kind == "file" && !matches!(cmd.kind.as_str(), "external" | "importer"))
+                || (!cmd.inputs.is_empty() && p.id == "inputs")
                 || [p.min, p.max].into_iter().flatten().any(|n| !number || !n.is_finite())
                 || p.choices.iter().any(|s| !label(s))
                 || (p.kind == "choice") == p.choices.is_empty()
@@ -175,14 +258,23 @@ pub(crate) fn parameters(command: &Command, values: &Value) -> Result<Value, Str
         .ok_or("パラメーターはオブジェクトで指定してください。")?;
     if let Some(k) = fields
         .keys()
-        .find(|key| !command.parameters.iter().any(|p| &p.id == *key))
+        .find(|key| !(command.inputs.len() > 1 && key.as_str() == "inputs")
+            && !command.parameters.iter().any(|p| &p.id == *key))
     {
         return Err(format!("不明なパラメーター: {k}"));
     }
     let mut result = json!({});
+    if command.inputs.len() > 1 && let Some(bindings) = fields.get("inputs") {
+        let refs = bindings.as_object().ok_or("入力はクリップIDで指定してください。")?;
+        if refs.len() != command.inputs.len() - 1
+            || command.inputs[1..].iter().any(|slot| !refs.get(&slot.id).is_some_and(Value::is_u64)) {
+            return Err("入力スロットとクリップIDが一致しません。".into());
+        }
+        result["inputs"] = bindings.clone();
+    }
     for p in &command.parameters {
         let v = fields.get(&p.id).unwrap_or(&p.default);
-        let ramp = command.kind == "shader"
+        let ramp = matches!(command.kind.as_str(), "shader" | "transition")
             && v.as_object().is_some_and(|m| m.len() == 2)
             && p.accepts(&v["from"])
             && p.accepts(&v["to"]);
@@ -253,11 +345,14 @@ fn entry_path(plugin: &Plugin, command: &Command) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn run(plugin: &Plugin, command: &Command, input: &Value) -> Result<Value, String> {
+    if safe_mode() {
+        return Err("プラグインはセーフモードでは実行できません。".into());
+    }
     let entry = entry_path(plugin, command)?;
     match command.kind.as_str() {
         "external" => external::run(&entry, input),
         "wasm" => wasm::run(&entry, input),
-        "lua" => lua::run(&entry, input),
+        kind if kind == "lua" || extensions::lua_kind(kind) => lua::run(&entry, input),
         _ => Err("このコマンドは映像素材として実行してください。".into()),
     }
 }
@@ -268,57 +363,93 @@ fn shader_clip(
     params: &Value,
     scene: &mut Project,
     frame: u64,
-    selected: Option<u64>,
+    selected: &[u64],
+    root: &Path,
     dir: &Path,
 ) -> Result<(), String> {
     let fps = [scene.frame_rate_num, scene.frame_rate_den];
     let rate = f64::from(fps[0]) / f64::from(fps[1]);
     let mut start = frame;
     let mut frames = (rate * 3.).round().max(1.) as u64;
-    let mut offset = 0.;
     let mut layer = scene.used_layers();
-    let mut source = None;
-    let mut video = false;
-    if let Some(id) = selected.filter(|_| !cmd.generator) {
-        let (i, clip) = scene
-            .tracks
-            .iter()
-            .enumerate()
+    let mut sources = Vec::new();
+    let mut ids = Vec::new();
+    if !cmd.generator {
+        if let Some(&id) = selected.first() {
+            ids.push(id);
+        }
+        if cmd.inputs.len() > 1 && let Some(bindings) = params.get("inputs") {
+            for slot in cmd.inputs.iter().skip(1) {
+                ids.push(bindings[&slot.id].as_u64().ok_or("入力クリップがありません。")?);
+            }
+        } else if cmd.kind == "transition" && selected.len() == 1 {
+            let (track, first) = scene.tracks.iter().find_map(|track| {
+                track.clips.iter().find(|clip| clip.id == selected[0]).map(|clip| (track, clip))
+            }).ok_or("選択中の素材がありません。")?;
+            let next = track.clips.iter().find(|clip| clip.start_frame == first.start_frame.saturating_add(first.duration_frames))
+                .ok_or("隣接する素材がありません。2つの素材を選択してください。")?;
+            ids.push(next.id);
+        } else if !cmd.inputs.is_empty() {
+            ids.extend(selected.iter().skip(1).copied());
+        }
+        if (!cmd.inputs.is_empty() && ids.len() != cmd.inputs.len())
+            || (plugin.manifest.plugin.api_version == 2 && ids.is_empty())
+            || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+            return Err("入力スロットごとに別の画像か動画を選択してください。".into());
+        }
+    }
+    for (slot, id) in ids.into_iter().enumerate() {
+        let (i, clip) = scene.tracks.iter().enumerate()
             .find_map(|(i, t)| t.clips.iter().find(|c| c.id == id).map(|c| (i, c)))
             .ok_or("選択中の素材がありません。")?;
         if !matches!(clip.kind, ClipKind::Image | ClipKind::Video)
-            || clip.scene_ref.is_some()
-            || clip.shape.is_some()
-            || clip.playback.percent != 100.
-            || clip.playback.looped
-            || crate::speed::animated(clip)
+            || cmd.inputs.get(slot).is_some_and(|s| match s.kind.as_str() {
+                "image" => !matches!(clip.kind, ClipKind::Image),
+                "video" => !matches!(clip.kind, ClipKind::Video),
+                _ => false,
+            })
+            || clip.scene_ref.is_some() || clip.shape.is_some()
+            || clip.playback.percent != 100. || clip.playback.looped || crate::speed::animated(clip)
         {
-            return Err("通常速度の画像か動画を選択してください。".into());
+            return Err(format!("入力{}に指定形式の通常速度の画像か動画を選択してください。", slot + 1));
         }
-        source = Some(Path::new(
-            clip.source.as_deref().ok_or("画像または動画ファイルが必要です。")?,
-        ));
-        video = matches!(clip.kind, ClipKind::Video);
-        start = clip.start_frame;
-        frames = clip.duration_frames;
-        offset = clip.source_start_frame as f64 / rate;
-        layer = i + 1;
+        let path = extensions::media_path(root, clip)?;
+        if slot == 0 {
+            start = clip.start_frame;
+            frames = clip.duration_frames;
+            layer = i + 1;
+        } else {
+            frames = frames.min(clip.duration_frames);
+            layer = layer.max(i + 1);
+        }
+        sources.push(shader::Source {
+            path, offset: clip.source_start_frame as f64 / rate, video: matches!(clip.kind, ClipKind::Video),
+        });
+    }
+    if cmd.kind == "transition" {
+        let duration = frames.min(rate.round().max(2.) as u64);
+        if duration < 2 { return Err("切替には2フレーム以上必要です。".into()); }
+        let first = scene.tracks.iter().flat_map(|t| &t.clips).find(|c| c.id == selected[0])
+            .ok_or("切替元がありません。")?;
+        let tail = first.duration_frames - duration;
+        start += tail;
+        sources[0].offset += tail as f64 / rate;
+        frames = duration;
     }
     if !(1..=216000).contains(&frames) {
         return Err("シェーダーの処理範囲は1〜216000フレームです。".into());
     }
     let output = dir.join("render.mov");
-    shader::render(
-        &entry_path(plugin, cmd)?,
-        params,
-        source,
-        &output,
-        [scene.width, scene.height],
-        fps,
-        frames,
-        offset,
-        video,
-    )?;
+    let mut uniforms;
+    let params = if cmd.inputs.len() > 1 && params.get("inputs").is_some() {
+        uniforms = params.clone();
+        if let Some(fields) = uniforms.as_object_mut() { fields.remove("inputs"); }
+        &uniforms
+    } else {
+        params
+    };
+    shader::render_sources(&entry_path(plugin, cmd)?, params, &sources, &output,
+        [scene.width, scene.height], fps, frames)?;
     let id = crate::cli::next_clip_id(scene)?;
     let mut clip = document::clip(id, &cmd.name, start, frames, ClipKind::Video);
     clip.source = Some(output.to_str().ok_or("出力先には UTF-8 が必要です。")?.to_owned());
@@ -335,12 +466,16 @@ pub(crate) fn execute(
     frame: u64,
     selected: &[u64],
 ) -> Result<(bool, String), String> {
+    if safe_mode() {
+        return Err("プラグインはセーフモードでは実行できません。".into());
+    }
     if plugin.manifest.voice && command.id == "voice" {
         return Err("音声合成はキャラクター設定から使用してください。".into());
     }
+    entry_path(plugin, command)?;
     let params = parameters(command, values)?;
     let dir = root.join(format!("generated-plugin-{}", crate::recovery::new_session_key()));
-    let files = matches!(command.kind.as_str(), "external" | "shader");
+    let files = matches!(command.kind.as_str(), "external" | "shader" | "transition" | "exporter" | "job");
     if files {
         fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -350,8 +485,8 @@ pub(crate) fn execute(
         } else {
             project.additional_scenes.get_mut(index - 1).ok_or("シーンがありません。")?
         };
-        if command.kind == "shader" {
-            shader_clip(plugin, command, &params, scene, frame, selected.first().copied(), &dir)?;
+        if matches!(command.kind.as_str(), "shader" | "transition") {
+            shader_clip(plugin, command, &params, scene, frame, selected, root, &dir)?;
             project.validate()?;
             return Ok((true, String::new()));
         }
@@ -359,7 +494,8 @@ pub(crate) fn execute(
         let others = std::mem::take(&mut scene.additional_scenes);
         let timeline = serde_json::to_value(&*scene);
         scene.additional_scenes = others;
-        let mut input = json!({"api_version":1,"command":command.id,"parameters":params,"frame":frame,"selected_clip":selected.first(),"selected_clips":selected,"output_dir":dir});
+        let mut input = json!({"api_version":plugin.manifest.plugin.api_version,"command":command.id,"parameters":params,"frame":frame,"selected_clip":selected.first(),"selected_clips":selected,"output_dir":dir});
+        extensions::prepare(command, &mut input, scene, selected, root)?;
         input["timeline"] = timeline.map_err(|e| e.to_string())?;
         input["next_track_id"] = json!(crate::cli::next_track_id(scene).ok());
         let mut reply = run(plugin, command, &input)?;
@@ -369,6 +505,18 @@ pub(crate) fn execute(
             .chars()
             .take(2000)
             .collect::<String>();
+        if matches!(command.kind.as_str(), "analyzer" | "exporter" | "job") {
+            return extensions::report(command, reply, message, &dir).map(|message| (false, message));
+        }
+        if command.kind == "character" && let Some(character) = reply.get("character") {
+            let character = character.as_str().filter(|name| label(name)).ok_or("Invalid character")?;
+            if reply.get("steps").is_some() || selected.is_empty() { return Err("Select portrait clips and return only character".into()); }
+            scene.execute(document::EditCommand::ReplaceItemFields {
+                changes: selected.iter().map(|&id| (id, document::ItemReplacement::PortraitCharacter(character.to_owned()))).collect(),
+            })?;
+            project.validate()?;
+            return Ok((true, message));
+        }
         if reply.get("steps").is_none() && !message.is_empty() {
             return Ok((false, message));
         }
@@ -378,7 +526,10 @@ pub(crate) fn execute(
             .ok_or("プラグインの応答に steps 配列がありません。")?;
         for step in &mut *steps {
             let name = step["name"].as_str().ok_or("編集コマンド名がありません。")?;
-            if !files
+            if !extensions::accepts_step(&command.kind, name, &step["arguments"], selected) {
+                return Err(format!("{} から許可されていない操作: {name}", command.kind));
+            }
+            if command.kind != "external"
                 && !matches!(
                     name,
                     "svvm_add_text"
@@ -490,6 +641,37 @@ max=1
             assert_eq!(project.additional_scenes[0].tracks[0].clips[0].name, "テスト字幕");
         }
         fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn accepts_existing_v1_manifest_and_rejects_unknown_platforms() {
+        assert_eq!(parse_manifest(MANIFEST).unwrap().plugin.api_version, 1);
+        let v2 = MANIFEST.replace("api_version=1", "api_version=2")
+            .replace("api_version=2", r#"api_version=2
+capabilities=["shader.effect"]
+permissions=["shader"]"#);
+        assert!(parse_manifest(&v2).is_ok());
+        assert!(parse_manifest(&v2.replace("shader.effect", "host.exec")).is_err());
+        assert!(parse_manifest(&v2.replace(r#"permissions=["shader"]"#, r#"permissions=["filesystem"]"#)).is_err());
+    }
+
+    #[test]
+    fn validates_sdk_v2_declarations_and_permissions() {
+        let v2 = MANIFEST.replace("api_version=1", "api_version=2")
+            .replace("api_version=2", r#"api_version=2
+capabilities=["shader.effect"]
+permissions=["shader"]
+platforms=["linux","macos"]"#);
+        assert!(parse_manifest(&v2).is_ok());
+        for invalid in [
+            v2.replace("shader.effect", "filesystem"),
+            v2.replace(r#"permissions=["shader"]"#, "permissions=[]"),
+            v2.replace(r#"platforms=["linux","macos"]"#, r#"platforms=["windows"]"#),
+            v2.replace("api_version=2", r#"api_version=2
+dependencies=["org.example.test"]"#),
+        ] {
+            assert!(parse_manifest(&invalid).is_err());
+        }
     }
 
     #[test]

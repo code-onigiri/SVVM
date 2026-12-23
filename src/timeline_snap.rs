@@ -12,7 +12,8 @@ pub(super) fn moving_edges<'a>(project: &'a Project, ids: &'a std::collections::
 pub(super) fn legal_layer_delta(project: &Project, ids: &std::collections::BTreeSet<u64>, requested: isize, shift: i128) -> isize {
     let clips: Vec<_> = project.tracks.iter().enumerate().flat_map(|(index, track)| {
         track.clips.iter().filter(|clip| ids.contains(&clip.id)).map(move |clip| {
-            let start = (i128::from(clip.start_frame) + shift) as u64;
+            let start = i128::from(clip.start_frame).saturating_add(shift)
+                .clamp(0, i128::from(u64::MAX)) as u64;
             (index, start, start.saturating_add(clip.duration_frames))
         })
     }).collect();
@@ -210,6 +211,17 @@ impl Targets {
 #[cfg(test)]
 mod tests {
     use super::Targets;
+
+    #[test]
+    fn negative_frame_shift_saturates_before_u64_conversion() {
+        use crate::document::{clip, ClipKind, Project, Track};
+        let mut project = Project::sample();
+        project.tracks = vec![Track::empty_layer(1), Track::empty_layer(2)];
+        project.tracks[0].clips.push(clip(1, "moving", 5, 2, ClipKind::Video));
+        project.tracks[1].clips.push(clip(2, "blocking", 0, 2, ClipKind::Video));
+        assert_eq!(super::legal_layer_delta(&project, &[1].into(), 1, -10), 0);
+        assert_eq!(super::legal_layer_delta(&project, &[1].into(), 1, i128::MIN), 0);
+    }
 
     #[test]
     fn blocked_group_move_stays_at_original_layers() {

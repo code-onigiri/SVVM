@@ -111,6 +111,93 @@ pub(crate) fn extensions(project: &Project, added: &[crate::document::Track]) ->
     durations
 }
 
+pub(super) fn speech_bounce(project: &Project, base: &Clip) -> Result<crate::document::EditCommand, String> {
+    use crate::document::{EditCommand, TransformProperty};
+    let portrait = base.portrait.as_ref().ok_or("立ち絵を選択してください")?;
+    if base.preview_locked || base.manual_pose || !base.position_y_keyframes.is_empty() || base.is_expression() {
+        return Err("既存の演出は上書きできません".into());
+    }
+    let end = base.start_frame + base.duration_frames;
+    let span = (u64::from(project.frame_rate_num) / (4 * u64::from(project.frame_rate_den))).max(2);
+    let mut lines = project.tracks.iter().filter(|t| t.visible && !t.muted).flat_map(|t| &t.clips)
+        .filter(|c| !c.hidden && c.start_frame >= base.start_frame && c.start_frame < end
+            && c.voice.as_ref().is_some_and(|v| v.character == portrait.character))
+        .map(|c| (c.start_frame, (c.start_frame + c.duration_frames).min(end) - 1)).collect::<Vec<_>>();
+    lines.sort_unstable();
+    let mut commands = Vec::new();
+    let mut free = base.start_frame;
+    for (start, last) in lines {
+        let stop = (start + span).min(last);
+        if start < free || stop - start < 2 { continue; }
+        free = stop + 1;
+        let y = base.position_y;
+        for (frame, value) in [(start, y), (start + (stop-start)/2, y - project.height as f32 * 0.02), (stop, y)] {
+            commands.push(EditCommand::SetKeyframe { clip_id: base.id, property: TransformProperty::PositionY, frame, value: Some(value) });
+        }
+    }
+    if commands.is_empty() { return Err("立ち絵の区間に同じ話者の発話がありません".into()); }
+    Ok(EditCommand::Batch(commands))
+}
+
+pub(super) fn breathing(project: &Project, base: &Clip) -> Result<crate::document::EditCommand, String> {
+    use crate::document::{EditCommand, TransformProperty};
+    if base.portrait.is_none() { return Err("立ち絵を選択してください".into()); }
+    if base.preview_locked || base.manual_pose || !base.scale_keyframes.is_empty() || base.is_expression() {
+        return Err("既存の演出は上書きできません".into());
+    }
+    if base.duration_frames == 0 { return Err("立ち絵の長さがありません".into()); }
+    let half_wave = (u64::from(project.frame_rate_num) * 3 / (u64::from(project.frame_rate_den) * 2)).max(1);
+    let last = base.start_frame + base.duration_frames - 1;
+    let mut commands = Vec::new();
+    let mut frame = base.start_frame;
+    while frame <= last {
+        let phase = (frame - base.start_frame) / half_wave;
+        let value = base.scale + if phase % 2 == 1 { base.scale.abs() * 0.01 } else { 0.0 };
+        commands.push(EditCommand::SetKeyframe { clip_id: base.id, property: TransformProperty::Scale, frame, value: Some(value) });
+        frame = frame.saturating_add(half_wave);
+        if frame == u64::MAX { break; }
+    }
+    if commands.last().is_some_and(|command| matches!(command, EditCommand::SetKeyframe { frame, .. } if *frame != last)) {
+        commands.push(EditCommand::SetKeyframe { clip_id: base.id, property: TransformProperty::Scale, frame: last,
+            value: Some(base.scale + if ((last - base.start_frame) / half_wave) % 2 == 1 { base.scale.abs() * 0.01 } else { 0.0 }) });
+    }
+    Ok(EditCommand::Batch(commands))
+}
+
+pub(super) fn gaze(project: &Project, base: &Clip) -> Result<crate::document::EditCommand, String> {
+    use crate::document::{EditCommand, TransformProperty};
+    let portrait = base.portrait.as_ref().ok_or("立ち絵を選択してください")?;
+    if base.preview_locked || base.manual_pose || !base.position_x_keyframes.is_empty() || base.is_expression() {
+        return Err("既存の演出は上書きできません".into());
+    }
+    let end = base.start_frame.saturating_add(base.duration_frames);
+    let mut lines = project.tracks.iter().filter(|t| t.visible && !t.muted).flat_map(|t| &t.clips)
+        .filter(|c| !c.hidden && c.start_frame < end && c.start_frame.saturating_add(c.duration_frames) > base.start_frame)
+        .filter_map(|c| c.voice.as_ref().filter(|v| v.character != portrait.character)
+            .map(|voice| (c.start_frame.max(base.start_frame), c.start_frame.saturating_add(c.duration_frames).min(end), voice.character.as_str())))
+        .collect::<Vec<_>>();
+    if lines.is_empty() { return Err("相手の話者が見つかりません".into()); }
+    lines.sort_unstable_by_key(|line| line.0);
+    let other_portraits = project.tracks.iter().filter(|t| t.visible && !t.muted).flat_map(|t| &t.clips)
+        .filter(|c| !c.hidden && c.portrait.as_ref().is_some_and(|p| p.role == PortraitRole::Base && p.character != portrait.character))
+        .collect::<Vec<_>>();
+    let mut commands = Vec::new();
+    for (start, end, character) in lines {
+        if start >= end { continue; }
+        let target_x = other_portraits.iter().find(|c| c.portrait.as_ref().is_some_and(|p| p.character == character
+            && c.start_frame < end && c.start_frame.saturating_add(c.duration_frames) > start))
+            .map_or(0.0, |c| c.position_x);
+        let delta = target_x - base.position_x;
+        let lean = delta.signum() * 3.0;
+        let last = end - 1;
+        for (frame, value) in [(start, base.position_x), (start + (last - start) / 2, base.position_x + lean), (last, base.position_x)] {
+            commands.push(EditCommand::SetKeyframe { clip_id: base.id, property: TransformProperty::PositionX, frame, value: Some(value) });
+        }
+    }
+    if commands.is_empty() { return Err("相手の発話区間がありません".into()); }
+    Ok(EditCommand::Batch(commands))
+}
+
 fn base_material(clip: &Clip) -> Option<(&str, &Path)> {
     let portrait = clip.portrait.as_ref()?;
     let path = Path::new(clip.source.as_deref()?);
@@ -484,6 +571,35 @@ mod tests {
     use crate::document::{ClipKind, Keyframe, PortraitClip, Track, TrackKind, clip};
 
     #[test]
+    fn idle_breathing_and_gaze_preserve_existing_keys_and_use_speaker_intervals() {
+        use crate::document::{PortraitRole, VoiceLine};
+        let mut project = Project::sample();
+        project.frame_rate_num = 30;
+        project.frame_rate_den = 1;
+        let mut base = clip(1, "base", 20, 900, ClipKind::Image);
+        base.portrait = Some(PortraitClip { character: "A".into(), role: PortraitRole::Base, hide_when_no_speech: false });
+        let breath = breathing(&project, &base).unwrap();
+        assert!(matches!(&breath, crate::document::EditCommand::Batch(keys)
+            if keys.iter().all(|command| matches!(command, crate::document::EditCommand::SetKeyframe { frame, property: crate::document::TransformProperty::Scale, .. } if *frame < 920))
+                && keys.len() > 8));
+        let mut voice = clip(2, "other", 40, 10, ClipKind::Audio);
+        voice.voice = Some(VoiceLine { source: Default::default(), pronounce: None, character: "B".into(),
+            text: "hi".into(), spoken_text: "hi".into(), speaker: 1, custom_style: false,
+            custom_reading: false, timed_duration: None, custom_tuning: Default::default(), tuning: None });
+        project.tracks[0].clips.push(voice);
+        let movement = gaze(&project, &base).unwrap();
+        assert!(matches!(&movement, crate::document::EditCommand::Batch(keys)
+            if keys.len() == 3 && keys.iter().all(|command| matches!(command,
+                crate::document::EditCommand::SetKeyframe { property: crate::document::TransformProperty::PositionX, frame, .. } if (40..50).contains(frame)))));
+        base.manual_pose = true;
+        assert!(breathing(&project, &base).is_err());
+        assert!(gaze(&project, &base).is_err());
+        base.manual_pose = false;
+        base.position_x_keyframes.push(Keyframe { frame: 21, value: 2.0, interpolation: Default::default() });
+        assert!(gaze(&project, &base).is_err());
+    }
+
+    #[test]
     fn continuous_track_bridges_silence_without_duplicating_or_replacing_dialogues() {
         let dir = crate::export::TemporaryAssets::create(&std::env::temp_dir().join("continuous.png")).unwrap();
         std::fs::write(dir.0.join("closed.png"), []).unwrap();
@@ -512,6 +628,16 @@ mod tests {
         let mut incoming = std::mem::take(&mut empty.tracks);
         add_continuous(&empty, &mut incoming).unwrap();
         assert_eq!(incoming.len(), 5);
+        let mut animated = project.clone();
+        animated.tracks = incoming.clone();
+        let command = speech_bounce(&animated, &animated.tracks[3].clips[0]).unwrap();
+        let mut history = crate::document::History::default();
+        history.execute(&mut animated, command).unwrap();
+        let base = &animated.tracks[3].clips[0];
+        assert_eq!(base.position_y_keyframes.len(), 6);
+        assert!(speech_bounce(&animated, base).is_err());
+        history.undo(&mut animated).unwrap();
+        assert!(animated.tracks[3].clips[0].position_y_keyframes.is_empty());
         let mut auto_history = crate::document::History::default();
         crate::dialogue::place_tracks(&mut empty, &mut auto_history, incoming, false, 0).unwrap();
         let rendered = resolve(&empty).unwrap();
@@ -751,6 +877,7 @@ mod tests {
         });
         project.tracks = vec![
             Track {
+                audio: Default::default(),
                 id: 1,
                 name: "portrait".into(),
                 kind: TrackKind::Video,
@@ -761,6 +888,7 @@ mod tests {
                 clips: vec![base],
             },
             Track {
+                audio: Default::default(),
                 id: 2,
                 name: "face".into(),
                 kind: TrackKind::Video,
@@ -845,6 +973,7 @@ mod tests {
         });
         project.tracks = vec![
             Track {
+                audio: Default::default(),
                 id: 1,
                 name: "portrait".into(),
                 kind: TrackKind::Video,
@@ -855,6 +984,7 @@ mod tests {
                 clips: vec![base],
             },
             Track {
+                audio: Default::default(),
                 id: 3,
                 name: "voice".into(),
                 kind: TrackKind::Audio,
@@ -865,6 +995,7 @@ mod tests {
                 clips: vec![voice],
             },
             Track {
+                audio: Default::default(),
                 id: 2,
                 name: "face".into(),
                 kind: TrackKind::Video,
@@ -963,21 +1094,25 @@ mod tests {
         });
         project.tracks = vec![
             Track {
+                audio: Default::default(),
                 id: 1, name: "portrait".into(), kind: TrackKind::Video,
                 visible: true, muted: false, color_argb: 0, volume: 100.0,
                 clips: vec![base],
             },
             Track {
+                audio: Default::default(),
                 id: 2, name: "voice".into(), kind: TrackKind::Audio,
                 visible: true, muted: false, color_argb: 0, volume: 100.0,
                 clips: vec![voice, effect_only, normal_voice],
             },
             Track {
+                audio: Default::default(),
                 id: 3, name: "expression".into(), kind: TrackKind::Video,
                 visible: true, muted: false, color_argb: 0, volume: 100.0,
                 clips: vec![expression],
             },
             Track {
+                audio: Default::default(),
                 id: 4, name: "higher voice".into(), kind: TrackKind::Audio,
                 visible: true, muted: false, color_argb: 0, volume: 100.0,
                 clips: vec![higher_voice],
@@ -1033,6 +1168,7 @@ mod tests {
         });
         project.tracks = vec![
             Track {
+                audio: Default::default(),
                 id: 1,
                 name: "portrait".into(),
                 kind: TrackKind::Video,
@@ -1043,6 +1179,7 @@ mod tests {
                 clips: vec![base(1, 4), base(2, 10)],
             },
             Track {
+                audio: Default::default(),
                 id: 2,
                 name: "face".into(),
                 kind: TrackKind::Video,

@@ -4,7 +4,7 @@ use dynamic_aero2_for_gpui::{Palette, controls, text_input::{TextInput, TextInpu
 use gpui::{Context, Entity, FocusHandle, Focusable, IntoElement, Subscription, Window, div, prelude::*, px, rgba};
 use std::rc::Rc;
 
-const FIELDS: [&str; 10] = ["文字サイズ (8–256 px)", "文字色 (#RRGGBB / #AARRGGBB)", "縁取り色 (#RRGGBB)", "縁取り幅 (0–20 px)", "行間 (0–64 px)", "最大折り返し幅 (0=無効, px)", "フォント名 (空欄で既定)", "文字表示間隔 (ms, 0=無効)", "文字非表示間隔 (ms, 0=無効)", "文字間隔 (px)"];
+const FIELDS: [&str; 10] = ["文字サイズ (1–4096 px)", "文字色 (#RRGGBB / #AARRGGBB)", "縁取り色 (#RRGGBB)", "縁取り幅 (0–1024 px)", "行間 (px)", "最大折り返し幅 (0=無効, px)", "フォント名 (空欄で既定)", "文字表示間隔 (ms, 0=無効)", "文字非表示間隔 (ms, 0=無効)", "文字間隔 (px)"];
 
 pub(super) struct Edit {
     clip_id: u64,
@@ -28,6 +28,8 @@ pub(super) struct Edit {
     border_join: TextBorderJoin,
     pub(super) focus: FocusHandle,
     error: Option<&'static str>,
+    fit_margin: u8,
+    fit_min_size: u16,
 }
 
 impl Edit {
@@ -69,6 +71,7 @@ fn open(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
         split_by_character: style.split_by_character,
         display_direction: style.display_direction, hide_direction: style.hide_direction, bold: style.bold, italic: style.italic, underline: style.underline,
         strikethrough: style.strikethrough, shadow: style.shadow, border_join: style.border_join, original, focus: cx.focus_handle(), error: None,
+        fit_margin: 10, fit_min_size: 8,
     });
     view.editing = None;
     view.dialogue_menu_open = false;
@@ -135,14 +138,16 @@ fn parse_style(
     }
     Ok(TextStyle {
         font_family: family.into(),
-        font_size: crate::normalize_number(size).parse().map_err(|_| "文字サイズは整数で入力してください。")?,
+        font_size: crate::normalize_number(size).parse().ok().filter(|n| (1..=TextStyle::MAX_FONT_SIZE).contains(n))
+            .ok_or("文字サイズは 1–4096 の整数で入力してください。")?,
         fill: fill & 0x00ff_ffff,
         fill_alpha: (fill >> 24) as u8,
         outline: outline & 0x00ff_ffff,
         shadow: None,
         border_join: TextBorderJoin::Round,
-        outline_width: crate::normalize_number(border).parse().map_err(|_| "縁取り幅は整数で入力してください。")?,
-        line_spacing: crate::normalize_number(spacing).parse().map_err(|_| "行間は整数で入力してください。")?,
+        outline_width: crate::normalize_number(border).parse().ok().filter(|n| *n <= TextStyle::MAX_OUTLINE)
+            .ok_or("縁取り幅は 0–1024 の整数で入力してください。")?,
+        line_spacing: crate::normalize_number(spacing).parse().map_err(|_| "行間は 0–65535 の整数で入力してください。")?,
         wrap_width: crate::normalize_number(wrap_width).parse().ok().filter(|width| *width <= 100_000)
             .ok_or("最大折り返し幅は 0–100000 の整数で入力してください。")?,
         bold,
@@ -212,11 +217,12 @@ pub(super) fn property(view: &Gallery, palette: Palette, cx: &mut Context<Galler
             if !clip.is_caption() { return rows.child(super::NumberField::FontSize.row(view, clip, palette, cx)); }
             use super::Property::*;
             for (label, property, min, max, unit) in [
-                ("文字サイズ", TextSize, 8., 256., "px"), ("行の高さ", TextHeight, 100., 200., "%"),
-                ("文字間隔", TextSpacing, -20., 100., "px"), ("折り返し幅", TextWidth, 0., 1920., "px"),
+                ("文字サイズ", TextSize, 1., 256., "px"), ("行の高さ", TextHeight, 100., 200., "%"),
+                ("文字間隔", TextSpacing, -20., 100., "px"), ("折り返し幅", TextWidth, 0., view.project.width as f32, "px"),
             ] {
-                rows = rows.child(super::property_row(view, clip.id, label, property, property.value(view),
-                    min, max, unit, palette, clip.keyframes(property.model_property()), cx));
+                let value = property.value(view);
+                rows = rows.child(super::property_row(view, clip.id, label, property, value,
+                    value.min(min), value.max(max), unit, palette, clip.keyframes(property.model_property()), cx));
             }
             rows
         })
@@ -245,6 +251,26 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
             .w(px(470.)).max_w_full().max_h_full().min_h_0().flex().flex_col().border_1().border_color(palette.border).bg(palette.surface).shadow_sm()
             .child(controls::pane_header("テキストの書式設定", theme).cursor(gpui::CursorStyle::OpenHand))
             .child(div().id("style-fields").flex().flex_col().min_h_0().gap(px(6.)).p(px(12.)).text_size(px(12.)).overflow_y_scroll()
+                .child(div().flex().items_center().gap(px(6.))
+                    .child(file_button(format!("安全余白: {}%", edit.fit_margin), "caption-fit-margin", palette, cx.listener(|view, _, _, cx| {
+                        if let Some(edit) = &mut view.caption_style { edit.fit_margin = match edit.fit_margin { 5 => 10, 10 => 15, _ => 5 }; cx.notify(); }
+                    })))
+                    .child(file_button(format!("最小文字: {}px", edit.fit_min_size), "caption-fit-min-size", palette, cx.listener(|view, _, _, cx| {
+                        if let Some(edit) = &mut view.caption_style { edit.fit_min_size = match edit.fit_min_size { 8 => 12, 12 => 16, _ => 8 }; cx.notify(); }
+                    })))
+                    .child(file_button("画面内に自動調整", "caption-auto-fit", palette, cx.listener(|view, _, _, cx| {
+                        let Some((_, clip)) = selected_clip_in_project(view) else { return };
+                        let mut style = clip.text_style.clone().unwrap_or_default();
+                        let text = clip.name.clone();
+                        let (width, height) = (view.project.width, view.project.height);
+                        let Some(edit) = &mut view.caption_style else { return };
+                        let fits = crate::caption_layout::auto_fit(&mut style, &text, width, height, edit.fit_margin, edit.fit_min_size);
+                        edit.fields[0].0.update(cx, |field, cx| field.set_text(style.font_size.to_string(), cx));
+                        edit.fields[5].0.update(cx, |field, cx| field.set_text(style.wrap_width.to_string(), cx));
+                        edit.error = (!fits).then_some("最小文字サイズでも画面内に収まりません。");
+                        cx.notify();
+                    })))
+                )
                 .child(div().flex().items_center().gap(px(8.)).child(div().w(px(163.)).child("装飾"))
                     .children([(None, TextBorderJoin::Round, "縁取り"), (None, TextBorderJoin::MiterOrBevel, "角縁取り"),
                         (Some(TextShadow::Normal), TextBorderJoin::Round, "影"), (Some(TextShadow::Light), TextBorderJoin::Round, "薄い影")]
@@ -260,7 +286,7 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                     .map(|(index, (label, (field, _)))| {
                     let label = match index {
                         2 if edit.shadow.is_some() => "影の色 (#RRGGBB)",
-                        4 if edit.vertical => "列間 (0–64 px)",
+                        4 if edit.vertical => "列間 (px)",
                         5 if edit.vertical => "折り返し高さ (0=無効, px)",
                         _ => label,
                     };

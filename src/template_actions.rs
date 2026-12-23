@@ -1,6 +1,6 @@
 use crate::{clip_template::Template, clip_selection};
 use gpui::{Context, PathPromptOptions, Window};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{Gallery, schedule_autosave};
 
@@ -64,22 +64,29 @@ fn save_as<T: Send + 'static>(view: &mut Gallery, result: Result<T, String>, fil
 }
 
 pub(super) fn insert(view: &mut Gallery, _window: &mut Window, cx: &mut Context<Gallery>) {
-    open(view, Import::Clips, cx);
+    open(view, Import::Clips, None, cx);
 }
 
 pub(super) fn insert_scene(view: &mut Gallery, _window: &mut Window, cx: &mut Context<Gallery>) {
-    open(view, Import::Scene, cx);
+    open(view, Import::Scene, None, cx);
 }
 
 pub(super) fn add_effects(view: &mut Gallery, _window: &mut Window, cx: &mut Context<Gallery>) {
-    open(view, Import::Effects, cx);
+    open(view, Import::Effects, None, cx);
 }
 
 #[derive(Clone, Copy)]
 enum Import { Clips, Effects, Scene }
 enum Loaded { Clips(Template), Scene(crate::document::Project) }
 
-fn open(view: &mut Gallery, mode: Import, cx: &mut Context<Gallery>) {
+pub(super) fn insert_path(view: &mut Gallery, path: PathBuf, effects_only: bool, cx: &mut Context<Gallery>) {
+    let mode = if effects_only { Import::Effects }
+        else if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svvms")) { Import::Scene }
+        else { Import::Clips };
+    open(view, mode, Some(path), cx);
+}
+
+fn open(view: &mut Gallery, mode: Import, path: Option<PathBuf>, cx: &mut Context<Gallery>) {
     let targets = matches!(mode, Import::Effects).then(|| clip_selection::explicit_selection(view));
     let preferred = match mode {
         Import::Clips => crate::insertion_layer(view, None),
@@ -90,7 +97,7 @@ fn open(view: &mut Gallery, mode: Import, cx: &mut Context<Gallery>) {
     let scene = view.active_scene_index;
     let generation = view.autosave_generation;
     let frame = view.project.current_frame;
-    let receiver = cx.prompt_for_paths(PathPromptOptions {
+    let receiver = path.is_none().then(|| cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
         multiple: false,
@@ -99,11 +106,18 @@ fn open(view: &mut Gallery, mode: Import, cx: &mut Context<Gallery>) {
             Import::Clips => "テンプレートを挿入 (*.svvmt)",
             Import::Scene => "シーンテンプレートを挿入 (*.svvms)",
         }.into()),
-    });
+    }));
     cx.spawn(async move |this, cx| {
-        let result = match receiver.await {
-            Ok(Ok(Some(mut paths))) => {
-                let Some(path) = paths.pop() else { return };
+        let selected = match receiver {
+            None => Ok(path),
+            Some(receiver) => match receiver.await {
+                Ok(Ok(paths)) => Ok(paths.and_then(|mut paths| paths.pop())),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        let result = match selected {
+            Ok(Some(path)) => {
                 cx.background_executor().spawn(async move {
                     match mode {
                         Import::Effects => Template::read(&path).map(Loaded::Clips),
@@ -112,9 +126,8 @@ fn open(view: &mut Gallery, mode: Import, cx: &mut Context<Gallery>) {
                     }
                 }).await
             }
-            Ok(Ok(None)) => return,
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(error) => Err(error.to_string()),
+            Ok(None) => return,
+            Err(error) => Err(error),
         };
         let _ = this.update(cx, |view, cx| {
             if view.project_key != key || view.active_scene_index != scene || view.autosave_generation != generation {

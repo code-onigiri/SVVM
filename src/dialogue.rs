@@ -52,12 +52,24 @@ pub(super) fn toggle_seek(view: &mut Gallery, cx: &mut Context<Gallery>) {
     cx.notify();
 }
 
-pub(super) fn editor_dialogue_bar(view: &Gallery, palette: Palette, cx: &mut Context<Gallery>) -> impl IntoElement {
+pub(super) fn speaker_menu(view: &Gallery, height: f32, palette: Palette, cx: &Context<Gallery>) -> impl IntoElement {
     let theme = palette.theme();
-    let label = selected_voice(view).map_or_else(|| "話者を設定".into(), |(name, _)| name.clone());
-    let menu = view.dialogue_menu_open.then(|| {
-        controls::combo_box_popup(theme).id("dialogue-voice-menu").absolute().bottom(px(29.)).left_0().w(px(195.))
-            .p(px(2.)).max_h(px(200.)).overflow_y_scroll()
+    let rect = view.panel_bounds[EditorPane::Dialogue as usize];
+    let detached = view.detached[EditorPane::Dialogue as usize].is_some();
+    let top = rect.y + if detached { 26. } else { 44. } + if !detached && view.tool_titles_visible { dock::HEADER } else { 0. };
+    let below = top + 27.;
+    let above = top > height - below;
+    let dismiss = cx.listener(|view, _, _, cx| {
+        view.dialogue_menu_open = false;
+        cx.stop_propagation();
+        cx.notify();
+    });
+    div().absolute().inset_0()
+        .child(div().absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, dismiss))
+        .child(gpui::anchored().position(gpui::point(px(rect.x + 4.), px(if above { top } else { below })))
+            .anchor(if above { gpui::Corner::BottomLeft } else { gpui::Corner::TopLeft }).snap_to_window()
+            .child(controls::combo_box_popup(theme).id("dialogue-voice-menu").w(px(195.))
+            .p(px(2.)).max_h(px((if above { top } else { height - below }).clamp(25., 240.))).overflow_y_scroll()
             .children(view.project.voice_characters.iter().enumerate().map(|(index, (name, profile))| {
                 let name = name.clone();
                 let checked = selected_voice(view).is_some_and(|(selected, _)| selected == &name);
@@ -71,8 +83,14 @@ pub(super) fn editor_dialogue_bar(view: &Gallery, palette: Palette, cx: &mut Con
                 controls::combo_box_option(("dialogue-voice", index), label, checked, theme)
                     .on_click(button_click_handler(choose.clone()))
                     .on_key_down(button_key_handler(choose))
-            }))
-    });
+            }))))
+}
+
+pub(super) fn editor_dialogue_bar(view: &Gallery, palette: Palette, cx: &mut Context<Gallery>) -> impl IntoElement {
+    let theme = palette.theme();
+    let label = selected_voice(view).map_or_else(|| "話者を設定".into(), |(name, _)| name.clone());
+    let rect = view.panel_bounds[EditorPane::Dialogue as usize];
+    let stacked = rect.w < 640. && rect.h >= 76.;
     let toggle: Rc<ButtonAction> = Rc::new(cx.listener(|this, _, window, cx| {
         if this.project.voice_characters.is_empty() {
             character_editor::open(this, window, cx);
@@ -81,12 +99,18 @@ pub(super) fn editor_dialogue_bar(view: &Gallery, palette: Palette, cx: &mut Con
         }
         cx.notify();
     }));
-    controls::toolbar(theme).relative().h(px(28.)).flex_shrink_0().px(px(3.)).gap(px(3.))
-        .child(controls::combo_box_trigger("dialogue-speaker", label, theme, view.dialogue_menu_open)
-            .w(px(144.)).min_w(px(144.)).h(px(22.)).text_size(px(11.))
-            .on_click(button_click_handler(toggle.clone()))
-            .on_key_down(button_key_handler(toggle)))
-        .child(div().flex_1().min_w_0().h(px(22.)).child(view.dialogue_input.clone()))
+    let speaker_width = (rect.w * 0.35).clamp(76., 144.);
+    controls::toolbar(theme).id("dialogue-bar").flex_1().min_h_0().min_w_0().p(px(3.)).gap(px(3.))
+        .when(stacked, |bar| bar.flex_col())
+        .overflow_x_scroll()
+        .child(div().flex().gap(px(3.)).flex_1().min_h_0().min_w(px(speaker_width + 96.))
+            .when(stacked, |d| d.w_full()).when(!stacked, |d| d.h_full())
+            .child(controls::combo_box_trigger("dialogue-speaker", label, theme, view.dialogue_menu_open)
+                .w(px(speaker_width)).flex_none().h(px(22.)).text_size(px(11.))
+                .on_click(button_click_handler(toggle.clone()))
+                .on_key_down(button_key_handler(toggle)))
+            .child(div().flex_1().min_w_0().h_full().child(view.dialogue_input.clone())))
+        .child(div().flex().flex_none().items_center().gap(px(3.)).when(stacked, |row| row.w_full())
         .child(div().w(px(118.)).flex_shrink_0().h(px(22.)).flex().text_size(px(11.))
             .child(inspector_toggle_cell("auto-portrait", "立ち絵を連結", view.auto_portrait, 66., palette,
                 Rc::new(cx.listener(|view, _, _, cx| {
@@ -100,7 +124,7 @@ pub(super) fn editor_dialogue_bar(view: &Gallery, palette: Palette, cx: &mut Con
         .child(action_button_sized(if view.dialogue_busy { "処理中…" }
             else if view.seek_after_voice { "追加してシーク" } else { "追加" },
             "dialogue-add".into(), palette, 116., cx.listener(|this, _, _, cx| add_dialogue(this, cx))))
-        .children(menu)
+        )
 }
 
 pub(super) fn generated_voice_directory(project_path: &Path) -> std::path::PathBuf {

@@ -27,6 +27,23 @@ impl Asset {
         })
     }
 
+    // Reference IDs survive renames and relinking. A shared file may have several IDs.
+    fn references(&self) -> impl Iterator<Item = (usize, u64, &'static str)> + '_ {
+        self.refs.iter().map(|&(scene, target, _, _)| {
+            let (clip, role) = match target {
+                MediaTarget::Clip(id) => (id, "source"),
+                MediaTarget::VoiceFace(id) => (id, "face"),
+                MediaTarget::TransitionRule(id) => (id, "transition"),
+            };
+            (scene, clip, role)
+        })
+    }
+
+    fn id(&self) -> String {
+        let (scene, clip, role) = self.references().min().expect("asset has at least one reference");
+        format!("{scene}:{clip}:{role}")
+    }
+
     pub fn count(&self) -> usize {
         self.refs.len()
     }
@@ -107,6 +124,23 @@ pub fn assets(project: &Project) -> Vec<Asset> {
     assets
 }
 
+pub(crate) fn usage(project: &Project) -> Vec<serde_json::Value> {
+    assets(project).into_iter().map(|asset| {
+        let references: Vec<_> = asset.references().map(|(scene, clip, role)| {
+            serde_json::json!({"scene":scene, "clip":clip, "role":role})
+        }).collect();
+        serde_json::json!({"id":asset.id(), "path":asset.path, "references":references})
+    }).collect()
+}
+
+pub(crate) fn replace_id(project: &mut Project, id: &str, new: &Path) -> Result<usize, String> {
+    let asset = assets(project).into_iter().find(|asset| asset.id() == id)
+        .ok_or_else(|| format!("No asset with ID {id}"))?;
+    let changes = asset.prepare(new)?;
+    project.execute(EditCommand::ReplaceMediaSources { changes })?;
+    Ok(asset.count())
+}
+
 /// Rebind every non-text clip whose stored source exactly matches `old`.
 pub fn replace(project: &mut Project, old: &Path, new: &Path) -> Result<usize, String> {
     let old = old
@@ -134,12 +168,13 @@ mod tests {
 
     fn project() -> Project {
         let track = |id, source| Track {
+            audio: Default::default(),
             id, name: String::new(), kind: TrackKind::Video, visible: true, muted: false,
             color_argb: crate::document::DEFAULT_TRACK_COLOR, volume: 100.0,
             clips: vec![clip(id, source)],
         };
         Project {
-            schema_version: 1, title: String::new(), width: 1, height: 1,
+            schema_version: 1, title: String::new(), width: 1, height: 1, camera: None,
             frame_rate_num: 30, frame_rate_den: 1, scale: 100.0, position_x: 0.0, position_y: 0.0,
             audio_sample_rate: crate::document::DEFAULT_AUDIO_SAMPLE_RATE,
             rotation: 0.0,
@@ -149,7 +184,7 @@ mod tests {
             selected_timeline_index: 0, layout_xml: None, tool_states: None, characters: None,
             collapsed_groups: Vec::new(),
             additional_scenes: vec![Project {
-                schema_version: 1, title: String::new(), width: 1, height: 1,
+                schema_version: 1, title: String::new(), width: 1, height: 1, camera: None,
                 frame_rate_num: 30, frame_rate_den: 1, scale: 100.0, position_x: 0.0, position_y: 0.0,
                 audio_sample_rate: crate::document::DEFAULT_AUDIO_SAMPLE_RATE,
                 rotation: 0.0,
@@ -172,6 +207,19 @@ mod tests {
         assert_eq!(assets[1].path, "other");
         assert_eq!(assets[1].count(), 1);
         assert_eq!(assets[0].slots().collect::<Vec<_>>(), vec![0, 1]);
+    }
+
+    #[test]
+    fn reference_identity_survives_renaming_and_groups_scene_uses() {
+        let mut project = project();
+        let before = usage(&project);
+        assert_eq!(before[0]["references"][1]["clip"], 2);
+        project.tracks[0].clips[0].source = Some("renamed".into());
+        project.additional_scenes[0].tracks[0].clips[0].source = Some("renamed".into());
+        let after = usage(&project);
+        assert_eq!(before[0]["id"], after[0]["id"]);
+        assert_ne!(after[0]["id"], after[1]["id"]);
+        assert!(replace_id(&mut project, "missing", Path::new("no-file")).is_err());
     }
 
     #[test]

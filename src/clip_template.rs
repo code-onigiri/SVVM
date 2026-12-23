@@ -5,6 +5,8 @@ use std::{collections::{BTreeMap, BTreeSet, btree_map::Entry}, path::Path};
 pub struct Template(Project);
 
 impl Template {
+    pub(super) fn project(&self) -> &Project { &self.0 }
+
     pub fn capture(project: &Project, selection: &BTreeSet<u64>) -> Result<Self, String> {
         if selection.is_empty() {
             return Err("Select at least one clip".into());
@@ -23,6 +25,7 @@ impl Template {
             }
             found += clips.len();
             tracks.push(Track { id: track.id, name: track.name.clone(), kind: track.kind,
+                audio: track.audio.clone(),
                 visible: track.visible, muted: track.muted, color_argb: track.color_argb, volume: track.volume, clips });
         }
         if found != selection.len() {
@@ -32,6 +35,7 @@ impl Template {
         tracks.drain(..first);
         let fragment = Project {
             schema_version: project.schema_version,
+            camera: None,
             title: "Clip template".into(),
             width: project.width,
             height: project.height,

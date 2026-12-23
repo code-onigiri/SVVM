@@ -2,6 +2,7 @@
 /// independent of the composited video and starts fully opaque (no clipping).
 pub(super) struct Mask<'a> {
     previous: Option<String>,
+    pub(super) references: std::collections::HashMap<usize, (usize, i64, bool)>,
     width: u32,
     height: u32,
     fps: &'a str,
@@ -10,7 +11,7 @@ pub(super) struct Mask<'a> {
 
 impl<'a> Mask<'a> {
     pub(super) fn new(width: u32, height: u32, fps: &'a str, duration: f64) -> Self {
-        Self { previous: None, width, height, fps, duration }
+        Self { previous: None, width, height, fps, duration, references: Default::default() }
     }
 
     /// Input `plane` covers the entire canvas at the output frame rate, with
@@ -25,6 +26,21 @@ impl<'a> Mask<'a> {
         interval: Option<(u64, u64)>,
         track_for_later: bool,
     ) -> String {
+        let plane = if let Some((stream, offset, invert)) = self.references.remove(&index) {
+            let shift = match offset.cmp(&0) {
+                std::cmp::Ordering::Less => format!(",tpad=start={}:color=black@0", -offset),
+                std::cmp::Ordering::Greater => format!(",trim=start_frame={offset}"),
+                _ => String::new(),
+            };
+            let negate = if invert { ",negate" } else { "" };
+            // Matroska timestamps are rounded to milliseconds. Rebuild the exact
+            // project clock before framesync chooses the previous alpha sample.
+            filters.push(format!("[{stream}:v]format=rgba,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=black@0{shift},settb=1/({}),setpts=N,alphaextract{negate}[ref{index}];\
+                [{plane}]split[refink{index}][reftap{index}];[reftap{index}]format=rgba,alphaextract[refa{index}];\
+                [refa{index}][ref{index}]blend=all_mode=multiply[refproduct{index}];\
+                [refink{index}][refproduct{index}]alphamerge[refout{index}]", self.width, self.height, self.fps));
+            format!("refout{index}")
+        } else { plane };
         if clipping {
             let Some(previous) = self.previous.take() else { return plane };
             let coverage = if track_for_later {

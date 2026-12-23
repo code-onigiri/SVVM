@@ -15,6 +15,7 @@ const MAX_PLUGIN_BYTES: usize = 64 * 1024 * 1024;
 // Keep SDK examples usable offline; updated versions still come from the catalog.
 const EXAMPLES: &[&[u8]] = &[
     include_bytes!("../../plugins/dist/org.svvm.quickstart.svvmp"),
+    include_bytes!("../../plugins/dist/org.svvm.studio.svvmp"),
     include_bytes!("../../plugins/dist/org.svvm.wasm-title.svvmp"),
     include_bytes!("../../plugins/dist/org.svvm.glow.svvmp"),
     include_bytes!("../../plugins/dist/org.svvm.lua-captions.svvmp"),
@@ -30,12 +31,52 @@ pub(crate) struct Entry {
     pub name: String,
     pub version: String,
     pub description: String,
+    #[serde(default)]
+    pub category: String,
     pub url: String,
     pub sha256: String,
     #[serde(skip)]
     source_dir: Option<PathBuf>,
 }
 
+
+pub(crate) fn is_newer(candidate: &str, installed: &str) -> bool {
+    fn parse(value: &str) -> Option<(Vec<u64>, Option<&str>)> {
+        let (core, prerelease) = value.split_once('-').map_or((value, None), |(a, b)| (a, Some(b)));
+        let parts = core.split('.').map(str::parse).collect::<Result<Vec<_>, _>>().ok()?;
+        (!parts.is_empty()).then_some((parts, prerelease))
+    }
+    let (Some((mut new, new_pre)), Some((mut old, old_pre))) = (parse(candidate), parse(installed)) else {
+        return false;
+    };
+    let width = new.len().max(old.len());
+    new.resize(width, 0);
+    old.resize(width, 0);
+    if new != old {
+        return new > old;
+    }
+    match (new_pre, old_pre) {
+        (None, Some(_)) => true,
+        (Some(new), Some(old)) => prerelease_cmp(new, old).is_gt(),
+        _ => false,
+    }
+}
+
+fn prerelease_cmp(new: &str, old: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    for (new, old) in new.split('.').zip(old.split('.')) {
+        let ordering = match (new.parse::<u64>(), old.parse::<u64>()) {
+            (Ok(new), Ok(old)) => new.cmp(&old),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => new.cmp(old),
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    new.split('.').count().cmp(&old.split('.').count())
+}
 pub(crate) fn load() -> Result<Vec<Entry>, String> {
     let override_value = std::env::var("SVVM_PLUGIN_CATALOG").ok();
     let (bytes, local_dir) = match override_value.as_deref() {
@@ -59,6 +100,17 @@ pub(crate) fn load() -> Result<Vec<Entry>, String> {
         serde_json::from_slice(&bytes).map_err(|e| format!("無効なプラグインカタログ: {e}"))?;
     for entry in &mut entries {
         entry.source_dir.clone_from(&local_dir);
+        if entry.category.is_empty() {
+            entry.category = match entry.id.as_str() {
+                "org.svvm.espeak" => "音声合成",
+                "org.svvm.glow" => "映像効果",
+                "org.svvm.waves" => "映像素材",
+                "org.svvm.quickstart" | "org.svvm.lua-captions" | "org.svvm.wasm-title" => "編集",
+                "org.svvm.wavgain" => "音声処理",
+                _ => "その他",
+            }
+            .into();
+        }
     }
     Ok(entries)
 }
@@ -186,6 +238,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn version_comparison_only_marks_forward_releases() {
+        assert!(is_newer("1.2.0", "1.1.9"));
+        assert!(is_newer("1.2", "1.2.0-rc.1"));
+        assert!(is_newer("1.0.0-rc.2", "1.0.0-rc.1"));
+        assert!(!is_newer("1.0.0", "1.0.0"));
+        assert!(!is_newer("v2.0.0", "1.0.0"));
+        assert!(!is_newer("1.0.0-rc.1", "1.0.0-rc.2"));
+        assert!(is_newer("1.0.0-rc.10", "1.0.0-rc.2"));
+        assert!(is_newer("1.0.0-beta.1", "1.0.0-alpha.1"));
     }
 
     #[test]

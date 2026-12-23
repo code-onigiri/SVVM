@@ -142,6 +142,7 @@ struct AncestorAudioEffects<'a> {
     loop_seek: f64,
     scene: &'a Project,
     track_volume: f64,
+    track_audio: crate::document::TrackAudio,
 }
 
 struct AudioInput<'a> {
@@ -154,6 +155,9 @@ struct AudioInput<'a> {
     clip_duration: f64,
     clip: &'a Clip,
     track_volume: f64,
+    track_audio: crate::document::TrackAudio,
+    track_id: u64,
+    scene_index: usize,
     ancestor_effects: Option<Arc<Vec<AncestorAudioEffects<'a>>>>,
     scene: &'a Project,
 }
@@ -224,6 +228,25 @@ pub(crate) fn append_clip_sound(chain: &mut String, clip: &Clip, scene: &Project
     chain.push_str("':c=same");
 }
 
+pub(crate) fn append_track_audio(chain: &mut String, audio: crate::document::TrackAudio) {
+    for (hz, db, filter) in [(100., audio.bass_db, "lowshelf"), (1000., audio.mid_db, "equalizer"), (10_000., audio.treble_db, "highshelf")] {
+        if db != 0. {
+            let kind = if filter == "equalizer" { "t=q:w=1" } else { "t=s:w=0.7" };
+            write!(chain, ",{filter}=f={hz}:{kind}:g={db}:r=f64").unwrap();
+        }
+    }
+    if audio.compressor_ratio > 1. {
+        let threshold = 10.0_f64.powf(f64::from(audio.compressor_threshold_db) / 20.0);
+        write!(chain, ",acompressor=threshold={threshold}:ratio={}:attack=20:release=250:makeup=1",
+            audio.compressor_ratio).unwrap();
+    }
+}
+fn append_track_duck(filters: &mut Vec<String>, target: &str, source: &str, output: &str, duration: f64, amount_db: f32) {
+    let padded = format!("{output}_detector");
+    let ratio = 1. + f64::from(amount_db) / 3.;
+    filters.push(format!("[{source}]apad=pad_dur={duration:.9},atrim=duration={duration:.9}[{padded}]"));
+    filters.push(format!("[{target}][{padded}]sidechaincompress=threshold=0.01:ratio={ratio}:attack=15:release=250:makeup=1[{output}]"));
+}
 pub(crate) fn append_loop_seek(chain: &mut String, seek: f64, sample_rate: u32) {
     // Input-side -ss can discard the beginning of later WAV repeats.
     // ponytail: decode to the first offset; use separate first-pass input if long offsets are slow.
@@ -628,6 +651,7 @@ fn mix(
             command.args(["-i", input.source]);
         }
         let mut labels = Vec::new();
+        let mut track_members = std::collections::BTreeMap::<(usize, u64), (crate::document::TrackAudio, Vec<String>)>::new();
         let mut buses = std::collections::BTreeMap::new();
         let mut filters = Vec::with_capacity(inputs.len() + 1);
         for (index, input) in inputs.iter().enumerate() {
@@ -654,11 +678,11 @@ fn mix(
                     parent = Some(ancestor.bus);
                 }
             }
-            let target = match parent {
-                Some(id) => &mut buses.get_mut(&id).unwrap().2,
-                None => &mut labels,
-            };
-            target.push(format!("[a{index}]"));
+            if let Some(id) = parent {
+                buses.get_mut(&id).unwrap().2.push(format!("[a{index}]"));
+            } else {
+                track_members.entry((input.scene_index, input.track_id)).or_insert_with(|| (input.track_audio, Vec::new())).1.push(format!("[a{index}]"));
+            }
             if input.clip.effects.iter()
                 .filter_map(ClipEffect::active).any(|e|matches!(e.base(),ClipEffect::Standard(d) if d.entry.audio())) {
                 write!(chain, ",atrim=duration={:.9}", input.duration).unwrap();
@@ -698,6 +722,7 @@ fn mix(
             append_echo(&mut chain, bus.clip.echo);
             append_clip_effects(&mut chain, &bus.clip.effects, bus.duration, elapsed, stereo, bus.scene, bus.clip.start_frame)?;
             append_clip_sound(&mut chain, bus.clip, bus.scene, bus.duration, elapsed, bus.track_volume);
+            append_track_audio(&mut chain, bus.track_audio);
             write!(chain, ",atrim=duration={:.9}", bus.duration - elapsed).unwrap();
             if delay != 0 { write!(chain, ",adelay={delay}S:all=1").unwrap(); }
             filters.push(format!("{chain}[b{id}]"));
@@ -707,6 +732,36 @@ fn mix(
             };
             target.push(format!("[b{id}]"));
         }
+        let duck_targets: Vec<_> = track_members.iter().filter_map(|(&(scene, track_id), (audio, _))|
+            audio.duck_from.filter(|source| track_members.contains_key(&(scene, *source)))
+                .map(|source| ((scene, track_id), (scene, source), audio.duck_amount_db))).collect();
+        let mut source_fanout = std::collections::BTreeMap::<(usize, u64), Vec<String>>::new();
+        for (target, source, _) in &duck_targets {
+            source_fanout.entry(*source).or_default().push(format!("ducksrc{}_{}", target.0, target.1));
+        }
+        let mut track_labels = std::collections::BTreeMap::new();
+        for (key, (audio, members)) in track_members {
+            let base = format!("track{}_{}", key.0, key.1);
+            let mut chain = format!("{}amix=inputs={}:duration=longest:normalize=0", members.concat(), members.len());
+            append_track_audio(&mut chain, audio);
+            if let Some(forks) = source_fanout.get(&key) {
+                write!(chain, ",asplit={}[{base}]", forks.len() + 1).unwrap();
+                for fork in forks { write!(chain, "[{fork}]").unwrap(); }
+            } else {
+                write!(chain, "[{base}]").unwrap();
+            }
+            filters.push(chain);
+            track_labels.insert(key, base);
+        }
+        let duck_duration = seconds(range_end, root) - mix_start;
+        for (target, _source, amount) in duck_targets {
+            let source_label = format!("ducksrc{}_{}", target.0, target.1);
+            let target_label = track_labels[&target].clone();
+            let ducked = format!("ducked{}_{}", target.0, target.1);
+            append_track_duck(&mut filters, &target_label, &source_label, &ducked, duck_duration, amount);
+            track_labels.insert(target, ducked);
+        }
+        labels.extend(track_labels.values().map(|label| format!("[{label}]")));
         let skip = ((playhead - mix_start) * f64::from(MIX_RATE)).round() as u64;
         filters.push(format!(
             "{}amix=inputs={}:duration=longest:normalize=0{}{}{}[mix]",
@@ -769,7 +824,8 @@ fn collect_audio<'a>(
                     let reverse = clip.playback.percent < 0.;
                     let child = project.scene(reference).expect("validated scene reference");
                     let child_duration = seconds(timeline_end(child), child);
-                    let effects = if reverse || track.volume != 100. || clip.sound != ClipAudio::default() || clip.echo.repeats() > 0
+                    let effects = if reverse || track.volume != 100. || !crate::document::TrackAudio::is_default(&track.audio)
+                        || clip.sound != ClipAudio::default() || clip.echo.repeats() > 0
                         || !clip.volume_keyframes.is_empty() || !clip.pan_keyframes.is_empty()
                         || clip.fade.in_seconds > 0. || clip.fade.out_seconds > 0.
                         || clip.playback != ClipPlayback::default()
@@ -796,7 +852,7 @@ fn collect_audio<'a>(
                             loop_seek: if reverse && clip.playback.looped && child_duration > 0. {
                                 (source_offset + (scene_playhead - clip_start).max(0.) * clip.playback.rate()).rem_euclid(child_duration)
                             } else { 0. },
-                            scene, track_volume: track.volume,
+                            scene, track_volume: track.volume, track_audio: track.audio,
                         });
                         Some(Arc::new(effects))
                     } else {
@@ -888,7 +944,7 @@ fn collect_audio<'a>(
                     duration: end - start,
                     elapsed: start - clip_start,
                     clip_duration: seconds(clip.duration_frames, scene),
-                    clip, track_volume: track.volume,
+                    clip, track_volume: track.volume, track_audio: track.audio, track_id: track.id, scene_index,
                     ancestor_effects: inherited_effects.clone(),
                     scene,
                 });
@@ -921,6 +977,33 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
+
+    #[test]
+    fn duck_detector_is_padded_and_each_target_gets_its_own_sidechain() {
+        let mut filters = Vec::new();
+        append_track_duck(&mut filters, "target", "source1", "ducked1", 2.5, 12.);
+        append_track_duck(&mut filters, "target2", "source2", "ducked2", 2.5, 6.);
+        assert_eq!(filters.len(), 4);
+        assert!(filters[0].starts_with("[source1]apad=pad_dur=2.500000000,atrim=duration=2.500000000"));
+        assert!(filters[1].contains("[target][ducked1_detector]sidechaincompress"));
+        assert!(filters[1].contains("ratio=5"));
+        assert!(filters[3].contains("[target2][ducked2_detector]sidechaincompress"));
+    }
+
+    #[test]
+    fn track_eq_and_compression_filters_follow_settings_and_skip_defaults() {
+        let mut chain = String::from("anull");
+        append_track_audio(&mut chain, crate::document::TrackAudio::default());
+        assert_eq!(chain, "anull");
+        append_track_audio(&mut chain, crate::document::TrackAudio {
+            bass_db: 6., mid_db: -3., treble_db: 2., compressor_ratio: 4.,
+            compressor_threshold_db: -18., ..Default::default()
+        });
+        assert!(chain.contains("lowshelf=f=100"));
+        assert!(chain.contains("equalizer=f=1000"));
+        assert!(chain.contains("highshelf=f=10000"));
+        assert!(chain.contains("acompressor=threshold=") && chain.contains(":ratio=4:attack=20"));
+    }
 
     #[test]
     fn clip_fades_keep_the_minimum_gain_when_the_ramps_overlap() {
@@ -1389,7 +1472,7 @@ mod tests {
         project.frame_rate_den = 1;
         project.tracks = vec![Track {
             id: 1, name: "Audio".into(), kind: TrackKind::Audio, visible: true, muted: false,
-            volume: 100.0, color_argb: crate::document::DEFAULT_TRACK_COLOR, clips: vec![clip, later],
+            volume: 100.0, color_argb: crate::document::DEFAULT_TRACK_COLOR, audio: Default::default(), clips: vec![clip, later],
         }];
         let render = |frame| {
             mix_command(&project, 0, frame)
@@ -1480,7 +1563,7 @@ mod tests {
         project.frame_rate_den = 1;
         project.tracks = vec![Track {
             id: 1, name: "Audio".into(), kind: TrackKind::Audio, visible: true, muted: false,
-            volume: 100.0, color_argb: crate::document::DEFAULT_TRACK_COLOR, clips: vec![silence, clip],
+            volume: 100.0, color_argb: crate::document::DEFAULT_TRACK_COLOR, audio: Default::default(), clips: vec![silence, clip],
         }];
 
         for (amount, expected_channel) in [(-1.0, 0), (1.0, 1)] {
@@ -1509,7 +1592,7 @@ mod tests {
         child.frame_rate_den = 1;
         child.tracks = vec![Track {
             id: 1, name: "Audio".into(), kind: TrackKind::Audio, visible: true, muted: false,
-            volume: 100.0, color_argb: crate::document::DEFAULT_TRACK_COLOR,
+            volume: 100.0, color_argb: crate::document::DEFAULT_TRACK_COLOR, audio: Default::default(),
             clips: vec![Clip {
                 source: Some(source.to_string_lossy().into_owned()),
                 ..crate::document::clip(1, "Scene audio", 0, 10, ClipKind::Audio)
@@ -1522,7 +1605,7 @@ mod tests {
         project.frame_rate_den = 1;
         project.tracks = vec![Track {
             id: 1, name: "Scene".into(), kind: TrackKind::Video, visible: true, muted: false,
-            volume: 100.0, color_argb: crate::document::DEFAULT_TRACK_COLOR,
+            volume: 100.0, color_argb: crate::document::DEFAULT_TRACK_COLOR, audio: Default::default(),
             clips: vec![Clip {
                 source_start_frame: 13,
                 scene_ref: Some(1),
@@ -1579,8 +1662,8 @@ mod tests {
         child.frame_rate_num = 12;
         child.frame_rate_den = 1;
         child.tracks = vec![
-            Track { id: 1, name: "Audio".into(), kind: TrackKind::Audio, visible: true, muted: false, volume: 50.0, color_argb: crate::document::DEFAULT_TRACK_COLOR, clips: vec![audio] },
-            Track { id: 2, name: "Muted".into(), kind: TrackKind::Audio, visible: true, muted: true, volume: 100.0, color_argb: crate::document::DEFAULT_TRACK_COLOR, clips: vec![muted_audio] },
+            Track { id: 1, name: "Audio".into(), kind: TrackKind::Audio, visible: true, muted: false, volume: 50.0, color_argb: crate::document::DEFAULT_TRACK_COLOR, audio: Default::default(), clips: vec![audio] },
+            Track { id: 2, name: "Muted".into(), kind: TrackKind::Audio, visible: true, muted: true, volume: 100.0, color_argb: crate::document::DEFAULT_TRACK_COLOR, audio: Default::default(), clips: vec![muted_audio] },
         ];
         let reference = Clip { portrait: None, source_start_frame: 12,
         sound: crate::document::ClipAudio { volume: 50.0, pan: -50.0 },
@@ -1591,7 +1674,7 @@ mod tests {
         project.frame_rate_den = 1;
         project.tracks = vec![Track {
             id: 1, name: "Scenes".into(), kind: TrackKind::Video, visible: true, muted: false,
-            volume: 50.0, color_argb: crate::document::DEFAULT_TRACK_COLOR, clips: vec![reference],
+            volume: 50.0, color_argb: crate::document::DEFAULT_TRACK_COLOR, audio: Default::default(), clips: vec![reference],
         }];
         project.additional_scenes = vec![child];
 
@@ -1678,7 +1761,7 @@ mod tests {
         project.frame_rate_den = 1;
         project.tracks = vec![Track {
             id: 1, name: "Video".into(), kind: TrackKind::Video, visible: true, muted: false,
-            volume: 100.0, color_argb: crate::document::DEFAULT_TRACK_COLOR, clips: vec![clip.clone()],
+            volume: 100.0, color_argb: crate::document::DEFAULT_TRACK_COLOR, audio: Default::default(), clips: vec![clip.clone()],
         }];
         let mixed = mix_command(&project, 0, 0).unwrap().unwrap().args(["-f", "s16le", "pipe:1"]).output().unwrap();
         assert!(mixed.status.success(), "{}", String::from_utf8_lossy(&mixed.stderr));

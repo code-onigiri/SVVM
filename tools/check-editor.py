@@ -1,0 +1,243 @@
+"""Exercise the Linux GPUI editor in a private X server, without OBS or WebDAV servers."""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import select
+import shutil
+import subprocess as sp
+import tempfile
+import time
+from contextlib import ExitStack
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('svvm', type=Path)
+parser.add_argument('--out', required=True, type=Path)
+args = parser.parse_args()
+binary = args.svvm.resolve(strict=True)
+out = args.out.resolve()
+out.mkdir(parents=True, exist_ok=True)
+project = out / 'editor-regression.svvm.json'
+caption = dict(id=1, name='Editor regression caption', kind='text', start_frame=0, duration_frames=90)
+seed = dict(schema_version=1, title='Editor check', width=640, height=360,
+            frame_rate_num=30, frame_rate_den=1,
+            tracks=[dict(id=1, name='Caption', kind='text', visible=True, muted=False, clips=[caption])])
+image = ['magick', 'import'] if shutil.which('magick') else ['import']
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except sp.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def start(*cmd, **kwargs):
+    process = sp.Popen(cmd, env=env, cwd=home, stdout=log, stderr=log, **kwargs)
+    stack.callback(stop, process)
+    return process
+
+
+def run(*cmd, optional=False):
+    result = sp.run(cmd, env=env, stdout=sp.PIPE, stderr=log, timeout=8, check=not optional)
+    return result.stdout if result.returncode == 0 else b''
+
+
+def x(*args, optional=False):
+    return run('xdotool', *map(str, args), optional=optional).decode().strip()
+
+
+def wait(label, probe):
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        for process in (server, wm, app):
+            if process and process.poll() is not None:
+                raise RuntimeError(f'{process.args[0]} exited ({process.returncode}) while waiting for {label}')
+        value = probe()
+        if value:
+            return value
+        time.sleep(0.12)
+    raise TimeoutError(label)
+
+
+def active():
+    return x('getactivewindow', optional=True)
+
+
+def title(w):
+    return x('getwindowname', w, optional=True) if w else ''
+
+
+def capture(w, name):
+    run(*image, '-silent', '-window', w, str(out / f'{name}.png'))
+    print(name, title(w), flush=True)
+
+
+def pixels(w, crop):
+    return run(*image, '-silent', '-window', w, '-crop', crop, '+repage', '-depth', '8', 'gray:-')
+
+
+def text(w, crop, minimum=80):
+    # Count glyph edges, not merely a non-black frame or a flat panel background.
+    width = int(crop.split('x')[0])
+    def rendered():
+        data = pixels(w, crop)
+        edges = sum(i % width != 0 and abs(data[i] - data[i-1]) > 36 for i in range(1, len(data)))
+        return data if edges >= minimum else None
+    return wait(f'rendered text in {crop} of {title(w)}', rendered)
+
+
+def click(w, left, top):
+    x('mousemove', '--window', w, left, top, 'click', 1)
+
+
+def launch():
+    global app, editor
+    app = start(binary, project)
+    def editor_window():
+        w = active()
+        return w if title(w) == 'SVVM' else None
+    editor = wait('active SVVM editor', editor_window)
+    # The OS title is always SVVM. Check the client-drawn filename past the SVVM prefix.
+    return text(editor, title_crop, 120)
+
+
+def close_editor():
+    x('key', 'alt+F4')
+    if app.wait(timeout=12):
+        raise RuntimeError('editor closed with an error')
+
+
+def tools(offset):
+    # 1px frame, 25px title, 18px menubar; 5 panes + 7 commands and two separators.
+    y = 1 + 25 + 18 + 3 + (12 + offset) * 23 + 2 * 5 + 11
+    region = f'200x20+242+{y-10}'
+    before = pixels(editor, region)
+    click(editor, 3 + 74 + 53 + 84 + 31, 35)
+    wait('Tools menu painted', lambda: pixels(editor, region) != before)
+    text(editor, region)
+    click(editor, 300, y)
+    def child():
+        w = active()
+        if w and w != editor:
+            geometry = x('getwindowgeometry', '--shell', w, optional=True).splitlines()
+            if offset == 3:
+                if 'WIDTH=700' in geometry and 'HEIGHT=520' in geometry:
+                    return w
+            elif title(w) == 'SVVM — 編集' and 'WIDTH=760' in geometry and 'HEIGHT=600' in geometry:
+                return w
+    return wait(f'Tools dialog at offset {offset}', child)
+
+
+def dismiss(w, key='Escape'):
+    x('key', key)
+    wait('dialog closed and editor refocused', lambda: active() == editor and
+         not x('getwindowgeometry', w, optional=True))
+
+
+def save(count):
+    previous = project.stat().st_mtime_ns
+    x('key', 'ctrl+s')
+    wait('project written', lambda: project.stat().st_mtime_ns != previous)
+    wait('dirty marker cleared', lambda: pixels(editor, title_crop) == clean)
+    data = json.loads(project.read_text())
+    clips = [c for track in data['tracks'] for c in track['clips']]
+    if data['title'] != seed['title'] or len(clips) != count + 1 or not all(clips[0][k] == v for k, v in caption.items()):
+        raise AssertionError(f'Expected original caption and {count} generated clips: {clips}')
+    for i, clip in enumerate(clips[1:]):
+        angle = i * math.tau / 8
+        shape = clip['shape']
+        if (clip['duration_frames'] != 150 or shape['kind'] != 'ellipse' or
+                shape['width'] != 48 or shape['height'] != 48 or
+                math.dist((clip['position_x'], clip.get('position_y', 0)),
+                          (120 * math.cos(angle), 120 * math.sin(angle))) > 0.001):
+            raise AssertionError(f'Unexpected circle element {i}: {clip}')
+
+
+with ExitStack() as stack:
+    home = stack.enter_context(tempfile.TemporaryDirectory(prefix='svvm-editor-'))
+    log = stack.enter_context((out / 'editor.log').open('wb'))
+    env = {k: v for k, v in os.environ.items() if k in (
+        'PATH', 'LD_LIBRARY_PATH', 'XDG_DATA_DIRS', 'FONTCONFIG_FILE', 'FONTCONFIG_PATH',
+        'VK_ICD_FILENAMES', 'VK_DRIVER_FILES', 'XKB_CONFIG_ROOT', 'LOCALE_ARCHIVE')}
+    env.update(HOME=home, XDG_RUNTIME_DIR=home, XDG_SESSION_TYPE='x11', LANG='C.UTF-8',
+               DBUS_SESSION_BUS_ADDRESS='disabled:', LIBGL_ALWAYS_SOFTWARE='1')
+    plugin = 'org.svvm.studio'
+    shutil.copytree(Path(__file__).resolve().parents[1] / 'plugins/examples' / plugin,
+                    Path(home) / '.local/share/svvm/plugins' / plugin)
+    settings = Path(home) / '.config/svvm/plugins.json'
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({plugin: True}))
+    reader, writer = os.pipe()
+    with os.fdopen(reader, 'rb') as display:
+        with os.fdopen(writer, 'wb'):
+            server = start('Xvfb', '-displayfd', str(writer), '-screen', '0', '1600x1000x24',
+                           '-dpi', '96', '-nolisten', 'tcp', '-noreset', pass_fds=(writer,))
+        if not select.select([display], [], [], 10)[0]:
+            raise TimeoutError('Xvfb startup')
+        env['DISPLAY'] = ':' + str(int(display.readline()))
+    app = None
+    wm = start('openbox', '--sm-disable')
+    wait('Openbox ready', lambda: x('get_desktop', optional=True))
+    project.write_text(json.dumps(seed))
+    title_crop = '260x19+73+4'
+    try:
+        clean = launch()
+        capture(editor, 'opened')
+        dialog = tools(0)
+        text(dialog, '165x48+31+34')
+        capture(dialog, 'production')
+        header = '340x22+209+43'
+        headers = {text(dialog, header, 15)}
+        for row in range(2, 21):
+            click(dialog, 95, 28 + 6 + 23 * row + 11)
+            wait(f'production form {row}', lambda: pixels(dialog, header) not in headers)
+            headers.add(text(dialog, header, 15))
+            capture(dialog, f'form-{row}')
+        click(dialog, 95, 28 + 6 + 23 + 11)
+        # Shapes has eleven 26px fields, unlike the initial eight-field Letters form.
+        text(dialog, '170x24+210+382', 20)
+        capture(dialog, 'shapes')
+        click(dialog, 6 + 194 + 8 + 28, 28 + 6 + 8 + 24 + 11 * (26 + 5) + 10 + 11)
+        text(dialog, '475x26+208+447', 150)
+        capture(dialog, 'applied')
+        dismiss(dialog)
+        wait('dirty filename', lambda: pixels(editor, title_crop) != clean)
+        save(8)
+        shutil.copyfile(project, out / 'generated.json')
+        capture(editor, 'generated')
+        # Undo belongs to this editor session, not the serialized project.
+        x('key', 'ctrl+z')
+        wait('undo marked project dirty', lambda: pixels(editor, title_crop) != clean)
+        save(0)
+        shutil.copyfile(project, out / 'undone.json')
+        capture(editor, 'undone')
+        close_editor()
+        shutil.copyfile(out / 'generated.json', project)
+        if launch() != clean:
+            raise AssertionError('Project filename changed after reload')
+        save(8)
+        capture(editor, 'reloaded')
+        dialog = tools(2)
+        text(dialog, '510x65+12+66', 250)
+        capture(dialog, 'obs')
+        dismiss(dialog)
+        cloud = tools(3)
+        text(cloud, '560x90+15+10', 250)
+        capture(cloud, 'cloud')
+        dismiss(cloud, 'alt+F4')
+        for index, command in enumerate(('title', 'meter', 'dissolve', 'mix'), 5):
+            dialog = tools(index)
+            text(dialog, '510x120+12+32', 120)
+            capture(dialog, 'studio-' + command)
+            dismiss(dialog)
+        close_editor()
+    except Exception:
+        run(*image, '-silent', '-window', 'root', str(out / 'failure.png'), optional=True)
+        raise

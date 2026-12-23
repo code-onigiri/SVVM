@@ -216,6 +216,7 @@ mod tests {
     fn project(tracks: Vec<Track>) -> Project {
         Project {
             schema_version: 1, title: String::new(), width: 1, height: 1,
+            camera: None,
             frame_rate_num: 30, frame_rate_den: 1, scale: 100.0, rotation: 0.0,
             audio_sample_rate: crate::document::DEFAULT_AUDIO_SAMPLE_RATE,
             position_x: 0.0, position_y: 0.0, opacity: 100.0,
@@ -229,6 +230,7 @@ mod tests {
 
     fn track(clips: Vec<Clip>) -> Track {
         Track { id: 1, name: String::new(), kind: TrackKind::Text, visible: true, muted: false,
+            audio: Default::default(),
             color_argb: 0x00ffffff, volume: 100.0, clips }
     }
 

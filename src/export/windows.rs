@@ -16,7 +16,7 @@ pub(super) fn plan(clips: &[(&crate::document::Track, &Clip)], span: FrameRange)
     let mut starts = Vec::new();
     for &(_, c) in clips {
         if matches!(c.kind, ClipKind::Audio) { continue; }
-        if c.transition.is_some() || c.layer_item.is_some() || c.clipping || !c.blend.is_normal()
+        if c.transition.is_some() || c.layer_item.is_some() || c.clipping || c.matte.is_some() || !c.blend.is_normal()
             || c.timer.is_some() || animated_effects(c) || crate::speed::animated(c)
             || c.playback.percent != 100. || c.playback.looped {
             return Vec::new();
@@ -80,7 +80,7 @@ pub(super) fn sparse(
     poses: Option<&std::collections::HashMap<u64, stills::Run>>,
 ) -> Option<(usize, String)> {
     if span.len() < 4 || clips.iter().any(|(_, c)| c.transition.is_some() || c.layer_item.is_some()
-        || c.clipping || !c.blend.is_normal() || c.timer.is_some()) { return None; }
+        || c.clipping || c.matte.is_some() || !c.blend.is_normal() || c.timer.is_some()) { return None; }
     let mut intervals = vec![(span.start, span.start), (span.end - 1, span.end - 1)];
     let mut stop = clips.len();
     let mut count = 0;

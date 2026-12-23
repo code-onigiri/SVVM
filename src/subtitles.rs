@@ -225,6 +225,7 @@ pub fn import_tracks(project: &crate::document::Project, cues: Vec<Cue>, source:
             .ok_or("No track IDs left")?;
         let name = if index == 0 { name.to_owned() } else { format!("{name} {}", index + 1) };
         Ok(Track { id, name, kind: TrackKind::Text, visible: true, muted: false,
+            audio: Default::default(),
             color_argb: crate::document::DEFAULT_TRACK_COLOR, volume: 100.0, clips })
     }).collect()
 }
@@ -530,6 +531,7 @@ mod export_tests {
     use crate::document::{clip, ClipKind, Project, Track, TrackKind};
     fn project() -> Project {
         Project { schema_version: 1, title: String::new(), width: 1, height: 1,
+            camera: None,
             additional_scenes: Vec::new(),
             current_frame: 0, grid: None,
             selected_timeline_index: 0, layout_xml: None, tool_states: None, characters: None,
@@ -542,6 +544,7 @@ mod export_tests {
             position_x: 0.0, position_y: 0.0, opacity: 100.0,
             rotation: 0.0,
             tracks: vec![Track { id: 1, name: "text".into(), kind: TrackKind::Text,
+                audio: Default::default(),
                 visible: true, muted: false, color_argb: crate::document::DEFAULT_TRACK_COLOR,
                 volume: 100.0, clips: vec![
                     clip(2, "二行目", 15, 15, ClipKind::Text),
@@ -711,6 +714,7 @@ mod tests {
         let project = Project {
             schema_version: 1,
             title: String::new(),
+            camera: None,
             width: 1,
             height: 1,
             additional_scenes: Vec::new(),
@@ -730,6 +734,7 @@ mod tests {
             rotation: 0.0,
             tracks: vec![Track {
                 id: 10,
+                audio: Default::default(),
                 name: "existing".into(),
                 kind: TrackKind::Text,
                 visible: true,

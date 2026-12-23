@@ -283,6 +283,32 @@ pub(super) fn write_clip_frame(clip: &crate::document::Clip, shape: Shape, frame
     }
 }
 
+// A sampled shape is its own cache key except for paths, timed rays and audio.
+pub(super) fn write_still(clip: &crate::document::Clip, shape: Shape, frame: u64, seconds: f64, path: &Path) -> Result<(), String> {
+    use std::sync::{Arc, Mutex};
+    const MAX_PIXELS: usize = 1024 * 1024;
+    static CACHE: Mutex<Vec<(Shape, Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+    let [w, h] = dimensions(clip, shape, frame)?;
+    if clip.line_path.is_some() || matches!(shape.kind, ShapeKind::AudioSpectrum | ShapeKind::ConcentrationLine)
+        || w * h > MAX_PIXELS
+    {
+        return write(clip, shape, frame, seconds, path);
+    }
+    let hit = CACHE.lock().unwrap().iter().find(|(s, _)| *s == shape).map(|(_, data)| data.clone());
+    let data = if let Some(data) = hit {
+        data
+    } else {
+        let mut pam = Vec::with_capacity(w * h * 4 + 96);
+        write_clip_frame(clip, shape, frame, seconds, None, &mut pam)?;
+        let data = Arc::new(pam);
+        let mut cache = CACHE.lock().unwrap();
+        if cache.len() == 12 { cache.remove(0); }
+        cache.push((shape, data.clone()));
+        data
+    };
+    std::fs::write(path, data.as_slice()).map_err(|e| format!("Could not write {}: {e}", path.display()))
+}
+
 pub(super) fn write(clip: &crate::document::Clip, shape: Shape, frame: u64, seconds: f64, path: &Path) -> Result<(), String> {
     let file = File::create(path).map_err(|error| format!("Could not create {}: {error}", path.display()))?;
     write_clip_frame(clip, shape, frame, seconds, None, &mut BufWriter::new(file))

@@ -106,6 +106,7 @@ pub(super) fn render(view: &Gallery, palette: Palette, cx: &mut Context<Gallery>
             audio_bitrate_kbps: this.export_audio_bitrate_kbps,
         };
         let sidecars = this.export_sidecars;
+        let encoder = this.encoder;
         let (mut project, scene_index) = if !wav && (sidecars.materials || sidecars.voice_list) {
             (project_for_save(&this.project, this.active_scene_index).into_owned(), this.active_scene_index)
         } else {
@@ -135,7 +136,9 @@ pub(super) fn render(view: &Gallery, palette: Palette, cx: &mut Context<Gallery>
                         Ok(None)
                     } else {
                         let prepared = sidecars.prepare(&project, scene_index, &path, range)?;
-                        scene_render::export(&project, scene_index, &path, settings, &progress.cancel, range, report)?;
+                        crate::hardware::with_encoder(encoder, || {
+                            scene_render::export(&project, scene_index, &path, settings, &progress.cancel, range, report)
+                        })?;
                         Ok(prepared.and_then(export_sidecars::Prepared::publish))
                     }
                 })
@@ -272,6 +275,19 @@ pub(super) fn render(view: &Gallery, palette: Palette, cx: &mut Context<Gallery>
                         .child(file_button("1080p", "export-1080", palette, set_1080))
                         .child(file_button("720p", "export-720", palette, set_720)),
                 )
+                .child(div().text_size(px(11.)).child(format!("エンコーダー: {}", view.encoder.label())))
+                .child(div().flex().flex_wrap().gap(px(5.)).children(
+                    crate::hardware::available().iter().copied().map(|encoder| {
+                            let selected = view.encoder == encoder;
+                            file_button(encoder.label(), encoder.label(), palette,
+                                cx.listener(move |view, _, _, cx| {
+                                    view.encoder = encoder;
+                                    view.export_error = None;
+                                    cx.notify();
+                                }))
+                                .when(selected, |button| button.border_1().border_color(palette.border))
+                        }),
+                ))
                 .child(div().text_size(px(11.)).child(format!(
                     "Video bitrate: {} kbps",
                     view.export_video_bitrate_kbps

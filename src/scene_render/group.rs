@@ -159,6 +159,8 @@ fn composites(project: &Project) -> Vec<Composite> {
 fn empty_scene(source: &Project) -> Project {
     let mut scene = source.clone();
     scene.additional_scenes.clear();
+    // The parent camera sees the flattened group, not each child a second time.
+    scene.camera = None;
     scene.voice_characters.clear();
     scene.pronunciation.clear();
     scene.background_argb &= 0x00ff_ffff;

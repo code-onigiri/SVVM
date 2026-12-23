@@ -33,7 +33,27 @@ impl Drop for RunningChild {
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
-struct SourceKey(PathBuf, u64, u128, u32, u32, u64);
+struct SourceKey(PathBuf, Stamp, u32, u32);
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(super) struct Stamp {
+    size: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+pub(super) fn stamp(path: &Path) -> std::io::Result<Stamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let meta = path.metadata()?;
+    Ok(Stamp {
+        size: meta.len(),
+        modified: meta.modified()?,
+        #[cfg(unix)]
+        identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+    })
+}
 
 fn source_cache() -> &'static Mutex<HashMap<SourceKey, Arc<Vec<u8>>>> {
     static CACHE: OnceLock<Mutex<HashMap<SourceKey, Arc<Vec<u8>>>>> = OnceLock::new();
@@ -45,12 +65,35 @@ fn source_cache() -> &'static Mutex<HashMap<SourceKey, Arc<Vec<u8>>>> {
 struct Uniforms {
     params: [[f32; 4]; PARAM_COUNT / 4],
     time: f32,
-    _padding: [f32; 3],
+    progress: f32,
+    _padding: [f32; 2],
 }
 
-pub(crate) fn render(
+pub(super) struct Source {
+    pub path: PathBuf,
+    pub offset: f64,
+    pub video: bool,
+}
+
+pub(super) fn render_sources(
     entry: &Path,
     parameters: &Value,
+    sources: &[Source],
+    output: &Path,
+    size: [u32; 2],
+    fps: [u32; 2],
+    frames: u64,
+) -> Result<(), String> {
+    let primary = sources.first();
+    render_single(
+        entry, parameters, primary.map(|s| s.path.as_path()), sources.get(1..).unwrap_or_default(),
+        output, size, fps, frames, primary.map_or(0., |s| s.offset),
+        primary.is_some_and(|s| s.video), 0, frames, &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+pub(super) fn render_stack_span(
+    passes: &[(PathBuf, Value, Vec<Source>)],
     source: Option<&Path>,
     output: &Path,
     size: [u32; 2],
@@ -58,27 +101,44 @@ pub(crate) fn render(
     frames: u64,
     source_offset: f64,
     video: bool,
+    first: u64,
+    total: u64,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
-    render_span(
-        entry,
-        parameters,
-        source,
-        output,
-        size,
-        fps,
-        frames,
-        source_offset,
-        video,
-        0,
-        frames,
-        &std::sync::atomic::AtomicBool::new(false),
-    )
+    if passes.is_empty() || passes.len() > PARAM_COUNT {
+        return Err("shader effect stack is empty or too large".into());
+    }
+    let mut input = source.map(Path::to_owned);
+    let mut input_video = video;
+    let mut temporary = Vec::new();
+    for (index, (entry, parameters, extras)) in passes.iter().enumerate() {
+        let destination = if index + 1 == passes.len() {
+            output.to_owned()
+        } else {
+            let path = output.with_extension(format!("pass-{index}.mov"));
+            temporary.push(path.clone());
+            path
+        };
+        let result = render_single(
+            entry, parameters, input.as_deref(), extras, &destination, size, fps, frames,
+            if index == 0 { source_offset } else { 0. }, input_video, first, total, cancel,
+        );
+        if result.is_err() {
+            for path in temporary { let _ = fs::remove_file(path); }
+            return result;
+        }
+        input = Some(destination);
+        input_video = true;
+    }
+    for path in temporary { let _ = fs::remove_file(path); }
+    Ok(())
 }
 
-pub(crate) fn render_span(
+fn render_single(
     entry: &Path,
     parameters: &Value,
     source: Option<&Path>,
+    extras: &[Source],
     output: &Path,
     size: [u32; 2],
     fps: [u32; 2],
@@ -117,44 +177,59 @@ pub(crate) fn render_span(
         return Err("video input requires a source path".into());
     }
     let shader = fs::read_to_string(entry).map_err(|e| format!("WGSLを読み込めません: {e}"))?;
-    let source_pixels = match source {
-        Some(path) if !video => Some(load_source(path, width, height, 0.0)?),
-        _ => None,
-    };
+    if extras.len() > 7 || extras.iter().any(|s| !s.offset.is_finite() || s.offset < 0.) {
+        return Err("WGSLの追加素材は7件まで、開始位置は0以上で指定してください。".into());
+    }
     let gpu = gpu_pipeline(&shader)?;
     let device = &gpu.device;
     let queue = &gpu.queue;
-    let image = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("shader source"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    if let Some(bytes) = source_pixels {
+    let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+    let upload = |image: &wgpu::Texture, pixels: &[u8]| {
         queue.write_texture(
-            image.as_image_copy(),
-            &bytes,
+            image.as_image_copy(), pixels,
             wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+                offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height),
+            }, extent,
         );
+    };
+    let mut views = Vec::with_capacity(8);
+    let mut decoders = Vec::new();
+    let inputs = std::iter::once((source, source_offset, video))
+        .chain(extras.iter().map(|s| (Some(s.path.as_path()), s.offset, s.video)));
+    for (slot, (path, offset, is_video)) in inputs.enumerate() {
+        let image = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shader source"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        views.push(image.create_view(&Default::default()));
+        if let Some(path) = path {
+            if is_video {
+                let decoder = video_decoder(path, offset, size, fps, frames, if slot == 0 { 0 } else { first })?;
+                decoders.push((slot, image, decoder));
+            } else {
+                upload(&image, load_source(path, width, height)?.as_slice());
+            }
+        }
     }
-    let image_view = image.create_view(&Default::default());
+    // Unbound slots share a single zero-initialized texel, never another material.
+    if views.len() < 8 {
+        let empty = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("empty shader slot"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        views.resize(8, empty.create_view(&Default::default()));
+    }
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         address_mode_u: wgpu::AddressMode::ClampToEdge,
         address_mode_v: wgpu::AddressMode::ClampToEdge,
@@ -167,19 +242,13 @@ pub(crate) fn render_span(
         .as_object()
         .into_iter()
         .flat_map(|values| values.iter())
+        .filter(|(key, _)| extras.is_empty() || key.as_str() != "inputs")
         .collect();
     parameter_values.sort_unstable_by(|a, b| a.0.cmp(b.0));
     let parameters: Vec<_> = parameter_values
         .into_iter()
         .take(PARAM_COUNT)
-        .map(|(_, value)| match value {
-            Value::Number(number) => number.as_f64().map(|number| (number, number)),
-            Value::Object(ramp) => ramp
-                .get("from")
-                .and_then(Value::as_f64)
-                .zip(ramp.get("to").and_then(Value::as_f64)),
-            _ => None,
-        })
+        .map(|(_, value)| value)
         .collect();
     let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("shader parameters"),
@@ -203,24 +272,18 @@ pub(crate) fn render_span(
         view_formats: &[],
     });
     let target_view = target.create_view(&Default::default());
-    let bind_layout = &gpu.bind_layout;
+    let entries = std::array::from_fn::<_, 10, _>(|binding| wgpu::BindGroupEntry {
+        binding: binding as u32,
+        resource: match binding {
+            0 => uniform_buffer.as_entire_binding(),
+            9 => wgpu::BindingResource::Sampler(&sampler),
+            i => wgpu::BindingResource::TextureView(&views[i - 1]),
+        },
+    });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("shader bindings"),
-        layout: &bind_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&image_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(&sampler),
-            },
-        ],
+        layout: &gpu.bind_layout,
+        entries: &entries,
     });
     let pipeline = &gpu.pipeline;
     let row_bytes = width * 4;
@@ -260,32 +323,7 @@ pub(crate) fn render_span(
         ))
     };
     let mut stdin = child.as_mut().and_then(|child| child.0.stdin.take());
-    let mut video_reader = if video {
-        let path = source.ok_or("video input requires a source path")?;
-        let mut decoder = RunningChild(Command::new("ffmpeg")
-            .args(["-v", "error", "-ss"])
-            .arg(source_offset.to_string())
-            .arg("-i")
-            .arg(path)
-            .args(["-an", "-vf"])
-            .arg(format!(
-                "fps={}/{},tpad=stop_mode=clone:stop=-1,scale={width}:{height}:force_original_aspect_ratio=decrease,format=rgba,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0"
-            , fps[0], fps[1]))
-            .args(["-frames:v"])
-            .arg(frames.to_string())
-            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("動画入力用ffmpegを起動できません: {e}"))?);
-        Some((
-            decoder.0.stdout.take().ok_or("video ffmpeg stdout unavailable")?,
-            decoder,
-        ))
-    } else {
-        None
-    };
-    let mut video_pixels = video.then(|| vec![0; width as usize * height as usize * 4]);
+    let mut video_pixels = vec![0; if decoders.is_empty() { 0 } else { width as usize * height as usize * 4 }];
     let rate = fps[0] as f64 / fps[1] as f64;
     for frame in 0..frames {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -293,36 +331,22 @@ pub(crate) fn render_span(
         }
         uniforms.params = [[0.0; 4]; PARAM_COUNT / 4];
         let progress = ramp_progress(first + frame, total);
-        for (index, ramp) in parameters.iter().enumerate() {
-            if let Some((from, to)) = ramp {
-                let number = *from + (*to - *from) * progress;
-                if number.is_finite() {
-                    uniforms.params[index / 4][index % 4] = number as f32;
-                }
+        for (index, value) in parameters.iter().enumerate() {
+            if let Some(number) = parameter_at(value, first + frame, progress)
+                && number.is_finite()
+            {
+                uniforms.params[index / 4][index % 4] = number as f32;
             }
         }
         uniforms.time = frame_time(first + frame, rate);
+        uniforms.progress = progress as f32;
         queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        if let Some((reader, _)) = video_reader.as_mut() {
+        for (slot, image, decoder) in &mut decoders {
             use std::io::Read;
-            let pixels = video_pixels.as_mut().unwrap();
-            reader
-                .read_exact(pixels)
-                .map_err(|e| format!("動画入力フレーム読み込み失敗: {e}"))?;
-            queue.write_texture(
-                image.as_image_copy(),
-                pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
+            decoder.0.stdout.as_mut().ok_or("video ffmpeg stdout unavailable")?
+                .read_exact(&mut video_pixels)
+                .map_err(|e| format!("動画入力 {slot} フレーム読み込み失敗: {e}"))?;
+            upload(image, &video_pixels);
         }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("shader frame"),
@@ -408,8 +432,8 @@ pub(crate) fn render_span(
         readback.unmap();
     }
     drop(stdin);
-    if let Some((reader, mut decoder)) = video_reader.take() {
-        drop(reader);
+    for (_, _, mut decoder) in decoders {
+        drop(decoder.0.stdout.take());
         let status = decoder.0.wait().map_err(|e| format!("動画入力ffmpeg待機失敗: {e}"))?;
         if !status.success() {
             return Err("動画入力ffmpegが失敗しました".into());
@@ -424,9 +448,53 @@ pub(crate) fn render_span(
     Ok(())
 }
 
+fn video_decoder(
+    path: &Path, offset: f64, [width, height]: [u32; 2], fps: [u32; 2], frames: u64, skip: u64,
+) -> Result<RunningChild, String> {
+    // Trim after fps conversion and padding, so a seek past a short input holds its last frame.
+    Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-threads", "1", "-ss"])
+        .arg(offset.to_string()).arg("-i").arg(path)
+        .args(["-an", "-filter_threads", "1", "-vf"])
+        .arg(format!(
+            "fps={}/{},tpad=stop_mode=clone:stop=-1,trim=start_frame={skip},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,format=rgba,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0",
+            fps[0], fps[1]))
+        .arg("-frames:v").arg(frames.to_string())
+        .args(["-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map(RunningChild)
+        .map_err(|e| format!("動画入力用ffmpegを起動できません: {e}"))
+}
+
 fn frame_time(frame: u64, rate: f64) -> f32 {
     (frame as f64 / rate) as f32
 }
+pub(super) fn parameter_at(value: &Value, frame: u64, progress: f64) -> Option<f64> {
+    if let Some(number) = value.as_f64() {
+        return Some(number);
+    }
+    if let Some(frames) = value.get("keyframes").and_then(Value::as_array) {
+        let first = frames.first()?;
+        let last = frames.last()?;
+        let first_frame = first.get("frame")?.as_u64()?;
+        let last_frame = last.get("frame")?.as_u64()?;
+        let first_value = first.get("value")?.as_f64()?;
+        let last_value = last.get("value")?.as_f64()?;
+        if frame <= first_frame { return Some(first_value); }
+        if frame >= last_frame { return Some(last_value); }
+        let next = frames.partition_point(|p| p["frame"].as_u64().is_some_and(|f| f <= frame));
+        let left = frames.get(next.checked_sub(1)?)?;
+        let right = frames.get(next)?;
+        let a = left.get("frame")?.as_u64()?;
+        let b = right.get("frame")?.as_u64()?;
+        let from = left.get("value")?.as_f64()?;
+        let to = right.get("value")?.as_f64()?;
+        return Some(from + (to - from) * (frame - a) as f64 / (b - a) as f64);
+    }
+    value.get("from").and_then(Value::as_f64)
+        .zip(value.get("to").and_then(Value::as_f64))
+        .map(|(from, to)| from + (to - from) * progress)
+}
+
 
 fn ramp_progress(frame: u64, total: u64) -> f64 {
     frame as f64 / total.saturating_sub(1).max(1) as f64
@@ -443,7 +511,7 @@ fn gpu_pipeline(shader: &str) -> Result<Arc<GpuPipeline>, String> {
     } else {
         let adapter = pollster::block_on(async {
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
+                backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL,
                 ..Default::default()
             });
             instance
@@ -453,7 +521,7 @@ fn gpu_pipeline(shader: &str) -> Result<Arc<GpuPipeline>, String> {
                     force_fallback_adapter: false,
                 })
                 .await
-                .map_err(|e| format!("Vulkan GPU adapter unavailable: {e}"))
+                .map_err(|e| format!("GPU adapter unavailable: {e}"))
         })?;
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("SVVM shader"),
@@ -462,38 +530,29 @@ fn gpu_pipeline(shader: &str) -> Result<Arc<GpuPipeline>, String> {
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
         }))
-        .map_err(|e| format!("Vulkan device unavailable: {e}"))?
+        .map_err(|e| format!("GPU device unavailable: {e}"))?
     };
+    let entries = std::array::from_fn::<_, 10, _>(|binding| wgpu::BindGroupLayoutEntry {
+        binding: binding as u32,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: match binding {
+            0 => wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            9 => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            _ => wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+        },
+        count: None,
+    });
     let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("shader bindings"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
+        entries: &entries,
     });
     device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -554,20 +613,12 @@ fn write_pam(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<(), 
     .map_err(|e| format!("preview output write failed: {e}"))
 }
 
-fn load_source(path: &Path, width: u32, height: u32, offset: f64) -> Result<Arc<Vec<u8>>, String> {
-    let metadata = fs::metadata(path).map_err(|e| format!("入力メディアを読めません: {e}"))?;
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
+fn load_source(path: &Path, width: u32, height: u32) -> Result<Arc<Vec<u8>>, String> {
     let key = SourceKey(
         path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
-        metadata.len(),
-        modified,
+        stamp(path).map_err(|e| format!("入力メディアを読めません: {e}"))?,
         width,
         height,
-        offset.to_bits(),
     );
     if let Some(frame) = source_cache()
         .lock()
@@ -579,9 +630,7 @@ fn load_source(path: &Path, width: u32, height: u32, offset: f64) -> Result<Arc<
     }
     let expected = width as usize * height as usize * 4;
     let result = Command::new("ffmpeg")
-        .args(["-v", "error", "-ss"])
-        .arg(offset.to_string())
-        .arg("-i")
+        .args(["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-vf"])
         .arg(format!(
@@ -606,12 +655,33 @@ fn load_source(path: &Path, width: u32, height: u32, offset: f64) -> Result<Arc<
 }
 
 const PRELUDE: &str = r#"
-struct Uniforms { params: array<vec4<f32>, 16>, time: f32, _padding0: f32, _padding1: f32, _padding2: f32 };
+struct Uniforms { params: array<vec4<f32>, 16>, time: f32, progress: f32, _padding1: f32, _padding2: f32 };
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var source_image: texture_2d<f32>;
-@group(0) @binding(2) var source_sampler: sampler;
+@group(0) @binding(2) var input_image_1: texture_2d<f32>;
+@group(0) @binding(3) var input_image_2: texture_2d<f32>;
+@group(0) @binding(4) var input_image_3: texture_2d<f32>;
+@group(0) @binding(5) var input_image_4: texture_2d<f32>;
+@group(0) @binding(6) var input_image_5: texture_2d<f32>;
+@group(0) @binding(7) var input_image_6: texture_2d<f32>;
+@group(0) @binding(8) var input_image_7: texture_2d<f32>;
+@group(0) @binding(9) var source_sampler: sampler;
 fn param(index: u32) -> f32 { return uniforms.params[index / 4u][index % 4u]; }
-fn sample_image(uv: vec2<f32>) -> vec4<f32> { return textureSample(source_image, source_sampler, uv); }
+fn sample_image(uv: vec2<f32>) -> vec4<f32> { return sample_input(0u, uv); }
+/// Samples an explicitly declared texture slot (0 is the primary clip).
+fn sample_input(slot: u32, uv: vec2<f32>) -> vec4<f32> {
+    switch slot {
+        case 0u: { return textureSampleLevel(source_image, source_sampler, uv, 0.0); }
+        case 1u: { return textureSampleLevel(input_image_1, source_sampler, uv, 0.0); }
+        case 2u: { return textureSampleLevel(input_image_2, source_sampler, uv, 0.0); }
+        case 3u: { return textureSampleLevel(input_image_3, source_sampler, uv, 0.0); }
+        case 4u: { return textureSampleLevel(input_image_4, source_sampler, uv, 0.0); }
+        case 5u: { return textureSampleLevel(input_image_5, source_sampler, uv, 0.0); }
+        case 6u: { return textureSampleLevel(input_image_6, source_sampler, uv, 0.0); }
+        case 7u: { return textureSampleLevel(input_image_7, source_sampler, uv, 0.0); }
+        default: { return vec4<f32>(0.0); }
+    }
+}
 struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
     var positions = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
@@ -640,19 +710,68 @@ mod tests {
     }
 
     #[test]
+    fn numeric_keyframes_interpolate_and_hold_endpoints() {
+        let curve = serde_json::json!({"keyframes":[
+            {"frame":2,"value":4.0}, {"frame":6,"value":12.0}
+        ]});
+        assert_eq!(parameter_at(&curve, 0, 0.0), Some(4.0));
+        assert_eq!(parameter_at(&curve, 4, 0.0), Some(8.0));
+        assert_eq!(parameter_at(&curve, 9, 0.0), Some(12.0));
+    }
+
+    #[test]
+    fn mixes_still_and_video_slots_across_ordered_passes_and_seeks() {
+        let dir = std::env::temp_dir().join(format!("svvm-shader-slots-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let red = dir.join("red.pam");
+        let green = dir.join("green.pam");
+        write_pam(&red, 4, 4, &[255, 0, 0, 255].repeat(16)).unwrap();
+        write_pam(&green, 4, 4, &[0, 255, 0, 255].repeat(16)).unwrap();
+        let shader = |name: &str, expression: &str| {
+            let path = dir.join(name);
+            fs::write(&path, format!(
+                "fn effect(uv: vec2<f32>, color: vec4<f32>, time: f32) -> vec4<f32> {{ return {expression}; }}"
+            )).unwrap();
+            path
+        };
+        let blue = dir.join("blue.mov");
+        let ramp = shader("ramp.wgsl", "vec4<f32>(0., 0., uniforms.progress, 1.)");
+        render_sources(&ramp, &Value::Null, &[], &blue, [4, 4], [24, 1], 2).unwrap();
+        let blend = shader("blend.wgsl",
+            "color * 0.5 + sample_input(1u, uv) * 0.25 + sample_input(2u, uv) * 0.25");
+        let swap = shader("swap.wgsl", "color.bgra");
+        let passes = [
+            (blend, Value::Null, vec![
+                Source { path: green, offset: 0., video: false },
+                Source { path: blue, offset: 0., video: true },
+            ]),
+            (swap, Value::Null, vec![]),
+        ];
+        let render = |path: &Path, first, frames| {
+            render_stack_span(&passes, Some(&red), path, [4, 4], [24, 1], frames, 0., false,
+                first, 2, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        };
+        let movie = dir.join("combined.mov");
+        render(&movie, 0, 2);
+        let pixels = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&movie)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]).output().unwrap();
+        assert!(pixels.status.success());
+        assert_eq!(&pixels.stdout[..64], &[0, 64, 128, 255].repeat(16));
+        assert_eq!(&pixels.stdout[64..], &[64, 64, 128, 255].repeat(16));
+        let preview = dir.join("seek.pam");
+        render(&preview, 1, 1);
+        assert!(fs::read(preview).unwrap().ends_with(&pixels.stdout[64..]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn renders_gpu_alpha_media() {
         let dir = std::env::temp_dir().join(format!("svvm-shader-smoke-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let shader = dir.join("smoke.wgsl");
         fs::write(&shader, "fn effect(uv: vec2<f32>, color: vec4<f32>, time: f32) -> vec4<f32> { return vec4<f32>(uv.x, uv.y, 0.5, 0.5); }").unwrap();
         let output = dir.join("smoke.mov");
-        if let Err(error) = render(&shader, &Value::Null, None, &output, [8, 8], [24, 1], 1, 0.0, false) {
-            if error.starts_with("Vulkan GPU adapter unavailable:") {
-                let _ = fs::remove_dir_all(dir);
-                return;
-            }
-            panic!("{error}");
-        }
+        render_sources(&shader, &Value::Null, &[], &output, [8, 8], [24, 1], 1).unwrap();
         let decoded = Command::new("ffmpeg")
             .args(["-v", "error", "-i"])
             .arg(&output)
@@ -661,7 +780,12 @@ mod tests {
             .unwrap();
         assert!(decoded.status.success());
         assert_eq!(decoded.stdout.len(), 8 * 8 * 4);
-        assert!((decoded.stdout[3] as i16 - 128).abs() <= 1);
+        for (index, pixel) in decoded.stdout.chunks_exact(4).enumerate() {
+            let expected = [16 + (index % 8) * 32, 16 + (index / 8) * 32, 128, 128];
+            for (&channel, value) in pixel.iter().zip(expected) {
+                assert!(value.abs_diff(channel as usize) <= 2, "pixel {index}: {pixel:?}, expected {expected:?}");
+            }
+        }
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -11,8 +11,8 @@ fn still(clip: &Clip) -> bool {
 fn static_plane(clip: &Clip) -> bool {
     clip.shape.is_none() && clip.layer_item.is_none()
         && clip.transition.is_none() && clip.transition_rule_file.is_none()
-        && clip.plugin_effect.as_ref().is_none_or(|effect| !effect.enabled)
-        && clip.blend.is_normal() && !clip.clipping && clip.effects.is_empty()
+        && clip.plugin_effect.as_ref().is_none_or(|effect| !effect.has_enabled())
+        && clip.blend.is_normal() && !clip.clipping && clip.matte.is_none() && clip.effects.is_empty()
         && clip.fade == Default::default() && clip.scale_keyframes.is_empty()
         && clip.position_x_keyframes.is_empty() && clip.position_y_keyframes.is_empty()
         && clip.z_keyframes.is_empty() && clip.rotation_keyframes.is_empty()

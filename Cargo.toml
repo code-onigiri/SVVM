@@ -1,6 +1,6 @@
 [package]
 name = "svvm"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "Unlicense"
 repository = "https://github.com/code-onigiri/SVVM"
@@ -11,11 +11,13 @@ bytemuck = "=1.25.2"
 libc = "=0.2.191"
 mlua = { version = "=0.11.4", features = ["lua54", "vendored", "serialize"] }
 pollster = "=0.2.5"
+sha1_smol = "=1.0.1"
 sha2 = "=0.10.9"
 toml = "=0.8.23"
 wasmi = "=0.46.0"
-wgpu = { version = "=25.0.2", default-features = false, features = ["vulkan", "wgsl"] }
+wgpu = { version = "=25.0.2", default-features = false, features = ["vulkan", "metal", "wgsl"] }
 zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
+quick-xml = "=0.41.0"
 async-channel = "=2.5.0"
 base64 = "=0.22.1"
 brotli = "=8.0.2"
@@ -25,7 +27,7 @@ gpui = "=0.2.2"
 regex = "=1.13.2"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.157"
-tiny-skia = { version = "=0.11.4", default-features = false, features = ["std"] }
+tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", "png-format"] }
 unicode-bidi = "=0.3.18"
 unicode-segmentation = "=1.13.3"
 unicode-linebreak = "=0.1.5"

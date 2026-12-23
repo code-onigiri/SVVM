@@ -44,7 +44,7 @@
             CARGO_TARGET_DIR = "/tmp/svvm-cargo-target";
             SVVM_RNNOISE_MODEL = rnnoiseModel;
             packages = with pkgs; [
-              cargo rustc rustfmt clippy pkg-config ffmpeg curl
+              cargo rustc rustfmt clippy pkg-config ffmpeg-full curl
               (python3.withPackages (pythonPackages: [ pythonPackages.pillow ]))
               imagemagick xorg-server
               self.packages.${system}.zundamon

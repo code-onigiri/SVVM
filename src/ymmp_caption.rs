@@ -55,7 +55,7 @@ pub(crate) fn apply(
     }
     if source.get("FontSize").is_some_and(|v| !v.is_null()) {
         let size = crate::ymmp::animation_base(source, "FontSize", 34., "voice caption")?;
-        if !(8.0..=256.0).contains(&size) || size.fract() != 0. { return Err("invalid caption FontSize".into()); }
+        if !(1.0..=f64::from(TextStyle::MAX_FONT_SIZE)).contains(&size) || size.fract() != 0. { return Err("invalid caption FontSize".into()); }
         style.font_size = size as u16;
     }
     if let Some(value) = source.get("FontColor").filter(|value| !value.is_null()) {
@@ -79,12 +79,12 @@ pub(crate) fn apply(
     if source.get(height_key).is_some_and(|v| !v.is_null()) {
         let height = crate::ymmp::animation_base(source, height_key, 100., "voice caption")?;
         let spacing = (height - 100.0) * f64::from(style.font_size) / 100.0;
-        if !spacing.is_finite() || !(0.0..=64.0).contains(&spacing.round())
+        if !(0.0..=f64::from(u16::MAX)).contains(&spacing.round())
             || (spacing - spacing.round()).abs() > 1e-9
         {
-            return Err(format!("caption {height_key} must correspond to 0–64 whole pixels of extra line spacing"));
+            return Err(format!("caption {height_key} must correspond to 0–65535 whole pixels of extra line spacing"));
         }
-        style.line_spacing = spacing.round() as u8;
+        style.line_spacing = spacing.round() as u16;
     }
     if let Some(value) = source.get("Bold").and_then(Value::as_bool) { style.bold = value; }
     if let Some(value) = source.get("Italic").and_then(Value::as_bool) { style.italic = value; }
@@ -267,7 +267,7 @@ mod tests {
     fn rejects_caption_formats_that_cannot_be_preserved() {
         for item in [
             json!({"JimakuVisibility":"Custom","LineHeight2":{"Values":[{"Value":100},{"Value":125}]}}),
-            json!({"JimakuVisibility":"Custom","FontSize":300}),
+            json!({"JimakuVisibility":"Custom","FontSize":0}),
             json!({"JimakuVisibility":"Custom","FontColor":"bad"}),
             json!({"JimakuVisibility":"Custom","StyleColor":"#80123456"}),
             json!({"JimakuVisibility":"Custom","Decorations":[{"Text":"x"}]}),

@@ -1,3 +1,4 @@
+mod bench_preview;
 pub(crate) mod mcp;
 pub(crate) use mcp::plugin_edit;
 
@@ -17,10 +18,39 @@ const USAGE: &str = "Usage:
   svvm --mcp-gui WORKSPACE [PROJECT.json]    Open an MCP-controlled editor (project relative to workspace)
   svvm --inspect-ymmp INPUT.ymmp              Print a read-only compatibility report
   svvm --import-ymmp INPUT.ymmp OUTPUT.json   Convert supported items to native SVVM JSON
+  svvm --import-psd INPUT.psd OUTPUT.json    Extract PSD layers (requires ImageMagick)
+  svvm --spine-render MODEL.json ATLAS ANIMATION OUTPUT.mov [SKIN]
+  svvm --spine-fixture NEW_DIR
+  svvm --update-psd PROJECT INPUT.psd OUTPUT.json
+  svvm --save-psd-expression PROJECT LIBRARY.json NAME
+  svvm --apply-psd-expression PROJECT LIBRARY.json NAME OUTPUT.json
+  svvm --fix-psd-layer LIBRARY.json LAYER_PATH on|off
+  svvm --import-aisp INPUT.aisp OUTPUT.json
+  svvm --update-aisp PROJECT INPUT.aisp OUTPUT.json
+  svvm --plugin-init DIRECTORY ID
+  svvm --plugin-validate DIRECTORY
+  svvm --plugin-doctor PROJECT
+  svvm --matte PROJECT OUTPUT.json CLIP TRACK SIGNED_FRAME_OFFSET [--invert]
+  svvm --import-obs RECORDING OUTPUT.json    Separate synchronized recording tracks
+  svvm --import-exo INPUT.exo OUTPUT.json    Convert supported AviUtl objects
+  svvm --import-vvproj INPUT.vvproj OUTPUT.json    Synthesize saved VOICEVOX talk queries
+  svvm --update-vvproj PROJECT INPUT.vvproj OUTPUT.json   Resynthesize changed audio keys only
+  svvm --export-exo PROJECT OUTPUT.exo
+  svvm --export-credits PROJECT METADATA.json OUTPUT
+  svvm --import-labels PROJECT LABELS.txt OUTPUT.json
+  svvm --export-labels PROJECT LABELS.txt
+  svvm --watch-input FOLDER OUTPUT_DIR SECONDS [CHARACTER]   OBS, or WAV + TXT when CHARACTER is given
+  svvm --suggest-sfx PROJECT
+  svvm --detect-cuts PROJECT
+  svvm --inspect-exo INPUT.exo
+  svvm --apply-sfx PROJECT OUTPUT.json SOUND FRAME...
+  svvm --bake-motion PROJECT OUTPUT.json CLIP PROPERTY EXPRESSION
+  svvm --generate-array PROJECT OUTPUT.json CONFIG.json
+  svvm --letter-motion PROJECT OUTPUT.json CLIP CONFIG.json
   svvm --set-ymmp-text INPUT.ymmp OUTPUT.ymmp SCENE ITEM TEXT
   svvm --import-srt PROJECT SUBTITLES OUTPUT  Add .srt, .sub, .sbv or .vtt subtitles on new text tracks
   svvm --export-srt PROJECT OUTPUT           Export visible text as .srt, .sub, .sbv or .vtt by extension
-  svvm --export-mp4 PROJECT OUTPUT.mp4 [SCENE] [--frames FIRST LAST] [--subtitles] [--voice-subtitles [--no-speaker-names]] [--materials] [--voice-list]
+  svvm --export-mp4 PROJECT OUTPUT.mp4 [SCENE] [--frames FIRST LAST] [--encoder cpu|nvenc|vaapi|qsv|videotoolbox] [--subtitles] [--voice-subtitles [--no-speaker-names]] [--materials] [--voice-list]
   svvm --export-wav PROJECT OUTPUT.wav [SCENE] [--frames FIRST LAST]
   svvm --waveform AUDIO BUCKETS              Print normalized audio peaks as JSON
   svvm --thumbnail MEDIA SECONDS OUTPUT.png
@@ -39,6 +69,7 @@ const USAGE: &str = "Usage:
   svvm --add-scene-clip PROJECT OUTPUT OWNER_SCENE SOURCE_SCENE FRAME DURATION
   svvm --set-scene-background PROJECT OUTPUT SCENE '#AARRGGBB'
   svvm --preview-frame PROJECT OUTPUT.png SCENE FRAME [--playing]
+  svvm --bench-preview PROJECT [SAMPLES]     Measure preview, seek, edit/undo and peak RSS (1–120, default 8)
   svvm --save-frame PROJECT OUTPUT.(png|jpg) SCENE FRAME [--alpha (PNG only)]
   svvm --extract-scene PROJECT INDEX OUTPUT  Extract a scene (zero-based) for editing or export
   svvm --replace-scene PROJECT INDEX SCENE OUTPUT
@@ -113,6 +144,8 @@ const USAGE: &str = "Usage:
   svvm --save-scene-template PROJECT OUTPUT.svvms SCENE
   svvm --insert-scene-template PROJECT TEMPLATE.svvms OUTPUT
   svvm --apply-template-effects PROJECT TEMPLATE.svvmt OUTPUT [--after] CLIP [CLIP ...]
+  svvm --media-usage PROJECT                  List asset IDs and all scene/clip references
+  svvm --relink-id PROJECT OUTPUT ASSET_ID NEW_FILE
   svvm --relink-media PROJECT OUTPUT OLD_FILE NEW_FILE
   svvm --export-ymmp PROJECT OUTPUT.ymmp [--bundle-media]  Copy media and freeze voices (no voice profiles or dictionary) with --bundle-media
 ";
@@ -120,6 +153,32 @@ const USAGE: &str = "Usage:
 pub fn run(arguments: &[OsString]) -> Result<(), String> {
     match arguments {
         [flag] if flag == "--help" || flag == "-h" => print!("{USAGE}"),
+        [flag, ..] if matches!(flag.to_str(), Some("--spine-render" | "--spine-fixture")) => {
+            crate::packages::require("portrait")?;
+            return crate::spine::cli(arguments);
+        }
+        [flag, dir, id] if flag == "--plugin-init" => {
+            crate::plugins::dev::init(Path::new(dir), id.to_str().ok_or("Invalid plugin id")?)?;
+        }
+        [flag, dir] if flag == "--plugin-validate" => println!("{}", crate::plugins::dev::validate(Path::new(dir))?),
+        [flag, input] if flag == "--plugin-doctor" => println!("{}", crate::plugins::dev::doctor(&Project::load(Path::new(input))?)?),
+        [flag, input, output, clip, track, offset, opts @ ..] if flag == "--matte" && (opts.is_empty() || opts == ["--invert"]) => {
+            crate::packages::require("composite")?;
+            let mut project = Project::load(Path::new(input))?;
+            let id = number(clip, "clip")?;
+            let clip = project.tracks.iter_mut().flat_map(|t| &mut t.clips).find(|c| c.id == id).ok_or("Unknown clip")?;
+            clip.matte = Some(scene_render::Matte {
+                track_id: number(track, "track")?,
+                offset: offset.to_str().and_then(|s| s.parse().ok()).ok_or("Invalid frame offset")?,
+                invert: !opts.is_empty(),
+            });
+            project.validate()?;
+            project.save(Path::new(output))?;
+        }
+        [flag, path, args @ ..] if flag == "--bench-preview" && args.len() <= 1 => {
+            let samples = args.first().map(|s| number(s, "samples")).transpose()?.unwrap_or(8);
+            return bench_preview::run(Path::new(path), samples);
+        }
         [flag] if flag == "--mcp" => return mcp::run(Path::new(".")),
         [flag, root] if flag == "--mcp" => return mcp::run(Path::new(root)),
         [flag, input] if flag == "--inspect-ymmp" => {
@@ -129,16 +188,90 @@ pub fn run(arguments: &[OsString]) -> Result<(), String> {
                 serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
             );
         }
-        [flag, input, output] if flag == "--import-ymmp" => {
-            let input = Path::new(input);
-            let output = Path::new(output);
-            if output.extension().is_none_or(|extension| extension != "json") {
-                return Err("Choose a new .json destination for the converted project".into());
-            }
-            if fs::symlink_metadata(output).is_ok() {
-                return Err("The converted project destination already exists".into());
-            }
-            ymmp::import(input, output)?.save(output)?;
+        [flag, input, output] if flag.to_str().is_some_and(|s| matches!(s,
+            "--import-ymmp" | "--import-psd" | "--import-obs" | "--import-exo" | "--import-vvproj" | "--import-aisp")) => {
+            crate::project_open::convert_file(&flag.to_str().unwrap()[9..], Path::new(input), Path::new(output))?;
+        }
+        [flag, project, input, output] if matches!(flag.to_str(), Some("--update-vvproj" | "--update-psd" | "--update-aisp")) => {
+            crate::project_open::convert_with_previous(&flag.to_str().unwrap()[9..], Path::new(input), Path::new(output),
+                Some(Project::load(Path::new(project))?))?;
+        }
+        [flag, input, library, name] if flag == "--save-psd-expression" => {
+            let path = Path::new(library);
+            let mut expressions = if path.try_exists().map_err(|e| e.to_string())? {
+                read_expressions(path)?
+            } else { crate::psd::ExpressionLibrary::default() };
+            expressions.save(name.to_str().ok_or("Invalid expression name")?, &Project::load(Path::new(input))?)?;
+            save_expressions(path, &expressions)?;
+        }
+        [flag, input, library, name, output] if flag == "--apply-psd-expression" => {
+            let mut project = Project::load(Path::new(input))?;
+            read_expressions(Path::new(library))?.apply(name.to_str().ok_or("Invalid expression name")?, &mut project)?;
+            project.save(Path::new(output))?;
+        }
+        [flag, library, layer, state] if flag == "--fix-psd-layer" => {
+            let path = Path::new(library);
+            let mut expressions = read_expressions(path)?;
+            let fixed = match state.to_str() {
+                Some("on") => true,
+                Some("off") => false,
+                _ => return Err("Expected on or off".into()),
+            };
+            expressions.set_manual(layer.to_str().ok_or("Invalid layer path")?, fixed);
+            save_expressions(path, &expressions)?;
+        }
+        [flag, folder, output, seconds, rest @ ..] if flag == "--watch-input" && rest.len() <= 1 => {
+            crate::packages::require("recording")?;
+            crate::watch_input::run(Path::new(folder), Path::new(output),
+                rest.first().map(|v| v.to_str().ok_or("Invalid character name")).transpose()?, number(seconds, "seconds")?)?;
+        }
+        [flag, input] if flag == "--detect-cuts" => {
+            println!("{}", crate::auto_sfx::detect_cuts(&Project::load(Path::new(input))?)?);
+        }
+        [flag, input] if flag == "--inspect-exo" => {
+            println!("{}", crate::exo::inspect(Path::new(input))?);
+        }
+        [flag, input] if flag == "--suggest-sfx" => {
+            println!("{}", crate::auto_sfx::propose(&Project::load(Path::new(input))?));
+        }
+        [flag, input, output, sound, frames @ ..] if flag == "--apply-sfx" && !frames.is_empty() => {
+            let mut project = Project::load(Path::new(input))?;
+            let frames = frames.iter().map(|f| number(f, "frame")).collect::<Result<Vec<_>, _>>()?;
+            crate::auto_sfx::apply(&mut project, Path::new(sound), &frames)?;
+            project.save(Path::new(output))?;
+        }
+        [flag, input, output, id, property, expr] if flag == "--bake-motion" => {
+            crate::packages::require("automation")?;
+            let mut project = Project::load(Path::new(input))?;
+            crate::numeric_motion::bake(&mut project, number(id, "clip")?, property.to_str().ok_or("Invalid property")?,
+                expr.to_str().ok_or("Invalid expression")?)?;
+            project.save(Path::new(output))?;
+        }
+        [flag, input, output, config] if flag == "--generate-array" => {
+            crate::packages::require("generators")?;
+            let mut project = Project::load(Path::new(input))?;
+            crate::array_shapes::generate(&mut project, Path::new(config))?;
+            project.save(Path::new(output))?;
+        }
+        [flag, input, output, id, config] if flag == "--letter-motion" => {
+            crate::packages::require("text")?;
+            let mut project = Project::load(Path::new(input))?;
+            crate::letter_motion::apply(&mut project, number(id, "clip")?, Path::new(config))?;
+            project.save(Path::new(output))?;
+        }
+        [flag, input, output] if flag == "--export-exo" => {
+            crate::exo::export(&Project::load(Path::new(input))?, Path::new(output))?;
+        }
+        [flag, input, metadata, output] if flag == "--export-credits" => {
+            crate::credits::export(&Project::load(Path::new(input))?, Path::new(metadata), Path::new(output))?;
+        }
+        [flag, input, labels, output] if flag == "--import-labels" => {
+            let mut project = Project::load(Path::new(input))?;
+            crate::labels::import(&mut project, Path::new(labels))?;
+            project.save(Path::new(output))?;
+        }
+        [flag, input, output] if flag == "--export-labels" => {
+            crate::labels::export(&Project::load(Path::new(input))?, Path::new(output))?;
         }
         [flag, input, output, scene, item, text] if flag == "--set-ymmp-text" => {
             let scene = usize::try_from(number(scene, "scene index")?).map_err(|_| "Scene index is too large")?;
@@ -177,6 +310,20 @@ pub fn run(arguments: &[OsString]) -> Result<(), String> {
             if !sidecars.include_character && !sidecars.voice_subtitles {
                 return Err("--no-speaker-names requires --voice-subtitles".into());
             }
+            use crate::hardware::Encoder;
+            let mut encoder = Encoder::Cpu;
+            if !wav && let [rest @ .., flag, value] = options && flag == "--encoder" {
+                encoder = match value.to_str() {
+                    Some("cpu") => Encoder::Cpu,
+                    Some("nvenc") => Encoder::Nvenc,
+                    Some("vaapi") => Encoder::Vaapi,
+                    Some("qsv") => Encoder::QuickSync,
+                    Some("videotoolbox") => Encoder::VideoToolbox,
+                    _ => return Err("Expected --encoder cpu|nvenc|vaapi|qsv|videotoolbox".into()),
+                };
+                crate::hardware::check_available(encoder)?;
+                options = rest;
+            }
             let (scene, range) = match options {
                 [scene @ .., frames, start, last] if frames == "--frames" => (scene, Some(
                     crate::export_range::FrameRange::from_inclusive(number(start, "first frame")?, number(last, "last frame")?)?,
@@ -202,13 +349,11 @@ pub fn run(arguments: &[OsString]) -> Result<(), String> {
             let prepared = sidecars.prepare(&project, index, output, range)?;
             if wav {
                 export::export_scene_wav(&project, index, output, &std::sync::atomic::AtomicBool::new(false), range, |_| {})?;
-            } else if range.is_none() && project.additional_scenes.is_empty() && index == 0 {
-                export::export_project(&project, output, settings)?;
             } else {
-                scene_render::export(
+                crate::hardware::with_encoder(encoder, || scene_render::export(
                     &project, index, output, settings,
                     &std::sync::atomic::AtomicBool::new(false), range, |_| {},
-                )?;
+                ))?;
             }
             if let Some(warning) = prepared.and_then(crate::export_sidecars::Prepared::publish) {
                 return Err(warning);
@@ -1046,6 +1191,7 @@ pub fn run(arguments: &[OsString]) -> Result<(), String> {
             let id = next_track_id(&project)?;
             project.tracks.push(Track {
                 id, name: "Portrait".into(), kind: TrackKind::Video,
+                audio: Default::default(),
                 visible: true, muted: false,
                 color_argb: crate::document::DEFAULT_TRACK_COLOR,
                 volume: 100.0,
@@ -1118,6 +1264,16 @@ pub fn run(arguments: &[OsString]) -> Result<(), String> {
                 start_frame: number(frame, "frame")?,
             })?;
             project.save(Path::new(output))?;
+        }
+        [flag, input] if flag == "--media-usage" => {
+            let project = Project::load(Path::new(input))?;
+            println!("{}", serde_json::Value::Array(relink::usage(&project)));
+        }
+        [flag, input, output, id, new] if flag == "--relink-id" => {
+            let mut project = Project::load(Path::new(input))?;
+            let count = relink::replace_id(&mut project, id.to_str().ok_or("Invalid asset ID")?, Path::new(new))?;
+            project.save(Path::new(output))?;
+            println!("Relinked {count} clips");
         }
         [flag, input, output, old, new] if flag == "--relink-media" => {
             let mut project = Project::load(Path::new(input))?;
@@ -1195,6 +1351,7 @@ fn add_scene_clip(project: &mut Project, owner: usize, source: usize, frame: u64
     owner_scene.execute(EditCommand::AddTracks {
         tracks: vec![Track {
             id: next_track_id(owner_scene)?,
+            audio: Default::default(),
             name: "Scene".into(),
             kind: TrackKind::Video,
             visible: true,
@@ -1295,6 +1452,7 @@ fn add_voicevox(
             (text_track_id, "Dialogue", TrackKind::Text, caption),
         ].map(|(id, name, kind, clip)| Track {
             id, name: name.into(), kind, visible: true, muted: false,
+            audio: Default::default(),
             color_argb: crate::document::DEFAULT_TRACK_COLOR,
             volume: 100.0, clips: vec![clip],
         });
@@ -1322,6 +1480,16 @@ fn merge_scene_settings(project: &mut Project, scene: &mut Project) -> Result<()
     project.voice_characters.append(&mut scene.voice_characters);
     project.pronunciation.append(&mut scene.pronunciation);
     Ok(())
+}
+
+pub(super) fn read_expressions(path: &Path) -> Result<crate::psd::ExpressionLibrary, String> {
+    let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_slice(&data).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub(super) fn save_expressions(path: &Path, library: &crate::psd::ExpressionLibrary) -> Result<(), String> {
+    let data = serde_json::to_vec_pretty(library).map_err(|e| e.to_string())?;
+    crate::workspace::Workspace::write_config(path, &data).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn save_scenario(project: &mut Project, mut prepared: scenario::PreparedScenario, output: &Path) -> Result<(), String> {

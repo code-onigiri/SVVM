@@ -237,6 +237,28 @@ pub(crate) fn portrait_replacement(project: &Project, voice_id: u64, images: &cr
     Ok(EditCommand::ReplaceMediaSources { changes })
 }
 
+use crate::document::CaptionAnchor;
+
+pub(super) fn map_offset(offset: u64, old: u64, new: u64, policy: CaptionAnchor) -> Option<u64> {
+    match policy {
+        CaptionAnchor::Start => Some(offset),
+        CaptionAnchor::End => u64::try_from(i128::from(new) + i128::from(offset) - i128::from(old)).ok(),
+        CaptionAnchor::Ratio => u64::try_from((u128::from(offset) * u128::from(new) + u128::from(old) / 2) / u128::from(old)).ok(),
+    }
+}
+
+fn retime_caption_keys(caption: &mut Clip, old: u64, new: u64, policy: CaptionAnchor) -> Result<(), String> {
+    if old == 0 { return Ok(()); }
+    let start = caption.start_frame;
+    for frame in caption.animation_frames_mut() {
+        let offset = frame.checked_sub(start).ok_or("字幕開始前のキーがあります。")?;
+        let mapped = map_offset(offset, old, new, policy).ok_or("字幕キーフレームの位置が範囲外です。")?;
+        if mapped > new { return Err("短縮する範囲に字幕キーがあります。位置か追従方法を変更してください。".into()); }
+        *frame = start.checked_add(mapped).ok_or("字幕キーフレームの位置が範囲外です。")?;
+    }
+    Ok(())
+}
+
 pub(crate) fn replacement(project: &Project, voice_id: u64, mut generated: Vec<Track>, ripple: bool) -> Result<EditCommand, String> {
     let prior = dialogue(project, voice_id)?;
     let [audio, captions, images @ ..] = generated.as_mut_slice() else { return Err("音声と字幕の生成に失敗しました。".into()) };
@@ -260,7 +282,11 @@ pub(crate) fn replacement(project: &Project, voice_id: u64, mut generated: Vec<T
     crate::caption_layout::refit_dialogue(&mut caption, &text.name, project.width, project.height);
     caption.decorations = crate::document::remap_decorations(&caption.name, &text.name, &caption.decorations);
     caption.name = text.name;
+    let old_duration = caption.duration_frames;
     caption.duration_frames = voice.duration_frames;
+    if old_duration != voice.duration_frames && let Some(policy) = caption.caption_anchor {
+        retime_caption_keys(&mut caption, old_duration, voice.duration_frames, policy)?;
+    }
     let mut moves = std::collections::HashMap::new();
     let mut extended_base = None;
     let boundary = voice.start_frame + prior.audio.1.duration_frames;
@@ -291,14 +317,24 @@ pub(crate) fn replacement(project: &Project, voice_id: u64, mut generated: Vec<T
             }
         }
     }
-    if ripple && delta != 0 {
+    if delta != 0 {
         let mut groups = std::collections::HashMap::new();
         for clip in project.tracks.iter().flat_map(|track| &track.clips) {
+            if let Some(anchor) = clip.time_anchor {
+                let start = crate::anchors::destination(project, clip, anchor, &voice, ripple, boundary, delta)?;
+                if start != clip.start_frame {
+                    if clip.preview_locked { return Err(format!("「{}」がロックされているため移動できません。", clip.name)); }
+                    moves.insert(clip.id, start);
+                }
+                continue;
+            }
+            if !ripple { continue; }
             let later = clip.start_frame >= boundary;
             if let Some(group) = clip.group_id && groups.insert(group, later).is_some_and(|side| side != later) {
                 return Err("セリフの終端をまたぐグループがあります。グループを分けてから再生成してください。".into());
             }
             if later {
+                if clip.preview_locked { return Err(format!("「{}」がロックされているため移動できません。", clip.name)); }
                 let start = u64::try_from(i128::from(clip.start_frame) + delta).map_err(|_| "移動先がタイムラインの範囲外です。")?;
                 moves.insert(clip.id, start);
             }
@@ -351,6 +387,23 @@ pub(crate) fn replacement(project: &Project, voice_id: u64, mut generated: Vec<T
 
 #[cfg(test)]
 #[test]
+fn caption_key_retime_policies_cover_90_to_120() {
+    use crate::document::{clip, Keyframe};
+    for (policy, expected) in [
+        (CaptionAnchor::Start, 45),
+        (CaptionAnchor::End, 75),
+        (CaptionAnchor::Ratio, 60),
+    ] {
+        let mut caption = clip(1, "caption", 0, 90, ClipKind::Text);
+        caption.scale_keyframes.push(Keyframe { frame: 45, value: 50., interpolation: Default::default() });
+        caption.scale_keyframes.push(Keyframe { frame: 90, value: 100., interpolation: Default::default() });
+        retime_caption_keys(&mut caption, 90, 120, policy).unwrap();
+        assert_eq!(caption.scale_keyframes[0].frame, expected);
+        assert_eq!(caption.scale_keyframes[1].frame, if matches!(policy, CaptionAnchor::Start) { 90 } else { 120 });
+    }
+}
+
+#[test]
 fn ripple_retake_preserves_gaps_keys_and_history_without_splitting_groups() {
     use crate::document::{clip, History, Keyframe, VoiceLine};
     let mut project = Project::sample();
@@ -364,6 +417,102 @@ fn ripple_retake_preserves_gaps_keys_and_history_without_splitting_groups() {
         text.clips.push(Clip { portrait: None, group_id: Some(1), ..clip(2, "声", 0, duration, ClipKind::Text) });
         vec![audio, text]
     };
+    project.tracks = line(90);
+    for n in 1..10 {
+        for (layer, track) in line(90).into_iter().enumerate() {
+            let mut c = track.clips.into_iter().next().unwrap();
+            c.id += n * 2;
+            c.group_id = Some(n + 1);
+            c.move_to(n * 90);
+            if n % 2 == 1 && let Some(voice) = &mut c.voice { voice.character = "B".into(); }
+            project.tracks[layer].clips.push(c);
+        }
+    }
+    use crate::document::{PortraitClip, PortraitRole, TimeAnchor};
+    let mut bgm = Track::empty_layer(3);
+    let mut music = clip(21, "BGM", 150, 1000, ClipKind::Audio);
+    music.source = Some("bgm.wav".into());
+    music.time_anchor = Some(TimeAnchor::Absolute);
+    music.preview_locked = true;
+    bgm.clips.push(music);
+    project.tracks.push(bgm);
+    for (id, name, kind, source, offset, policy) in [
+        (22, "SE", ClipKind::Audio, "se.wav", 5, CaptionAnchor::Start),
+        (23, "Zoom", ClipKind::Image, "zoom.png", 45, CaptionAnchor::Ratio),
+        (24, "Expression", ClipKind::Image, "smile.png", 84, CaptionAnchor::End),
+    ] {
+        let mut item = clip(id, name, offset, 6, kind);
+        item.source = Some(source.into());
+        item.time_anchor = Some(crate::anchors::speech_anchor(&project, &item, policy).unwrap());
+        if id == 23 {
+            item.scale_keyframes = vec![Keyframe { frame: 45, value: 100., interpolation: Default::default() },
+                Keyframe { frame: 50, value: 130., interpolation: Default::default() }];
+        } else if id == 24 {
+            item.portrait = Some(PortraitClip { character: "A".into(), role: PortraitRole::Expression, hide_when_no_speech: false });
+        }
+        let mut layer = Track::empty_layer(id - 18);
+        layer.clips.push(item);
+        project.tracks.push(layer);
+    }
+    let mut history = History::default();
+    project.tracks[1].clips[1].preview_locked = true;
+    assert!(replacement(&project, 1, line(120), true).is_err());
+    project.tracks[1].clips[1].preview_locked = false;
+    project.tracks[5].clips[0].preview_locked = true;
+    assert!(replacement(&project, 1, line(120), true).is_err());
+    project.tracks[5].clips[0].preview_locked = false;
+    project.tracks[4].clips.push(clip(25, "Obstacle", 61, 2, ClipKind::Text));
+    let blocked = serde_json::to_value(&project).unwrap();
+    let change = replacement(&project, 1, line(120), true).unwrap();
+    assert!(history.execute(&mut project, change).is_err());
+    assert_eq!(serde_json::to_value(&project).unwrap(), blocked);
+    project.tracks[4].clips.pop();
+    project.tracks[4].clips[0].move_to(46);
+    assert!(replacement(&project, 1, line(120), true).is_err());
+    project.tracks[4].clips[0].move_to(45);
+    assert!(replacement(&project, 1, line(5), false).is_err());
+    let original = project.tracks[4].clips[0].time_anchor;
+    project.tracks[4].clips[0].time_anchor = Some(TimeAnchor::Speech {
+        voice_id: 999, policy: CaptionAnchor::Ratio, offset: 45, duration: 90,
+    });
+    assert!(replacement(&project, 1, line(120), true).is_err());
+    project.tracks[4].clips[0].time_anchor = original;
+    for (anchor, frame, expected) in [(CaptionAnchor::Start, 5, 5), (CaptionAnchor::End, 84, 114)] {
+        let caption = &mut project.tracks[1].clips[0];
+        caption.caption_anchor = Some(anchor);
+        caption.scale_keyframes = vec![Keyframe { frame, value: 120., interpolation: Default::default() }];
+        let change = replacement(&project, 1, line(120), true).unwrap();
+        history.execute(&mut project, change).unwrap();
+        assert_eq!(project.tracks[1].clips[0].scale_keyframes[0].frame, expected);
+        history.undo(&mut project).unwrap();
+    }
+    let caption = &mut project.tracks[1].clips[0];
+    caption.caption_anchor = Some(CaptionAnchor::Ratio);
+    caption.scale_keyframes[0].frame = 45;
+    let baseline = serde_json::to_value(&project).unwrap();
+    let change = replacement(&project, 1, line(120), true).unwrap();
+    history.execute(&mut project, change).unwrap();
+    let saved: Project = serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
+    for track in &saved.tracks {
+        for (i, clip) in track.clips.iter().enumerate().skip(1) {
+            assert_eq!((clip.start_frame,clip.duration_frames), (i as u64 * 90 + 30,90));
+        }
+    }
+    let caption = &saved.tracks[1].clips[0];
+    assert_eq!((caption.id, caption.caption_anchor), (2, Some(CaptionAnchor::Ratio)));
+    assert_eq!(caption.scale_keyframes[0].frame, 60);
+    for (layer, expected) in [(2, 150), (3, 5), (4, 60), (5, 114)] {
+        let item = &saved.tracks[layer].clips[0];
+        assert_eq!(item.start_frame, expected);
+        assert_eq!(item.time_anchor, project.tracks[layer].clips[0].time_anchor);
+    }
+    assert_eq!(saved.tracks[4].clips[0].scale_keyframes[1].frame, 65);
+    assert!(saved.tracks[5].clips[0].is_expression());
+    history.undo(&mut project).unwrap();
+    assert_eq!(project.tracks[1].clips[0].scale_keyframes[0].frame, 45);
+    assert_eq!(serde_json::to_value(&project).unwrap(), baseline);
+    project.tracks[1].clips[0].caption_anchor = Some(CaptionAnchor::Start);
+    assert!(replacement(&project, 1, line(40), true).is_err());
     project.tracks = line(10);
     project.tracks[0].clips[0].voice.as_mut().unwrap().timed_duration = Some(10);
     project.tracks[0].clips[0].playback.percent = 150.;

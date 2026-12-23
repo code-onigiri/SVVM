@@ -32,6 +32,14 @@
     "sha256": "65f7954ed884d3514d925fcb36cbf7b502bae81031cc4c925d250255a96c6fa9"
   },
   {
+    "id": "org.svvm.studio",
+    "name": "SDK Studio",
+    "version": "2.0.0",
+    "description": "タイトルパネル、音量解析、2素材のディゾルブと非破壊ミックス。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.studio.svvmp",
+    "sha256": "959cd602be84fd024dd5067a08de906ddc419bb2787b73307c52c6e7de81069e"
+  },
+  {
     "id": "org.svvm.wasm-title",
     "name": "WASM テキスト",
     "version": "1.0.0",

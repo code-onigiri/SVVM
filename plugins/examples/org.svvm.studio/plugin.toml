@@ -1,0 +1,61 @@
+[plugin]
+id = "org.svvm.studio"
+name = "SDK Studio"
+description = "タイトルパネル、音量解析、2素材のディゾルブと非破壊ミックス。"
+version = "2.0.0"
+api_version = 2
+capabilities = ["timeline.edit", "panel", "audio.analyze", "shader.transition", "shader.effect"]
+permissions = ["lua", "audio.read", "shader"]
+
+[[commands]]
+id = "title"
+name = "タイトルパネル"
+kind = "panel"
+entry = "title.lua"
+expose = true
+layout = [{title="見出し", fields=["title"]}, {title="タイミング", fields=["duration"]}]
+
+[[commands.parameters]]
+id = "title"
+name = "タイトル"
+type = "string"
+default = "SDK Studio"
+
+[[commands.parameters]]
+id = "duration"
+name = "フレーム数"
+type = "int"
+default = 90
+min = 1
+max = 600
+
+[[commands]]
+id = "meter"
+name = "音声を解析"
+kind = "analyzer"
+entry = "meter.lua"
+expose = true
+
+[[commands]]
+id = "dissolve"
+name = "クロスディゾルブ"
+kind = "transition"
+entry = "dissolve.wgsl"
+expose = true
+inputs = [{id="outgoing", name="切替元", kind="texture"}, {id="incoming", name="切替先", kind="texture"}]
+
+[[commands]]
+id = "mix"
+name = "2素材ミックス"
+kind = "shader"
+entry = "mix.wgsl"
+expose = true
+inputs = [{id="base", name="元映像", kind="texture"}, {id="overlay", name="合成素材", kind="texture"}]
+
+[[commands.parameters]]
+id = "weight"
+name = "合成素材の割合"
+type = "float"
+min = 0.0
+max = 1.0
+default = 0.5

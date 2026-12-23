@@ -59,6 +59,7 @@ impl ControlPointVisibility {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Workspace {
+    pub(crate) dock: Option<crate::dock::Dock>,
     pub(crate) theme: ThemeKind,
     pub(crate) preview_width: Option<f32>,
     pub(crate) preview_height: f32,
@@ -94,6 +95,7 @@ pub(crate) struct Workspace {
 impl Default for Workspace {
     fn default() -> Self {
         Self {
+            dock: None,
             theme: ThemeKind::NormalColor,
             preview_width: None,
             preview_height: 358.0,
@@ -131,6 +133,7 @@ impl Default for Workspace {
 
 #[derive(Serialize)]
 struct StoredWorkspace<'a> {
+    dock: &'a Option<crate::dock::Dock>,
     theme: &'a str,
     preview_width: Option<f32>,
     preview_height: f32,
@@ -181,6 +184,7 @@ impl Workspace {
         let mut workspace = Self::default();
         let Some(object) = value.as_object() else { return workspace };
 
+        workspace.dock = object.get("dock").and_then(|v| crate::dock::Dock::deserialize(v).ok()).filter(crate::dock::Dock::valid);
         if let Some(theme) = object.get("theme").and_then(Value::as_str) {
             workspace.theme = match theme {
                 "normalcolor" => ThemeKind::NormalColor,
@@ -201,11 +205,11 @@ impl Workspace {
         workspace.auto_portrait = object.get("auto_portrait").and_then(Value::as_bool).unwrap_or(false);
         workspace.seek_after_voice = object.get("seek_after_voice").and_then(Value::as_bool).unwrap_or(true);
         workspace.timeline_snap = object.get("timeline_snap").and_then(Value::as_bool).unwrap_or(true);
-        workspace.snap_distance = object.get("snap_distance").and_then(valid_dimension).filter(|value| *value <= 128.).unwrap_or(8.);
+        workspace.snap_distance = object.get("snap_distance").and_then(valid_dimension).unwrap_or(8.);
         workspace.layer_distance = object.get("layer_distance").and_then(Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok()).filter(|value| *value <= 10).unwrap_or(1);
+            .and_then(|value| u32::try_from(value).ok()).unwrap_or(1);
         if let Some(height) = object.get("layer_height").and_then(valid_dimension) {
-            workspace.layer_height = height.round().clamp(14., 512.);
+            workspace.layer_height = height.round().max(14.);
         }
         workspace.preview_snap = object.get("preview_snap").and_then(Value::as_bool).unwrap_or(true);
         workspace.control_points = object.get("control_points")
@@ -267,6 +271,7 @@ impl Workspace {
             ThemeKind::Light => "light",
         };
         let contents = serde_json::to_vec_pretty(&StoredWorkspace {
+            dock: &self.dock,
             theme,
             preview_width: self.preview_width.filter(|value| value.is_finite() && *value > 0.0),
             preview_height: if self.preview_height.is_finite() && self.preview_height > 0.0 {
@@ -284,9 +289,9 @@ impl Workspace {
             auto_portrait: self.auto_portrait,
             seek_after_voice: self.seek_after_voice,
             timeline_snap: self.timeline_snap,
-            snap_distance: self.snap_distance.clamp(0., 128.),
-            layer_distance: self.layer_distance.min(10),
-            layer_height: self.layer_height,
+            snap_distance: if self.snap_distance.is_finite() && self.snap_distance > 0.0 { self.snap_distance } else { 8. },
+            layer_distance: self.layer_distance,
+            layer_height: if self.layer_height.is_finite() && self.layer_height > 0.0 { self.layer_height } else { Self::default().layer_height },
             preview_snap: self.preview_snap,
             control_points: self.control_points,
             timeline_guides: self.timeline_guides,
@@ -387,9 +392,28 @@ pub(crate) fn config_path() -> Option<PathBuf> {
     Some(root.join("svvm/workspace.json"))
 }
 
+pub(crate) fn layout_profiles_path() -> Option<PathBuf> {
+    config_path().map(|path| path.with_file_name("layouts"))
+}
+
+pub(crate) fn layout_profile_path(name: &str) -> Option<PathBuf> {
+    let name = name.trim();
+    (!name.is_empty() && name != "." && name != ".."
+        && !name.contains(['/', '\\', '\0']))
+        .then_some(())?;
+    Some(layout_profiles_path()?.join(format!("{name}.json")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_profile_names_cannot_escape_the_profiles_directory() {
+        for name in ["", ".", "..", "../other", "a/b", "a\\\\b"] {
+            assert!(layout_profile_path(name).is_none(), "{name:?}");
+        }
+    }
 
     #[test]
     fn character_config_round_trips_and_can_be_cleared() {
@@ -424,6 +448,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("svvm-workspace-test-{}-{timestamp}", std::process::id()));
         let path = root.join("workspace.json");
         let workspace = Workspace {
+            dock: Some(crate::dock::Dock::legacy(None, 240., InspectorDock::Left)),
             theme: ThemeKind::Dark,
             preview_width: Some(412.5),
             preview_height: 301.0,
@@ -437,9 +462,9 @@ mod tests {
             auto_portrait: true,
             seek_after_voice: false,
             timeline_snap: false,
-            snap_distance: 16.,
-            layer_distance: 2,
-            layer_height: 23.,
+            snap_distance: 256.,
+            layer_distance: 12,
+            layer_height: 1024.,
             preview_snap: false,
             control_points: ControlPointVisibility::Hover,
             timeline_guides: false,
@@ -467,6 +492,7 @@ mod tests {
         workspace.save_to(&path).unwrap();
         assert_eq!(Workspace::load_from(&path).theme, ThemeKind::Dark);
         let loaded = Workspace::load_from(&path);
+        assert_eq!(loaded.dock, workspace.dock);
         assert_eq!(loaded.preview_width, Some(412.5));
         assert_eq!(loaded.preview_height, 301.0);
         assert!(!loaded.preview_visible && !loaded.inspector_visible);
@@ -477,9 +503,9 @@ mod tests {
         assert!(loaded.auto_portrait);
         assert!(!loaded.seek_after_voice);
         assert!(!loaded.timeline_snap);
-        assert_eq!(loaded.snap_distance, 16.);
-        assert_eq!(loaded.layer_distance, 2);
-        assert_eq!(loaded.layer_height, 23.);
+        assert_eq!(loaded.snap_distance, 256.);
+        assert_eq!(loaded.layer_distance, 12);
+        assert_eq!(loaded.layer_height, 1024.);
         assert!(!loaded.preview_snap);
         assert_eq!(loaded.control_points, ControlPointVisibility::Hover);
         assert!(!loaded.timeline_guides);
@@ -520,6 +546,11 @@ mod tests {
         assert_eq!(invalid_dimensions.snap_distance, 8.);
         assert_eq!(invalid_dimensions.layer_distance, 1);
         assert!(!invalid_dimensions.horizontal_media);
+        fs::write(&path, br#"{"snap_distance":1024,"layer_distance":4294967295,"layer_height":8192}"#).unwrap();
+        let expanded_limits = Workspace::load_from(&path);
+        assert_eq!(expanded_limits.snap_distance, 1024.);
+        assert_eq!(expanded_limits.layer_distance, u32::MAX);
+        assert_eq!(expanded_limits.layer_height, 8192.);
         fs::write(&path, br#"{"layer_height":1}"#).unwrap();
         assert_eq!(Workspace::load_from(&path).layer_height, 14.);
         assert_eq!(invalid_dimensions.preview_height, Workspace::default().preview_height);

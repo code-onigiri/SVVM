@@ -28,6 +28,23 @@ pub(crate) fn launch_plugin(
     window: &mut Window,
     cx: &mut Context<Gallery>,
 ) {
+    let mut selected = clip_selection::selected(view);
+    if let Some(id) = view.selected_clip {
+        selected.remove(&id);
+    }
+    let selected = view.selected_clip.into_iter().chain(selected).collect();
+    launch_with_inputs(view, plugin, command, parameters, selected, window, cx);
+}
+
+pub(crate) fn launch_with_inputs(
+    view: &mut Gallery,
+    plugin: Plugin,
+    command: Command,
+    parameters: serde_json::Value,
+    selected: Vec<u64>,
+    window: &mut Window,
+    cx: &mut Context<Gallery>,
+) {
     if view.plugin_busy {
         return;
     }
@@ -40,11 +57,6 @@ pub(crate) fn launch_plugin(
     let mut project = project_for_save(&view.project, index).into_owned();
     let path = view.project_path.clone();
     let frame = view.project.current_frame;
-    let mut selected = clip_selection::selected(view);
-    if let Some(id) = view.selected_clip {
-        selected.remove(&id);
-    }
-    let selected: Vec<_> = view.selected_clip.into_iter().chain(selected).collect();
     let key = view.project_key.clone();
     let generation = view.autosave_generation;
     view.status = "プラグインを実行しています…";

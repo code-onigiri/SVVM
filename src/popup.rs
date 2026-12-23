@@ -1,82 +1,168 @@
-use gpui::{App, DispatchPhase, Div, Element, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderOnce, Size, Stateful, Window, canvas, div, point, prelude::*, px};
-use std::cell::Cell;
+use crate::Gallery;
+use gpui::{
+    App, Context, Div, IntoElement, MouseButton, Render, Stateful, WeakEntity,
+    Window, WindowBounds, WindowDecorations, WindowHandle, WindowOptions, div, prelude::*, px, size,
+};
+
+pub(super) fn movable(panel: Stateful<Div>) -> impl IntoElement {
+    panel.size_full().min_w_0().min_h_0().overflow_scroll()
+}
 
 #[derive(Default)]
-struct Position {
-    offset: Cell<Point<Pixels>>,
-    grab: Cell<Option<Point<Pixels>>>,
+pub(super) struct Host {
+    window: Option<WindowHandle<DialogWindow>>,
+    opening: bool,
+    pub inline: bool,
 }
 
-fn bounded(offset: Point<Pixels>, panel: Size<Pixels>, viewport: Size<Pixels>) -> Point<Pixels> {
-    let axis = |value: Pixels, size: Pixels, available: Pixels| {
-        let limit = ((available - size) * 0.5).floor();
-        if limit < px(0.) { limit } else { value.clamp(-limit, limit) }
-    };
-    point(axis(offset.x, panel.width, viewport.width), axis(offset.y, panel.height, viewport.height))
-}
+pub(super) fn sync(view: &mut Gallery, main: &mut Window, cx: &mut Context<Gallery>) -> bool {
+    if !has_modal(view) {
+        if view.dialog_host.window.take().is_some() {
+            main.focus(&view.focus_handle);
+        }
+        view.dialog_host = Host::default();
+        return false;
+    }
+    if view.dialog_host.inline { return false; }
 
-#[derive(IntoElement)]
-struct Movable(Stateful<Div>);
-
-pub(super) fn movable(panel: Stateful<Div>) -> impl IntoElement { Movable(panel) }
-
-impl RenderOnce for Movable {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        // GPUI drops this state when the dialog closes. Nested dialogs get separate IDs.
-        let state = window.with_element_namespace("popup-position", |window| {
-            window.use_keyed_state(Element::id(&self.0).unwrap(), cx, |_, _| Position::default())
-        });
-        let offset = state.read(cx).offset.get();
-        let title = state.clone();
-        self.0.relative().left(offset.x).top(offset.y)
-            .child(div().absolute().top_0().left_0().right_0().h(px(24.))
-                .cursor(if state.read(cx).grab.get().is_some() { gpui::CursorStyle::ClosedHand } else { gpui::CursorStyle::OpenHand })
-                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                    let position = title.read(cx);
-                    if event.click_count == 2 {
-                        position.offset.set(Point::default());
-                        position.grab.set(None);
-                    } else {
-                        position.grab.set(Some(event.position - position.offset.get()));
-                    }
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    window.refresh();
-                }))
-            .child(canvas(|_, _, _| (), move |bounds, _, window, cx| {
-                let position = state.read(cx);
-                let limit = bounded(offset, bounds.size, window.viewport_size());
-                if limit != offset {
-                    position.offset.set(limit);
-                    window.on_next_frame(|window, _| window.refresh());
+    if view.dialog_host.window.is_none() && !view.dialog_host.opening {
+        view.dialog_host.opening = true;
+        let owner = cx.weak_entity();
+        let initial_focus = main.focused(cx).unwrap_or_else(|| view.focus_handle.clone());
+        main.focus(&view.focus_handle);
+        cx.defer(move |cx| {
+            let Some(owner_entity) = owner.upgrade() else { return };
+            if !has_modal(owner_entity.read(cx)) {
+                owner_entity.update(cx, |view, _| view.dialog_host.opening = false);
+                return;
+            }
+            let options = WindowOptions {
+                kind: gpui::WindowKind::Floating,
+                window_decorations: Some(WindowDecorations::Client),
+                titlebar: crate::native_titlebar(),
+                window_bounds: Some(WindowBounds::centered(size(px(760.), px(600.)), cx)),
+                window_min_size: Some(size(px(320.), px(220.))),
+                ..Default::default()
+            };
+            let window_owner = owner.clone();
+            let observer = owner_entity.clone();
+            let handle = match cx.open_window(options, move |window, cx| {
+                window.set_window_title("SVVM — 編集");
+                window.focus(&initial_focus);
+                let close = window_owner.clone();
+                window.on_window_should_close(cx, move |window, cx| cancel(&close, window, cx));
+                cx.new(move |cx: &mut Context<DialogWindow>| {
+                    cx.observe(&observer, |_, _, cx| cx.notify()).detach();
+                    cx.observe_release(&observer, |_, _, cx| cx.notify()).detach();
+                    DialogWindow { owner: window_owner }
+                })
+            }) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    eprintln!("ダイアログウィンドウを開けません: {error}");
+                    owner_entity.update(cx, |view, cx| {
+                        view.dialog_host.inline = true;
+                        view.dialog_host.opening = false;
+                        cx.notify();
+                    });
+                    return;
                 }
-                let drag = state.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture { return; }
-                    let position = drag.read(cx);
-                    let Some(grab) = position.grab.get() else { return };
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        position.offset.set(bounded(event.position - grab, bounds.size, window.viewport_size()));
-                        cx.stop_propagation();
-                    } else {
-                        position.grab.set(None);
-                    }
-                    window.refresh();
-                });
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left && state.read(cx).grab.take().is_some() {
-                        cx.stop_propagation();
-                        window.refresh();
-                    }
-                });
-            }).absolute().inset_0())
+            };
+            owner_entity.update(cx, |view, _| {
+                view.dialog_host.window = Some(handle);
+                view.dialog_host.opening = false;
+            });
+        });
+    }
+    true
+}
+
+pub(super) fn shield(cx: &Context<Gallery>) -> impl IntoElement {
+    let activate = |view: &mut Gallery, _: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Gallery>| {
+        if let Some(window) = view.dialog_host.window {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        }
+        cx.stop_propagation();
+    };
+    div().absolute().inset_0().occlude()
+        .on_mouse_down(MouseButton::Left, cx.listener(activate))
+        .on_mouse_down(MouseButton::Right, cx.listener(activate))
+}
+
+pub(super) fn has_modal(view: &Gallery) -> bool {
+    view.curves.is_some() || view.mixer.is_some() || view.render_queue.is_some() || view.transcribe.is_some()
+        || view.tracking.is_some() || view.camera.is_some() || view.export_dialog_open || view.help_page.is_some()
+        || view.expression_edit.is_some() || view.caption_style.is_some() || view.effects_edit.is_some()
+        || view.caption_edit.is_some() || view.character_edit.is_some() || view.plugin_edit.is_some()
+        || view.video_info_edit.is_some() || view.scenario_edit.is_some() || view.mouth_edit.is_some()
+        || view.relink_edit.is_some() || view.track_edit.is_some() || view.field_edit.is_some()
+        || view.item_color_edit.is_some() || view.space_edit.is_some() || view.search_edit.is_some()
+        || view.shape_edit.is_some() || view.script_list.is_some()
+        || view.production.is_some() || view.obs_keys.is_some()
+}
+
+struct DialogWindow {
+    owner: WeakEntity<Gallery>,
+}
+
+fn cancel(owner: &WeakEntity<Gallery>, window: &mut Window, cx: &mut App) -> bool {
+    let escape = gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke { key: "escape".into(), ..Default::default() },
+        is_held: false,
+    };
+    owner.update(cx, |view, cx| {
+        view.shortcut_recording = None;
+        view.key_down(&escape, window, cx);
+        cx.notify();
+        !has_modal(view)
+    }).unwrap_or(true)
+}
+
+impl Render for DialogWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(owner) = self.owner.upgrade().filter(|v| has_modal(v.read(cx))) else {
+            window.remove_window();
+            return div();
+        };
+        let title = "SVVM — 編集";
+        let palette = owner.read(cx).theme.palette();
+        let close_owner = self.owner.clone();
+        let close = move |_: &gpui::ClickEvent, window: &mut Window, app: &mut App| {
+            if cancel(&close_owner, window, app) { window.remove_window(); }
+        };
+        div().relative().size_full().flex().flex_col().font_family(crate::JAPANESE_FONT)
+            .bg(palette.window).text_color(palette.foreground)
+            .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+                let _ = view.owner.update(cx, |v, cx| v.key_down(event, window, cx));
+            }))
+            .child(div().flex().items_center().flex_none().h(px(28.)).pl(px(10.)).text_size(px(12.))
+                .child(div().flex_1().min_w_0().truncate().child(title)
+                    .on_mouse_down(MouseButton::Left, |event, window, _| {
+                        if event.click_count >= 2 { window.zoom_window(); } else { window.start_window_move(); }
+                    }))
+                .child(crate::titlebar_button(crate::Icon::ClosePane, "閉じる", "dialog-close", 32., palette, close)))
+            .child(div().relative().flex_1().min_h_0().min_w_0().overflow_hidden()
+                .child(owner.update(cx, |view, cx| view.dialogs(palette, cx))))
+            .child(resize_edges())
     }
 }
 
-#[test]
-fn popup_stays_reachable_after_resize() {
-    let panel = gpui::size(px(400.), px(240.));
-    let offset = point(px(300.), px(-200.));
-    assert_eq!(bounded(offset, panel, gpui::size(px(800.), px(500.))), point(px(200.), px(-130.)));
-    assert_eq!(bounded(offset, panel, gpui::size(px(360.), px(200.))), point(px(-20.), px(-20.)));
+pub(super) fn resize_edges() -> impl IntoElement {
+    use gpui::ResizeEdge::*;
+    let edge = |id, edge, cursor, width: f32, height: f32| {
+        div().id(id).absolute().w(px(width)).h(px(height)).cursor(cursor)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                window.start_window_resize(edge);
+                cx.stop_propagation();
+            })
+    };
+    if cfg!(target_os = "macos") { return div().absolute().size_0(); }
+    div().absolute().inset_0().child(edge("resize-top", Top, gpui::CursorStyle::ResizeUpDown, 0., 5.).w_full().top_0().left_0())
+        .child(edge("resize-bottom", Bottom, gpui::CursorStyle::ResizeUpDown, 0., 5.).w_full().bottom_0().left_0())
+        .child(edge("resize-left", Left, gpui::CursorStyle::ResizeLeftRight, 5., 0.).h_full().top_0().left_0())
+        .child(edge("resize-right", Right, gpui::CursorStyle::ResizeLeftRight, 5., 0.).h_full().top_0().right_0())
+        .child(edge("resize-top-left", TopLeft, gpui::CursorStyle::ResizeUpLeftDownRight, 10., 10.).top_0().left_0())
+        .child(edge("resize-top-right", TopRight, gpui::CursorStyle::ResizeUpRightDownLeft, 10., 10.).top_0().right_0())
+        .child(edge("resize-bottom-left", BottomLeft, gpui::CursorStyle::ResizeUpRightDownLeft, 10., 10.).bottom_0().left_0())
+        .child(edge("resize-bottom-right", BottomRight, gpui::CursorStyle::ResizeUpLeftDownRight, 10., 10.).bottom_0().right_0())
 }

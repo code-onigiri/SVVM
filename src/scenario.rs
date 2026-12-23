@@ -1,6 +1,7 @@
 use crate::document::{Clip, ClipKind, Project, Track, TrackKind, VoiceProfile, validate_characters};
 use crate::{lipsync, voice};
 pub(crate) mod recorded;
+mod spreadsheet;
 use std::{borrow::Cow, collections::BTreeMap, fs, io::Write, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,14 +18,78 @@ pub fn read(path: &Path) -> Result<Vec<Line>, String> {
     if crate::subtitles::supported(path) {
         return crate::subtitles::read_texts(path).map(|texts| texts.into_iter().map(subtitle_line).collect());
     }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    if ext.eq_ignore_ascii_case("xlsx") || ext.eq_ignore_ascii_case("ods") {
+        return spreadsheet::read(path, ext).map_err(|e| format!("{}: {e}", path.display()));
+    }
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")) {
+    if ext.eq_ignore_ascii_case("txt") {
         Ok(parse_txt(&text))
+    } else if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+        parse_markdown(&text).map_err(|(line, reason)| format!("{}:{line}: {reason}", path.display()))
+    } else if ext.eq_ignore_ascii_case("json") {
+        parse_kakiniwa(&text).map_err(|reason| format!("{}: {reason}", path.display()))
     } else {
         parse_csv(&text, separator(path)).map_err(|(line, reason)| {
             format!("{}:{line}: malformed scenario CSV: {reason}", path.display())
         })
     }
+}
+
+fn parse_markdown(input: &str) -> Result<Vec<Line>, (usize, &'static str)> {
+    let mut lines = Vec::new();
+    for (index, row) in input.lines().enumerate() {
+        let row = row.trim();
+        if row.is_empty() || row.starts_with('#') || row.starts_with("<!--") || row.starts_with('>') {
+            continue;
+        }
+        if row.starts_with(['/', '!', '@']) { return Err((index + 1, "unsupported Markdown dialogue command")); }
+        let Some((speaker, text)) = row.split_once([':', '：']) else {
+            return Err((index + 1, "malformed Markdown dialogue: expected Speaker: text"));
+        };
+        let speaker = speaker.trim();
+        let text = text.trim();
+        if speaker.is_empty() || text.is_empty() {
+            return Err((index + 1, "malformed Markdown dialogue: expected non-empty Speaker: text"));
+        }
+        lines.push(Line { character: speaker.to_owned(), text: text.to_owned() });
+    }
+    Ok(lines)
+}
+
+fn parse_kakiniwa(input: &str) -> Result<Vec<Line>, String> {
+    let root: serde_json::Value = serde_json::from_str(input.strip_prefix('\u{feff}').unwrap_or(input))
+        .map_err(|e| format!("malformed 書き庭 timeline.json: {e}"))?;
+    let object = root.as_object().ok_or("malformed 書き庭 timeline.json: expected object")?;
+    if object.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+        return Err("unsupported 書き庭 timeline.json version (expected 1)".into());
+    }
+    let events = object.get("events").and_then(serde_json::Value::as_array)
+        .ok_or("malformed 書き庭 timeline.json: missing events array")?;
+    let characters = object.get("characters").and_then(serde_json::Value::as_array)
+        .ok_or("malformed 書き庭 timeline.json: missing characters array")?;
+    let names = characters.iter().filter_map(|c| Some((c.get("id")?.as_str()?, c.get("name")?.as_str()?)))
+        .collect::<BTreeMap<_, _>>();
+    let mut lines = Vec::new();
+    for (i, event) in events.iter().enumerate() {
+        let kind = event.get("type").and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("malformed 書き庭 event {}: missing type", i + 1))?;
+        match kind {
+            "serif" => {
+                let text = event.get("text").and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| format!("malformed 書き庭 serif event {}: missing text", i + 1))?;
+                if text.trim().is_empty() { continue; }
+                let speaker = event.get("speaker").and_then(serde_json::Value::as_str)
+                    .and_then(|id| names.get(id).copied())
+                    .or_else(|| event.get("speakerName").and_then(serde_json::Value::as_str)).unwrap_or("");
+                lines.push(Line { character: speaker.into(), text: text.into() });
+            }
+            "stage" | "bg" | "bgm" | "bgm_stop" | "se" | "layout" | "window" | "window_stop"
+            | "prop" | "prop_stop" | "effect" | "portrait" | "custom" => {}
+            _ => return Err(format!("unsupported 書き庭 event type `{kind}` at event {}", i + 1)),
+        }
+    }
+    Ok(lines)
 }
 
 fn caption_speaker(text: &str) -> Option<(&str, &str)> {
@@ -151,6 +216,17 @@ fn parse_txt(input: &str) -> Vec<Line> {
 fn separator(path: &Path) -> u8 {
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tsv")) { b'\t' } else { b',' }
 }
+pub(crate) fn parse_spreadsheet(input: &str) -> Result<Vec<Line>, (usize, &'static str)> {
+    parse_table(input, b'\t', true)
+}
+
+#[test]
+fn spreadsheet_preserves_multiline_cells_and_rejects_extra_columns() {
+    let rows = parse_spreadsheet("A\t\"one\ntwo\"\n#B\tthree").unwrap();
+    assert_eq!(rows[0].text, "one\ntwo");
+    assert_eq!(rows[1].character, "#B");
+    assert_eq!(parse_spreadsheet("A\tone\nB\ttwo\textra").unwrap_err().0, 2);
+}
 
 /// Writes a scenario file, replacing the destination atomically.
 pub fn write(path: &Path, lines: &[Line]) -> Result<(), String> {
@@ -217,6 +293,10 @@ pub fn write(path: &Path, lines: &[Line]) -> Result<(), String> {
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn parse_csv(input: &str, delimiter: u8) -> Result<Vec<Line>, (usize, &'static str)> {
+    parse_table(input, delimiter, false)
+}
+
+fn parse_table(input: &str, delimiter: u8, spreadsheet: bool) -> Result<Vec<Line>, (usize, &'static str)> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let bytes = input.as_bytes();
     let mut rows = Vec::new();
@@ -227,7 +307,10 @@ fn parse_csv(input: &str, delimiter: u8) -> Result<Vec<Line>, (usize, &'static s
     let mut closed = false;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'#' && !quoted && !closed && fields.is_empty() && field.is_empty() {
+        if spreadsheet && !quoted && b == delimiter && !fields.is_empty() {
+            return Err((row_line, "話者と字幕の2列を選択してください"));
+        }
+        if !spreadsheet && b == b'#' && !quoted && !closed && fields.is_empty() && field.is_empty() {
             let end = bytes[i..].iter().position(|byte| matches!(byte, b'\r' | b'\n'));
             let Some(end) = end else { break };
             i += end;
@@ -605,6 +688,26 @@ mod tests {
         fs::write(&path, "\u{feff}WEBVTT\n\nNOTE comment\nignored --> text\n\ncue-id\n00:00.000 --> 00:01.000\n&gt;&gt; A: Hello &amp; bye\n").unwrap();
         assert_eq!(read(&path).unwrap(), [Line { character: "A".into(), text: "Hello & bye".into() }]);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn markdown_ignores_headings_and_rejects_commands_and_notes() {
+        assert_eq!(parse_markdown("# 章\n\nAlice: Hello\nBob：Hi").unwrap(), [
+            Line { character: "Alice".into(), text: "Hello".into() },
+            Line { character: "Bob".into(), text: "Hi".into() },
+        ]);
+        assert!(parse_markdown("<!-- note -->\n").unwrap().is_empty());
+        assert!(parse_markdown("Alice: Hi\n/scene dusk").unwrap_err().1.contains("command"));
+        assert!(parse_markdown("random prose").is_err());
+    }
+
+    #[test]
+    fn reads_kakiniwa_v1_serif_lines_and_skips_non_speech_events() {
+        let json = r#"{"version":1,"title":"T","episode":"E","timing":{},"characters":[{"id":"a","name":"A"}],"events":[{"no":1,"scene":"E","type":"stage","start":0,"seconds":1,"text":"note"},{"no":2,"scene":"E","type":"serif","start":0,"seconds":1,"speaker":"a","speakerName":"Other","text":"Hi"},{"no":3,"scene":"E","type":"serif","start":1,"seconds":0,"speaker":null,"speakerName":"Guest","text":"Yo"},{"no":4,"scene":"E","type":"bg","start":2,"seconds":0,"asset":{"name":"x","path":null}}]}"#;
+        assert_eq!(parse_kakiniwa(json).unwrap(), [
+            Line { character: "A".into(), text: "Hi".into() },
+            Line { character: "Guest".into(), text: "Yo".into() },
+        ]);
     }
 
     #[test]
@@ -1372,8 +1475,10 @@ fn prepare_lines(
         }
         let mut tracks = vec![
             Track { id: audio_track_id, name: audio_track_name.into(), kind: TrackKind::Audio, visible: true, muted: false,
+                audio: Default::default(),
                 color_argb: crate::document::DEFAULT_TRACK_COLOR, volume: 100.0, clips: audio },
             Track { id: text_track_id, name: text_track_name.into(), kind: TrackKind::Text, visible: true, muted: false,
+                audio: Default::default(),
                 color_argb: crate::document::DEFAULT_TRACK_COLOR, volume: 100.0, clips: captions },
         ];
         tracks.extend(portraits);

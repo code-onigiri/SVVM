@@ -570,6 +570,12 @@ pub fn write(project: &Project, output: &Path) -> Result<(), String> {
 }
 
 fn timeline(project: &Project, output: &Path, scene_index: usize) -> Result<Value, String> {
+    if project.camera.is_some() {
+        return Err(format!("{}: SVVM camera settings cannot be represented in YMMP", project.title));
+    }
+    if let Some(track) = project.tracks.iter().find(|track| !crate::document::TrackAudio::is_default(&track.audio)) {
+        return Err(format!("{}: SVVM mixer effects cannot be represented in YMMP", track.name));
+    }
     let tracks = crate::document::persisted_tracks(&project.tracks);
     if tracks.len() > 1000 {
         return Err(format!("{}: YMMP supports at most 1000 tracks", project.title));

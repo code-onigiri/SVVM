@@ -1,11 +1,5 @@
 use serde::Deserialize;
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
@@ -44,8 +38,6 @@ impl Action {
         (Self::Faster, "preview_faster", "プレビューを速くする"),
         (Self::ReloadPlayer, "reload_player", "プレイヤーを再読み込み"),
     ];
-
-
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -66,6 +58,7 @@ struct FileBindings {
     #[serde(default)] preview_slower: Option<String>,
     #[serde(default)] preview_faster: Option<String>,
     #[serde(default)] reload_player: Option<String>,
+    #[serde(default)] obs_hotkeys: std::collections::BTreeMap<String, SpeakerKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,7 +200,7 @@ impl From<SpeakerKey> for String {
 }
 
 #[derive(Clone, Debug)]
-pub struct Shortcuts(Vec<(Action, Binding)>);
+pub struct Shortcuts(Vec<(Action, Binding)>, std::collections::BTreeMap<String, SpeakerKey>);
 
 impl Default for Shortcuts {
     fn default() -> Self { Self::parse(FileBindings::default()).expect("default shortcuts are valid") }
@@ -224,21 +217,7 @@ impl Shortcuts {
             std::io::ErrorKind::NotFound, "neither XDG_CONFIG_HOME nor HOME is set",
         ))?;
         let contents = self.to_json().map_err(std::io::Error::other)?;
-        let parent = path.parent().expect("config file has a parent directory");
-        fs::create_dir_all(parent)?;
-        static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let temporary = parent.join(format!(".shortcuts-{}-{timestamp}-{}.tmp",
-            std::process::id(), TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)));
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
-        let result = (|| {
-            file.write_all(&contents)?;
-            file.sync_all()?;
-            fs::rename(&temporary, path)
-        })();
-        drop(file);
-        if result.is_err() { let _ = fs::remove_file(temporary); }
-        result
+        crate::workspace::Workspace::write_config(&path, &contents)
     }
 
     fn to_json(&self) -> Result<Vec<u8>, serde_json::Error> {
@@ -246,6 +225,9 @@ impl Shortcuts {
         for (action, binding) in &self.0 {
             let key = Action::ALL.iter().find(|(candidate, _, _)| candidate == action).unwrap().1;
             file.insert(key.into(), serde_json::Value::String(binding.label()));
+        }
+        if !self.1.is_empty() {
+            file.insert("obs_hotkeys".into(), serde_json::to_value(&self.1)?);
         }
         serde_json::to_vec_pretty(&file)
     }
@@ -276,7 +258,11 @@ impl Shortcuts {
             }
             bindings.push((action, binding));
         }
-        Ok(Self(bindings))
+        let mut result = Self(bindings, Default::default());
+        for (name, key) in file.obs_hotkeys {
+            result.set_obs(&name, Some(key))?;
+        }
+        Ok(result)
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
@@ -289,13 +275,45 @@ impl Shortcuts {
     }
 
     fn path() -> Option<PathBuf> {
-        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
-            .filter(|path| path.is_absolute());
-        let root = xdg.or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-        Some(root.join("svvm/shortcuts.json"))
+        crate::workspace::config_path().map(|p| p.with_file_name("shortcuts.json"))
+    }
+
+    pub(crate) fn obs_bindings(&self) -> &std::collections::BTreeMap<String, SpeakerKey> {
+        &self.1
+    }
+
+    pub(crate) fn obs_for(&self, key: &str, mods: gpui::Modifiers) -> Option<&str> {
+        if self.1.is_empty() || mods.platform { return None; }
+        let key = SpeakerKey::new(key, mods.secondary(), mods.alt, mods.shift)?;
+        self.1.iter().find(|(_, k)| **k == key).map(|(name, _)| name.as_str())
+    }
+
+    pub(crate) fn bind_obs(&mut self, name: &str, key: &str, mods: gpui::Modifiers) -> Result<(), String> {
+        let key = SpeakerKey::new(key, mods.secondary(), mods.alt, mods.shift)
+            .filter(|_| !mods.platform)
+            .ok_or("Ctrl または Alt と英数字の組み合わせ、もしくは F1〜F24 を指定してください。")?;
+        self.set_obs(name, Some(key))
+    }
+
+    pub(crate) fn set_obs(&mut self, name: &str, key: Option<SpeakerKey>) -> Result<(), String> {
+        let Some(key) = key else {
+            self.1.remove(name);
+            return Ok(());
+        };
+        if name.trim().is_empty() || name.len() > 4096 || name.chars().any(char::is_control) {
+            return Err("OBS ホットキー名が不正です".into());
+        }
+        if self.1.get(name) == Some(&key) { return Ok(()); }
+        if !self.speaker_key_available(key)
+            || (key.ctrl && !key.alt && !key.shift && key.key == SpeakerButton::Alphanumeric(b'o')) {
+            return Err(format!("{} は予約済みか他の操作に割り当て済みです", key.label()));
+        }
+        self.1.insert(name.to_owned(), key);
+        Ok(())
     }
 
     pub(crate) fn speaker_key_available(&self, key: SpeakerKey) -> bool {
+        if self.1.values().any(|k| *k == key) { return false; }
         if let SpeakerButton::Alphanumeric(c) = key.key {
             if key.alt && matches!(c, b'f' | b'e' | b'l' | b't' | b'h') { return false; }
             if key.ctrl && !key.alt && (matches!(c, b's' | b'd') || if key.shift {
@@ -325,18 +343,51 @@ impl Shortcuts {
         self.0.iter().find(|(candidate, _)| *candidate == action)
             .map(|(_, binding)| binding.label()).unwrap_or_default()
     }
-
-    pub fn help_rows(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
-        self.0.iter().map(|(action, binding)| {
-            let label = Action::ALL.iter().find(|(candidate, _, _)| candidate == action).unwrap().2;
-            (label, binding.label())
-        })
+    pub fn rebind(&mut self, action: Action, key: &str, modifiers: gpui::Modifiers) -> Result<(), String> {
+        let binding = Binding::parse(&format!("{}{}{}{}",
+            if modifiers.secondary() { "Ctrl+" } else { "" },
+            if modifiers.shift { "Shift+" } else { "" },
+            if modifiers.alt { "Alt+" } else { "" },
+            key))?;
+        if modifiers.platform || binding.key == "tab" || binding.shadows_reserved() {
+            return Err(format!("{} はエディターの予約キーです", binding.label()));
+        }
+        if let Some(name) = self.obs_for(key, modifiers) {
+            return Err(format!("{} は OBS「{name}」に割り当て済みです", binding.label()));
+        }
+        if let Some((other, _)) = self.0.iter().find(|(other, candidate)| *other != action && *candidate == binding) {
+            let label = Action::ALL.iter().find(|(candidate, _, _)| candidate == other).unwrap().2;
+            return Err(format!("{} は「{}」に割り当て済みです", binding.label(), label));
+        }
+        if let Some((_, current)) = self.0.iter_mut().find(|(candidate, _)| *candidate == action) {
+            *current = binding;
+        } else {
+            self.0.push((action, binding));
+        }
+        Ok(())
     }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obs_assignments_roundtrip_and_never_shadow_commands() {
+        let mut keys = Shortcuts::default();
+        let mods = gpui::Modifiers::default();
+        keys.bind_obs("OBS.StartRecording", "f9", mods).unwrap();
+        assert!(keys.bind_obs("OBS.StopRecording", "f9", mods).is_err());
+        assert!(keys.bind_obs("OBS.StopRecording", "f5", mods).is_err());
+        assert!(keys.rebind(Action::Undo, "f9", mods).is_err());
+        assert!(!keys.speaker_key_available("F9".parse().unwrap()));
+        let mut loaded = Shortcuts::from_json(&keys.to_json().unwrap()).unwrap();
+        assert_eq!(loaded.obs_for("f9", mods), Some("OBS.StartRecording"));
+        loaded.set_obs("OBS.StartRecording", None).unwrap();
+        assert_eq!(loaded.obs_for("f9", mods), None);
+        assert!(loaded.rebind(Action::Undo, "f9", mods).is_ok());
+    }
 
     #[test]
     fn parses_custom_keys_and_rejects_duplicate_or_invalid_bindings() {
@@ -391,6 +442,20 @@ mod tests {
         assert_eq!(saved.label(Action::ReloadPlayer), "");
         assert_eq!(saved.label(Action::Slower), "Ctrl+,");
         assert!(Shortcuts::from_json(br#"{"preview_slower":"Ctrl+Z"}"#).is_err());
+    }
+
+    #[test]
+    fn rebinding_reports_conflicts_and_reset_restores_defaults() {
+        let mut shortcuts = Shortcuts::default();
+        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        assert!(shortcuts.rebind(Action::Undo, "x", ctrl).unwrap_err().contains("切り取り"));
+        shortcuts.rebind(Action::Undo, "u", ctrl).unwrap();
+        assert!(shortcuts.rebind(Action::Redo, "u", ctrl).unwrap_err().contains("元に戻す"));
+        assert!(shortcuts.rebind(Action::Undo, "s", ctrl).unwrap_err().contains("予約キー"));
+        let loaded = Shortcuts::from_json(&shortcuts.to_json().unwrap()).unwrap();
+        assert_eq!(loaded.action_for("u", ctrl), Some(Action::Undo));
+        assert_eq!(loaded.action_for("z", ctrl), None);
+        assert_eq!(Shortcuts::default().action_for("z", ctrl), Some(Action::Undo));
     }
 
     #[test]

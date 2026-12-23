@@ -1,4 +1,5 @@
 use super::{Gallery, schedule_preview};
+mod motion;
 use crate::document::{ClipKind, EditCommand, ItemReplacement, Keyframe, PositionValue, Project, TransformProperty};
 use gpui::{Context, DispatchPhase, HitboxBehavior, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, div, point, prelude::*, px, rgb, rgba};
 
@@ -26,6 +27,7 @@ pub(super) struct Drag {
     gesture: Gesture,
     original: [f32; 4],
     target: [f32; 4],
+    motion: Option<(motion::Recorder, std::time::Instant, u64)>,
 }
 
 impl Drag {
@@ -132,6 +134,8 @@ impl Drag {
         Some(EditCommand::SetClipPosition { clip_id: self.clip_id, frame: self.frame, axes })
     }
 
+    pub(super) fn motion_position(&self) -> [f32; 2] { [self.target[0], self.target[1]] }
+
     fn update_target(&mut self, mouse: Point<Pixels>, snap: bool) -> bool {
         let old = self.target;
         match &mut self.gesture {
@@ -192,10 +196,23 @@ fn nearest(value: f32, targets: impl IntoIterator<Item = f32>, threshold: f32) -
     best
 }
 
+fn projection_at(project: &Project, clip: &crate::document::Clip, frame: u64) -> Option<(f32, [f32; 2])> {
+    let depth = clip.depth_at(frame);
+    let Some(camera) = &project.camera else { return Some((depth.projection()?, [0., 0.])); };
+    if camera.exclude_fixed_captions && clip.is_caption() || (camera.target_layer_start.is_some() || camera.target_layer_end.is_some())
+        && project.tracks.iter().enumerate().any(|(i, t)| (camera.target_layer_start.is_some_and(|n| i < n)
+            || camera.target_layer_end.is_some_and(|n| i > n)) && t.clips.iter().any(|c| c.id == clip.id)) {
+        return Some((depth.projection()?, [0., 0.]));
+    }
+    let ([x, y, z], focal) = camera.view_at(frame, project.width);
+    let distance = focal - (depth.z - z);
+    (distance > 1.).then(|| (focal / distance, [x, y]))
+}
+
 fn has_preview_item(project: &Project, clip: &crate::document::Clip, frame: u64) -> bool {
-    !clip.hidden && clip.depth_at(frame).projection().is_some() && !matches!(clip.kind, ClipKind::Audio) && frame >= clip.start_frame
+    !clip.hidden && !matches!(clip.kind, ClipKind::Audio) && frame >= clip.start_frame
         && frame < clip.start_frame.saturating_add(clip.duration_frames)
-        && !clip.is_expression()
+        && projection_at(project, clip, frame).is_some() && !clip.is_expression()
         && crate::portrait_timeline::active_base(project, clip, frame).is_none()
         && clip.portrait.as_ref().is_none_or(|p| !p.hide_when_no_speech
             || project.tracks.iter().filter(|t| t.visible).flat_map(|t| &t.clips).any(|voice| {
@@ -205,16 +222,18 @@ fn has_preview_item(project: &Project, clip: &crate::document::Clip, frame: u64)
         && (matches!(clip.kind, ClipKind::Text) || clip.source.is_some() || clip.shape.is_some() || clip.scene_ref.is_some() || clip.layer_item.is_some())
 }
 
-fn move_targets(project: &Project, clip_id: u64, frame: u64, canvas: [f32; 2], zoom: f32, projection: f32, values: [f32; 4]) -> [Vec<f32>; 2] {
+fn move_targets(project: &Project, clip_id: u64, frame: u64, canvas: [f32; 2], zoom: f32, projection: f32, origin: [f32; 2], values: [f32; 4]) -> [Vec<f32>; 2] {
     let mut targets = std::array::from_fn(|i| {
         let edge = canvas[i] / (2. * zoom);
-        vec![0., -edge, edge, values[i] * projection]
+        let center = origin[i] * projection;
+        vec![center, center - edge, center + edge, values[i] * projection]
     });
     // ponytail: anchors only; add rendered bounds when preview hit-testing exposes them.
     for clip in project.tracks.iter().filter(|track| track.visible).flat_map(|track| &track.clips) {
-        if clip.id != clip_id && has_preview_item(project, clip, frame) {
-            for (axis, list) in AXES.into_iter().zip(&mut targets) {
-                list.push(clip.value_at(axis, frame) * clip.depth_at(frame).projection().unwrap_or(1.0));
+        if clip.id != clip_id && has_preview_item(project, clip, frame)
+            && let Some((other, _)) = projection_at(project, clip, frame) {
+            for (i, list) in targets.iter_mut().enumerate() {
+                list.push((clip.value_at(AXES[i], frame) - origin[i]) * other + origin[i] * projection);
             }
         }
     }
@@ -236,27 +255,33 @@ pub(super) fn handle(view: &Gallery, canvas: [f32; 2], zoom: f32, cx: &mut Conte
         return None;
     }
     let clip_id = clip.id;
-    let projection = clip.depth_at(frame).projection()?;
-    let values = view.preview_position_drag.as_ref().filter(|drag| drag.clip_id == clip_id && !matches!(drag.gesture, Gesture::Mesh { .. } | Gesture::Line { .. }))
-        .map_or_else(|| [AXES[0], AXES[1], TransformProperty::Scale, TransformProperty::Rotation]
+    let (projection, origin) = projection_at(&view.project, clip, frame)?;
+    let drag = view.preview_position_drag.as_ref().filter(|drag| drag.clip_id == clip_id
+        && !matches!(drag.gesture, Gesture::Mesh { .. } | Gesture::Line { .. }));
+    let values = drag.map_or_else(|| [AXES[0], AXES[1], TransformProperty::Scale, TransformProperty::Rotation]
             .map(|property| clip.value_at(property, frame)), |drag| drag.target);
-    let [x, y] = [canvas[0] / 2. + values[0] * projection * zoom, canvas[1] / 2. + values[1] * projection * zoom];
+    let [x, y] = [0, 1].map(|i| canvas[i] / 2. + (values[i] - origin[i]) * projection * zoom);
     let scale = zoom * projection * values[2] / 100.;
+    let plane_size = || {
+        let full = [view.project.width as f32, view.project.height as f32];
+        if let Some(shape) = clip.geometry_at(frame) {
+            let (w, h) = crate::export::shape_size(clip, shape, &view.project, frame);
+            Some([w, h])
+        } else if let Some(path) = &clip.source && matches!(clip.kind, ClipKind::Video | ClipKind::Image) {
+            let [w, h] = view.mesh_source_size.as_ref().filter(|(p, _, _)| p == path)?.1?;
+            let fit = if clip.native_image_size { 1. } else { (full[0]/w).min(full[1]/h) };
+            Some([w*fit, h*fit])
+        } else {
+            Some(full)
+        }
+    };
     if scale > 0. && let Some((index, effect)) = clip.effects.iter().enumerate()
         .filter(|(_, effect)| !effect.is_audio()).nth(view.effect_rows[0])
         && effect.enabled()
         && let crate::document::ClipEffect::Standard(data) = effect.base()
         && let Some([nx, ny]) = data.mesh_size
     {
-        let full = [view.project.width as f32, view.project.height as f32];
-        let [w, h] = if let Some(shape) = clip.geometry_at(frame) {
-            let (width, height) = crate::export::shape_size(clip, shape, &view.project, frame);
-            [width, height]
-        } else if let Some(path) = &clip.source && matches!(clip.kind, ClipKind::Video | ClipKind::Image) {
-            let [w, h] = view.mesh_source_size.as_ref().filter(|(p, _, _)| p == path)?.1?;
-            let fit = if clip.native_image_size { 1. } else { (full[0]/w).min(full[1]/h) };
-            [w*fit, h*fit]
-        } else { full };
+        let [w, h] = plane_size()?;
         let angle = values[3].to_radians();
         let (sin, cos) = angle.sin_cos();
         let flip = if clip.flip_horizontal { -1. } else { 1. };
@@ -279,7 +304,7 @@ pub(super) fn handle(view: &Gallery, canvas: [f32; 2], zoom: f32, cx: &mut Conte
                     window.focus(&view.focus_handle);
                     view.mesh_point = node;
                     let gesture = Gesture::Mesh { start: event.position, index, node, scale, angle, flip };
-                    view.preview_position_drag = Some(Drag { clip_id, frame, gesture, original, target: original });
+                    view.preview_position_drag = Some(Drag { clip_id, frame, gesture, original, target: original, motion: None });
                     cx.stop_propagation();
                     cx.notify();
                 }))
@@ -322,21 +347,61 @@ pub(super) fn handle(view: &Gallery, canvas: [f32; 2], zoom: f32, cx: &mut Conte
                         window.focus(&view.focus_handle);
                         let gesture = Gesture::Line { start: event.position, node, handle, scale, angle, flip,
                             animate: event.modifiers.control };
-                        view.preview_position_drag = Some(Drag { clip_id, frame, gesture, original, target: original });
+                        view.preview_position_drag = Some(Drag { clip_id, frame, gesture, original, target: original, motion: None });
                         cx.stop_propagation();
                         cx.notify();
                     })));
             }
         }
     }
-    Some(layer.children(HANDLES.map(|(mode, dx, dy, icon, label)| {
+    let mut handles = HANDLES;
+    if let Some(drag) = drag {
+        let label = match drag.gesture {
+            Gesture::Move { .. } => format!("X {:.1}   Y {:.1}", values[0], values[1]),
+            Gesture::Rotate { .. } => {
+                let (sin, cos) = (values[3] - drag.original[3]).to_radians().sin_cos();
+                for (_, dx, dy, ..) in &mut handles {
+                    (*dx, *dy) = (*dx * cos - *dy * sin, *dx * sin + *dy * cos);
+                }
+                format!("{:.1}°", values[3])
+            }
+            Gesture::Scale { .. } => format!("{:.1}%", values[2]),
+            Gesture::Line { .. } | Gesture::Mesh { .. } => unreachable!(),
+        };
+        // Draw source bounds in the UI thread; compositing may trail the pointer.
+        if !matches!(clip.kind, ClipKind::Text) && scale > 0. && let Some([w, h]) = plane_size() {
+            let (sin, cos) = values[3].to_radians().sin_cos();
+            layer = layer.child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+                let corner = |u: f32, v: f32| bounds.origin + point(
+                    px(x + (u * w * cos - v * h * sin) * scale),
+                    px(y + (u * w * sin + v * h * cos) * scale),
+                );
+                for (width, color) in [(3., 0x14141490), (1., 0xffffffef)] {
+                    let mut outline = gpui::PathBuilder::stroke(px(width));
+                    outline.move_to(corner(-0.5, -0.5));
+                    outline.line_to(corner(0.5, -0.5));
+                    outline.line_to(corner(0.5, 0.5));
+                    outline.line_to(corner(-0.5, 0.5));
+                    outline.close();
+                    if let Ok(path) = outline.build() { window.paint_path(path, rgba(color)); }
+                }
+            }).absolute().inset_0());
+        }
+        let gap = if matches!(drag.gesture, Gesture::Rotate { .. }) { 48. } else { 14. };
+        layer = layer.child(div().absolute().left(px(x + gap)).top(px(y + 14.))
+            .bg(rgba(0x141414d0)).text_color(rgb(0xffffff)).text_size(px(12.))
+            .px(px(5.)).py(px(2.)).whitespace_nowrap().child(label));
+    }
+    Some(layer.children(handles.map(|(mode, dx, dy, icon, label)| {
         let offset = point(px(dx), px(dy));
         let drag_editor = editor.clone();
         div().id(label).absolute().left(px(x + dx - 9.)).top(px(y + dy - 9.))
             .size(px(18.)).flex().items_center().justify_center().border_1()
             .border_color(rgb(0xffffff)).bg(rgba(0x141414b0)).text_color(rgb(0xffffff))
             .text_size(px(14.)).cursor(gpui::CursorStyle::OpenHand).child(icon)
-            .tooltip(move |_, cx| cx.new(|_| super::EditorTooltip { text: label.into(), theme }).into())
+            .when(drag.is_none(), |handle| handle.tooltip(move |_, cx| {
+                cx.new(|_| super::EditorTooltip { text: label.into(), theme }).into()
+            }))
             .child(gpui::canvas(
                 |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
                 move |_, hitbox, window, _| {
@@ -350,13 +415,23 @@ pub(super) fn handle(view: &Gallery, canvas: [f32; 2], zoom: f32, cx: &mut Conte
                             let gesture = match mode {
                                 Mode::Move => Gesture::Move { start: event.position, zoom, projection,
                                     targets: if view.preview_snap {
-                                        move_targets(&view.project, clip_id, frame, canvas, zoom, projection, values)
+                                        move_targets(&view.project, clip_id, frame, canvas, zoom, projection, origin, values)
                                     } else { Default::default() } },
                                 Mode::Scale => Gesture::Scale { center, radius: length(previous).max(1.) },
                                 Mode::Rotate => Gesture::Rotate { center, previous, angle: 0. },
                             };
+                            let motion = (matches!(mode, Mode::Move) && event.modifiers.alt).then(|| (
+                                motion::Recorder::default(), std::time::Instant::now(),
+                                view.project.tracks.iter().flat_map(|track| &track.clips)
+                                    .find(|clip| clip.id == clip_id)
+                                    .map_or(frame, |clip| clip.start_frame.saturating_add(clip.duration_frames).saturating_sub(1))
+                            ));
+                            let mut motion = motion;
+                            if let Some((recorder, _, _)) = &mut motion {
+                                recorder.record(frame, [values[0], values[1]]);
+                            }
                             view.preview_position_drag = Some(Drag { clip_id, frame, gesture,
-                                original: values, target: values });
+                                original: values, target: values, motion });
                             cx.stop_propagation();
                             cx.notify();
                         });
@@ -372,8 +447,14 @@ pub(super) fn update(view: &mut Gallery, event: &MouseMoveEvent, cx: &mut Contex
         cancel(view, cx);
         return;
     }
-    if drag.update_target(event.position, view.preview_snap && !event.modifiers.shift) {
-        schedule_preview(view, cx);
+    let changed = drag.update_target(event.position, view.preview_snap && !event.modifiers.shift);
+    if let Some((recorder, started, last_frame)) = &mut drag.motion {
+        let frame = motion::frame_at(drag.frame, started.elapsed(), view.project.frame_rate_num, view.project.frame_rate_den, *last_frame);
+        recorder.record(frame, [drag.target[0], drag.target[1]]);
+    }
+    if changed {
+        // Let the in-flight draft reach the screen even when input outruns rendering.
+        super::queue_preview(view, false, cx);
         cx.notify();
     }
 }
@@ -387,8 +468,27 @@ pub(super) fn cancel(view: &mut Gallery, cx: &mut Context<Gallery>) {
 
 pub(super) fn finish(view: &mut Gallery, event: &MouseUpEvent, cx: &mut Context<Gallery>) {
     let Some(mut drag) = view.preview_position_drag.take() else { return };
-    let mut redraw = drag.update_target(event.position, view.preview_snap && !event.modifiers.shift);
-    if matches!(drag.gesture, Gesture::Line { .. }) { redraw = true; }
+    drag.update_target(event.position, view.preview_snap && !event.modifiers.shift);
+    if let Some((mut recorder, started, last_frame)) = drag.motion.take() {
+        let frame = motion::frame_at(drag.frame, started.elapsed(), view.project.frame_rate_num, view.project.frame_rate_den, last_frame);
+        recorder.record(frame, drag.motion_position());
+        let result = recorder.command(&view.project, drag.clip_id, 1.)
+            .ok_or_else(|| "記録できる座標がありません".to_owned())
+            .and_then(|(command, summary)| view.history.execute(&mut view.project, command).map(|()| summary));
+        match result {
+            Ok(summary) => {
+                super::schedule_autosave(view, cx);
+                view.motion_report = summary;
+                view.status = "軌跡を記録しました";
+            }
+            Err(error) => {
+                super::report_project_error(view, "軌跡を記録できませんでした", error);
+                schedule_preview(view, cx);
+            }
+        }
+        cx.notify();
+        return;
+    }
     if let Some(command) = drag.command(&view.project) {
         if view.history.execute(&mut view.project, command).is_ok() {
             view.status = match drag.gesture {
@@ -399,11 +499,12 @@ pub(super) fn finish(view: &mut Gallery, event: &MouseUpEvent, cx: &mut Context<
                 Gesture::Rotate { .. } => "プレビュー上で回転角を変更しました",
             };
             super::schedule_autosave(view, cx);
-        } else {
-            redraw = true;
+            cx.notify();
+            return;
         }
     }
-    if redraw { schedule_preview(view, cx); }
+    // Returning to the origin creates no edit, but a draft may still be visible.
+    schedule_preview(view, cx);
     cx.notify();
 }
 
@@ -446,7 +547,7 @@ mod tests {
         let mut drag = Drag { clip_id: 903, frame: 8,
             gesture: Gesture::Line { start: Point::default(), node: 1, handle: 0, scale: 2.,
                 angle: 0., flip: -1., animate: true },
-            original: [50., 0., 0., 0.], target: [50., 0., 0., 0.] };
+            original: [50., 0., 0., 0.], target: [50., 0., 0., 0.], motion: None };
         drag.update_target(point(px(-40.), px(0.)), false);
         let mut history = History::default();
         let edit = drag.command(&project).unwrap();
@@ -476,7 +577,7 @@ mod tests {
         mesh.mesh_size = Some([3, 3]);
         mesh.values.resize(19, 0.);
         clip.effects = vec![crate::document::ClipEffect::Standard(Box::new(mesh))];
-        let mut drag = Drag { clip_id: clip.id, frame: 0, original: [0.; 4], target: [0.; 4],
+        let mut drag = Drag { clip_id: clip.id, frame: 0, original: [0.; 4], target: [0.; 4], motion: None,
             gesture: Gesture::Mesh { start: Point::default(), index: 0, node: 8, scale: 0.5,
                 angle: std::f32::consts::FRAC_PI_2, flip: -1. } };
         let original = clip.effects.clone();
@@ -502,7 +603,7 @@ mod tests {
         ];
         let original = serde_json::to_value(&project).unwrap();
         let drag = Drag { clip_id, frame: 5, gesture: Gesture::Move { start: Default::default(), zoom: 0.5, projection: 1.0, targets: Default::default() },
-            original: [5., 10., 100., 0.], target: [45., 30., 100., 0.] };
+            original: [5., 10., 100., 0.], target: [45., 30., 100., 0.], motion: None };
         let mut history = History::default();
         let command = drag.command(&project).unwrap();
         history.execute(&mut project, command).unwrap();
@@ -515,8 +616,27 @@ mod tests {
     }
 
     #[test]
+    fn preview_handles_snap_to_the_camera_center_and_ignore_hidden_depths() {
+        let mut project = Project::sample();
+        project.camera = Some(crate::document::CameraSettings {
+            position: [50., -20., 100.], focal_length: 500., ..Default::default()
+        });
+        let mut clip = crate::document::clip(12, "target", 0, 10, ClipKind::Image);
+        clip.depth.z = 350.;
+        let (projection, origin) = projection_at(&project, &clip, 0).unwrap();
+        assert_eq!(projection, 2.);
+        let targets = move_targets(&project, clip.id, 0, [640., 360.], 1., projection, origin, [0.; 4]);
+        let mut drag = Drag { clip_id: clip.id, frame: 0, original: [0.; 4], target: [0.; 4], motion: None,
+            gesture: Gesture::Move { start: Point::default(), zoom: 1., projection, targets } };
+        drag.update_target(point(px(99.), px(-41.)), true);
+        assert_eq!(&drag.target[..2], &[50., -20.]);
+        clip.depth.z = 600.;
+        assert!(projection_at(&project, &clip, 0).is_none());
+    }
+
+    #[test]
     fn projected_move_drag_uses_screen_distance_for_position_and_snap() {
-        let mut drag = Drag { clip_id: 1, frame: 0, original: [0., 0., 100., 0.], target: [0., 0., 100., 0.],
+        let mut drag = Drag { clip_id: 1, frame: 0, original: [0., 0., 100., 0.], target: [0., 0., 100., 0.], motion: None,
             gesture: Gesture::Move { start: Point::default(), zoom: 1.0, projection: 0.5, targets: [vec![10.], vec![]] } };
         assert!(drag.update_target(point(px(19.), px(0.)), true));
         assert_eq!(drag.target[0], 38.); // outside the 4 px screen-space threshold
@@ -530,7 +650,7 @@ mod tests {
         let clip_id = project.tracks[0].clips[0].id;
         let center = point(px(200.), px(200.));
         let values = [0., 0., 100., 0.];
-        let mut drag = Drag { clip_id, frame: 5, original: values, target: values,
+        let mut drag = Drag { clip_id, frame: 5, original: values, target: values, motion: None,
             gesture: Gesture::Scale { center, radius: 36. } };
         assert!(drag.update_target(center + point(px(54.), px(0.)), true));
         let mut history = History::default();
@@ -540,7 +660,7 @@ mod tests {
         assert!(history.undo(&mut project).unwrap());
         assert_eq!(project.value_at(clip_id, TransformProperty::Scale, 5), Some(100.));
 
-        let mut drag = Drag { clip_id, frame: 5, original: values, target: values,
+        let mut drag = Drag { clip_id, frame: 5, original: values, target: values, motion: None,
             gesture: Gesture::Rotate { center, previous: point(px(-36.), px(1.)), angle: 0. } };
         assert!(!drag.update_target(center, true));
         assert!(drag.update_target(center + point(px(-36.), px(-1.)), true));
@@ -554,7 +674,7 @@ mod tests {
 
     #[test]
     fn snap_uses_screen_distance_and_can_be_bypassed_at_the_same_pointer() {
-        let mut drag = Drag { clip_id: 1, frame: 0, original: [30., 5., 100., 0.], target: [30., 5., 100., 0.],
+        let mut drag = Drag { clip_id: 1, frame: 0, original: [30., 5., 100., 0.], target: [30., 5., 100., 0.], motion: None,
             gesture: Gesture::Move { start: Point::default(), zoom: 0.5, projection: 1.0, targets: [vec![0., 25.], vec![0., 5.]] } };
         let mouse = point(px(-13.), px(4.));
         assert!(drag.update_target(mouse, true));
@@ -604,7 +724,7 @@ mod tests {
         project.tracks.push(other_track);
         let mut history = History::default();
 
-        let mut drag = Drag { clip_id: 10_001, frame: 7, original: [3., 4., 100., 0.], target: [3., 4., 100., 0.],
+        let mut drag = Drag { clip_id: 10_001, frame: 7, original: [3., 4., 100., 0.], target: [3., 4., 100., 0.], motion: None,
             gesture: Gesture::Move { start: Point::default(), zoom: 1., projection: 1., targets: Default::default() } };
         drag.update_target(point(px(12.), px(8.)), false);
         let command = drag.command(&project).unwrap();

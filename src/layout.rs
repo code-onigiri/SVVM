@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Preset {
+    #[serde(default)]
+    pub(crate) dock: Option<crate::dock::Dock>,
     pub(crate) preview_width: Option<f32>,
     pub(crate) preview_height: f32,
     pub(crate) preview_visible: bool,
@@ -26,6 +28,7 @@ impl Preset {
         let valid = |value: f32| value.is_finite() && value > 0.0;
         if preset.preview_width.is_some_and(|width| !valid(width))
             || !valid(preset.preview_height)
+            || preset.dock.as_ref().is_some_and(|dock| !dock.valid())
             || !valid(preset.layer_height)
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid layout dimensions"));
@@ -33,10 +36,11 @@ impl Preset {
         Ok(preset)
     }
 
-    pub(crate) fn save(self, path: &Path) -> io::Result<()> {
+    pub(crate) fn save(&self, path: &Path) -> io::Result<()> {
         let valid = |value: f32| value.is_finite() && value > 0.0;
         if self.preview_width.is_some_and(|width| !valid(width))
             || !valid(self.preview_height)
+            || self.dock.as_ref().is_some_and(|dock| !dock.valid())
             || !valid(self.layer_height)
         {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid layout dimensions"));
@@ -54,6 +58,7 @@ mod tests {
     fn preset_round_trip_and_invalid_input() {
         let path = std::env::temp_dir().join(format!("svvm-layout-{}.json", std::process::id()));
         let preset = Preset {
+            dock: Some(crate::dock::Dock::legacy(Some(640.), 360., crate::workspace::InspectorDock::Left)),
             preview_width: Some(640.), preview_height: 360., preview_visible: false,
             inspector_visible: true, inspector_dock: crate::workspace::InspectorDock::Left,
             tool_titles_visible: false, status_bar_hidden: true, always_show_scene_tabs: true, compact_dialogue: true, layer_height: 28.,

@@ -155,7 +155,8 @@ mod tests {
     #[test]
     fn reports_nonzero_exit() {
         let script = Script::new("echo bad >&2; exit 7");
-        assert!(run(&script.0, &serde_json::Value::Null).unwrap_err().contains("bad"));
+        let error = run(&script.0, &serde_json::Value::Null).unwrap_err();
+        assert!(error.contains("bad") && error.contains("exit status: 7"), "{error}");
     }
 
     #[test]

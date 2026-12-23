@@ -69,6 +69,7 @@ mod tests {
     fn project(clips: Vec<Clip>, additional_scenes: Vec<Project>) -> Project {
         Project {
             schema_version: 1, title: String::new(), width: 1, height: 1,
+            camera: None,
             frame_rate_num: 30, frame_rate_den: 1, scale: 100.0, rotation: 0.0,
             audio_sample_rate: crate::document::DEFAULT_AUDIO_SAMPLE_RATE,
             position_x: 0.0, position_y: 0.0, opacity: 100.0,
@@ -78,6 +79,7 @@ mod tests {
             selected_timeline_index: 0, layout_xml: None, tool_states: None, characters: None,
             collapsed_groups: Vec::new(),
             tracks: vec![Track {
+                audio: Default::default(),
                 id: 1, name: String::new(), kind: TrackKind::Video,
                 visible: false, muted: true, color_argb: crate::document::DEFAULT_TRACK_COLOR,
                 volume: 100.0, clips,

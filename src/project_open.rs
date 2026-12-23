@@ -253,12 +253,59 @@ mod tests {
     }
 }
 
+pub(super) fn convert_file(format: &str, input: &Path, output: &Path) -> Result<Project, String> {
+    convert_with_previous(format, input, output, None)
+}
+
+pub(super) fn convert_with_previous(format: &str, input: &Path, output: &Path, previous: Option<Project>) -> Result<Project, String> {
+    if output.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("json")) || std::fs::symlink_metadata(output).is_ok() {
+        return Err("変換先には未使用の .json ファイルを指定してください。".into());
+    }
+    let staging = crate::export::TemporaryAssets::create(output)?;
+    crate::packages::require(match format {
+        "psd" => "portrait",
+        "vvproj" | "aisp" => "speech",
+        "obs" => "recording",
+        _ => "interchange",
+    })?;
+    let assets = if matches!(format, "psd" | "vvproj" | "aisp") {
+        let dir = std::path::absolute(output).map_err(|e| e.to_string())?.with_added_extension("assets");
+        std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        Some(crate::export::TemporaryAssets(dir))
+    } else { None };
+    let project = match format {
+        "ymmp" => crate::ymmp::import(input, output)?,
+        "psd" => if let Some(mut project) = previous {
+            crate::psd::refresh(&mut project, input, &assets.as_ref().unwrap().0)?;
+            project
+        } else { crate::psd::import(input, &assets.as_ref().unwrap().0)? },
+        "obs" => crate::obs::import(input, output)?,
+        "exo" => crate::exo::import(input, output)?,
+        "vvproj" | "aisp" => crate::vvproj::import(input, &assets.as_ref().unwrap().0, previous, format == "aisp")?,
+        _ => return Err("PSD、OBS録画、EXO、VOICEVOX、AivisSpeech のいずれかを選択してください。".into()),
+    };
+    // Conversion may run for minutes. Publish without replacing a file created meanwhile.
+    let temporary = staging.0.join("project.json");
+    project.save(&temporary)?;
+    std::fs::hard_link(temporary, output).map_err(|e| format!("{}: {e}", output.display()))?;
+    if let Some(mut assets) = assets { assets.0.clear(); }
+    Ok(project)
+}
+
+pub(super) fn convert(view: &mut Gallery, _: &mut Window, cx: &mut Context<Gallery>) {
+    choose_project(view, true, cx);
+}
+
 pub(super) fn open(view: &mut Gallery, _window: &mut Window, cx: &mut Context<Gallery>) {
+    choose_project(view, false, cx);
+}
+
+fn choose_project(view: &mut Gallery, convert: bool, cx: &mut Context<Gallery>) {
     let receiver = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
         multiple: false,
-        prompt: Some("SVVMまたはYMM4のプロジェクトを開く".into()),
+        prompt: Some(if convert { "変換元を選択（vvproj は音声を再合成）" } else { "SVVMまたはYMM4のプロジェクトを開く" }.into()),
     });
     let key = view.project_key.clone();
     let generation = view.autosave_generation;
@@ -268,10 +315,29 @@ pub(super) fn open(view: &mut Gallery, _window: &mut Window, cx: &mut Context<Ga
         let result = match selection {
             Ok(Some(mut paths)) => {
                 let Some(path) = paths.pop() else { return };
-                cx.background_executor().spawn(async move {
-                    let project = load(&path)?;
-                    Ok((path, project))
-                }).await
+                if convert {
+                    let name = path.with_extension("svvm.json");
+                    let Ok(prompt) = this.update(cx, |_, cx| cx.prompt_for_new_path(
+                        path.parent().unwrap_or(Path::new(".")), name.file_name().and_then(|s| s.to_str()))) else { return };
+                    let Ok(Ok(Some(output))) = prompt.await else { return };
+                    let _ = this.update(cx, |view, cx| {
+                        view.status = "プロジェクトを変換中…";
+                        cx.notify();
+                    });
+                    cx.background_executor().spawn(async move {
+                        let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                        let format = match extension.as_str() {
+                            "mkv" | "mov" | "mp4" | "flv" | "webm" | "ts" => "obs",
+                            other => other,
+                        };
+                        convert_file(format, &path, &output).map(|project| (output, project))
+                    }).await
+                } else {
+                    cx.background_executor().spawn(async move {
+                        let project = load(&path)?;
+                        Ok((path, project))
+                    }).await
+                }
             }
             Ok(None) => return,
             Err(error) => Err(error),

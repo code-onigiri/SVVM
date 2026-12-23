@@ -15,6 +15,21 @@ mod meter_dsp;
 mod meter_ui;
 mod audio_spectrum;
 mod cli;
+mod psd;
+mod obs;
+mod obs_keys;
+mod spine;
+mod production_tools;
+mod anchors;
+mod vvproj;
+mod exo;
+mod credits;
+mod labels;
+mod watch_input;
+mod auto_sfx;
+mod numeric_motion;
+mod array_shapes;
+mod letter_motion;
 mod document;
 mod export;
 mod recovery;
@@ -29,6 +44,15 @@ mod voice;
 mod voice_defaults;
 mod playback_clock;
 mod preview_queue;
+mod gpu_preview;
+mod media_bin;
+mod curves;
+mod mixer;
+mod render_queue;
+mod hardware;
+mod transcribe;
+mod tracking;
+mod camera;
 mod speed;
 use preview_queue::{queue_preview, schedule_preview};
 mod playback_editor;
@@ -67,9 +91,12 @@ mod item_placement;
 mod character_editor;
 mod plugins;
 mod plugin_editor;
+mod packages;
 use plugins::launch_plugin;
-use plugins::live::{apply_plugin_effect, clear_plugin_preview, preview_plugin_effect};
+use plugins::live::{clear_plugin_preview, preview_plugin_effect};
 mod scenario_editor;
+mod script_list;
+use script_list::cloud_sync;
 mod mouth_editor;
 mod srt_actions;
 mod clip_template;
@@ -83,6 +110,8 @@ mod preview_menu;
 mod property_menu;
 mod popup;
 mod workspace;
+mod dock;
+use dock::{EditorPane, focus_dialogue};
 mod layout;
 mod timeline_grid;
 mod timeline_snap;
@@ -108,6 +137,7 @@ mod text_file;
 mod media_import;
 use media_import::{import_paths, media_direction_toggle, open_media_import, probe_import_media};
 mod shortcuts;
+mod shortcut_editor;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use document::{LayerItem, TransitionSide, TransitionStyle};
@@ -145,6 +175,10 @@ fn button_key_handler(
 }
 
 const TIMELINE_WINDOW_X: f32 = 100.0;
+const MIN_TIMELINE_ZOOM: f32 = 0.01;
+const MAX_TIMELINE_ZOOM: f32 = 256.;
+const MAX_PREVIEW_ZOOM: f32 = 64.;
+const MAX_LAYER_HEIGHT: f32 = 16_384.;
 const INSPECTOR_ROW_HEIGHT: f32 = 26.;
 const INSPECTOR_PADDING: f32 = 8.;
 const INSPECTOR_LABEL_WIDTH: f32 = 80.;
@@ -300,6 +334,7 @@ fn run_editor_command(view: &mut Gallery, command: EditorCommand, window: &Windo
             let old_rate = [view.project.frame_rate_num, view.project.frame_rate_den];
             match if redo { view.history.redo(&mut view.project) } else { view.history.undo(&mut view.project) } {
                 Ok(true) => {
+                    preview_queue::invalidate_cache();
                     view.status = if redo { "Redo" } else { "Undo" };
                     if let Some(left) = scene_swap { sync_scene_swap(view, left); }
                     if let Some((index, count, insert)) = scene_change {
@@ -420,7 +455,7 @@ fn run_editor_command(view: &mut Gallery, command: EditorCommand, window: &Windo
             false
         }
         EditorCommand::SelectNeighbor(direction) => {
-            let viewport = timeline_visible_frames(view, f32::from(window.bounds().size.width));
+            let viewport = timeline_visible_frames(view);
             if let Some((layer, clip)) = view.selected_clip.and_then(|id| {
                 direction.target(&view.project, id, view.timeline_origin_frame, viewport, &view.folded_layers())
             }) {
@@ -606,7 +641,11 @@ fn run_editor_command(view: &mut Gallery, command: EditorCommand, window: &Windo
             false
         }
         EditorCommand::ResizeLayer { taller } => {
-            let height = (view.layer_height + if taller { 1. } else { -1. }).clamp(14., 512.);
+            let height = if taller {
+                (view.layer_height + 1.).min(MAX_LAYER_HEIGHT)
+            } else {
+                (view.layer_height - 1.).max(14.)
+            };
             if height != view.layer_height {
                 set_layer_height(view, height);
                 save_workspace(view);
@@ -624,11 +663,9 @@ fn run_editor_command(view: &mut Gallery, command: EditorCommand, window: &Windo
         }
         EditorCommand::PreviewZoom { factor } => {
             view.preview_zoom = factor.map(|factor| {
-                let size = window.bounds().size;
-                let (width, _) = editor_column_widths(size.width.into(), view.preview_width, view.inspector_visible);
-                let height = view.preview_height.clamp(120., preview_height_budget(size.height.into(), view.status_bar_hidden) - 120.);
+                let (width, height) = view.preview_size();
                 let (_, _, scale) = preview_canvas(width, height, view.project.width, view.project.height, view.preview_zoom);
-                (scale * factor).clamp(0.01, 8.)
+                (scale * factor).clamp(0.01, scale.max(MAX_PREVIEW_ZOOM))
             });
             if view.preview_zoom.is_none() {
                 view.preview_pan = gpui::Point::default();
@@ -646,13 +683,13 @@ fn run_editor_command(view: &mut Gallery, command: EditorCommand, window: &Windo
     cx.notify();
 }
 
-fn timeline_visible_frames(view: &Gallery, width: f32) -> u64 {
-    let (width, _) = editor_column_widths(width, view.preview_width, view.inspector_visible);
-    ((width - TIMELINE_WINDOW_X).max(1.0) / view.timeline_zoom.max(0.001)).ceil() as u64
+fn timeline_visible_frames(view: &Gallery) -> u64 {
+    let width = view.panel_bounds[EditorPane::Timeline as usize].w;
+    ((width - TIMELINE_WINDOW_X).max(1.0) / view.timeline_zoom.clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM)).ceil() as u64
 }
 
-fn reveal_playhead(view: &mut Gallery, window: &Window) {
-    let frames = timeline_visible_frames(view, f32::from(window.bounds().size.width));
+fn reveal_playhead(view: &mut Gallery, _window: &Window) {
+    let frames = timeline_visible_frames(view);
     view.timeline_origin_frame = playback_clock::seek_origin(view.timeline_origin_frame, frames, view.project.current_frame);
 }
 
@@ -684,6 +721,18 @@ fn apply_appearance(view: &mut Gallery, dialogue: bool, cx: &mut Context<Gallery
     }
     cx.notify();
 }
+fn add_acting(view: &mut Gallery, build: fn(&Project, &Clip) -> Result<EditCommand, String>, cx: &mut Context<Gallery>) {
+    let Some((_, base)) = selected_clip_in_project(view) else { return };
+    match build(&view.project, base).and_then(|edit| view.history.execute(&mut view.project, edit)) {
+        Ok(()) => {
+            schedule_autosave(view, cx);
+            view.status = "立ち絵にモーションを追加しました（Ctrl+Z で元に戻す）";
+        }
+        Err(error) => report_project_error(view, "モーションを追加できませんでした", error),
+    }
+    cx.notify();
+}
+
 fn create_portrait(view: &mut Gallery, single_dialogue: bool, window: &mut Window, cx: &mut Context<Gallery>) {
     let Some((_, pose)) = selected_clip_in_project(view) else { return };
     let result = portrait_timeline::portrait_track(&view.project, pose, single_dialogue).and_then(|track| {
@@ -913,19 +962,6 @@ fn cursor_split_uses_the_frame_under_the_mouse_even_when_zoomed_and_scrolled() {
     assert_eq!(timeline_cursor_frame(450, 1.25, cursor(-20.), TIMELINE_WINDOW_X), 450);
     assert_eq!(timeline_cursor_frame(450, 0.5, px(523.25), 513.), 470);
 }
-#[test]
-fn timeline_header_coordinates_follow_inspector_docking() {
-    assert_eq!(timeline_window_x(workspace::InspectorDock::Right, true, 320.), TIMELINE_WINDOW_X);
-    assert_eq!(timeline_window_x(workspace::InspectorDock::Left, true, 320.), TIMELINE_WINDOW_X + 323.);
-    assert_eq!(timeline_window_x(workspace::InspectorDock::Left, false, 0.), TIMELINE_WINDOW_X);
-}
-
-#[test]
-fn inspector_slider_coordinates_follow_docking() {
-    assert_eq!(inspector_slider_left(1080., 300., workspace::InspectorDock::Right), 945.);
-    assert_eq!(inspector_slider_left(1080., 300., workspace::InspectorDock::Left), INSPECTOR_SLIDER_START);
-}
-
 fn toggle_timeline_transform_frame(view: &mut Gallery, clip_id: u64, frame: u64, cursor: gpui::Pixels, timeline_window_x: f32, cx: &mut Context<Gallery>) {
     let Some((_, clip)) = selected_clip_in_project(view).filter(|(_, clip)| clip.id == clip_id) else { return };
     if frame <= clip.start_frame || frame - clip.start_frame >= clip.duration_frames { return; }
@@ -951,25 +987,6 @@ fn inspector_row() -> gpui::Div {
 
 fn inspector_slider_width(panel_width: f32) -> f32 {
     (panel_width - INSPECTOR_SLIDER_START - INSPECTOR_PADDING - 26.).max(16.)
-}
-
-fn inspector_slider_left(window_width: f32, panel_width: f32, dock: workspace::InspectorDock) -> f32 {
-    match dock {
-        workspace::InspectorDock::Left => INSPECTOR_SLIDER_START,
-        workspace::InspectorDock::Right => window_width - panel_width - 2. + INSPECTOR_SLIDER_START,
-    }
-}
-
-fn inspector_slide_offset(position: gpui::Pixels, window: &Window, panel_width: f32, dock: workspace::InspectorDock) -> f32 {
-    f32::from(position) - inspector_slider_left(f32::from(window.bounds().size.width), panel_width, dock)
-}
-
-fn timeline_window_x(dock: workspace::InspectorDock, inspector_visible: bool, inspector_width: f32) -> f32 {
-    TIMELINE_WINDOW_X + if dock == workspace::InspectorDock::Left && inspector_visible {
-        inspector_width + 3.
-    } else {
-        0.
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1362,6 +1379,8 @@ struct Gallery {
     expression_edit: Option<expression_editor::Edit>,
     project_io_error: Option<String>,
     shortcuts: shortcuts::Shortcuts,
+    shortcut_recording: Option<shortcuts::Action>,
+    shortcut_error: Option<String>,
     editing: Option<NumberEdit>,
     collapsed_inspector_sections: BTreeSet<&'static str>,
     project: Project,
@@ -1380,11 +1399,23 @@ struct Gallery {
     inline_text_edit: Option<InlineTextEdit>,
     playback_edit: Option<playback_editor::Edit>,
     character_edit: Option<character_editor::Edit>,
+    media_bin: Option<media_bin::Edit>,
+    curves: Option<curves::Edit>,
+    mixer: Option<mixer::Edit>,
+    render_queue: Option<render_queue::Edit>,
+    render_jobs: render_queue::Jobs,
+    encoder: hardware::Encoder,
+    transcribe: Option<transcribe::Edit>,
+    tracking: Option<tracking::Edit>,
+    camera: Option<camera::Edit>,
+    plugin_effect_index: Option<usize>,
     plugin_edit: Option<plugin_editor::Edit>,
     plugin_panels: plugin_editor::Panels,
     plugin_preview: Option<(usize, u64, plugins::Effect)>,
     plugin_busy: bool,
+    packages: packages::Packages,
     plugin_report: String,
+    motion_report: String,
     plugin_menu: Vec<plugins::Plugin>,
     video_info_edit: Option<project_open::VideoInfoEdit>,
     scenario_edit: Option<scenario_editor::Edit>,
@@ -1396,6 +1427,9 @@ struct Gallery {
     item_colors: item_color_editor::ItemColors,
     space_edit: Option<space_editor::Edit>,
     search_edit: Option<search_editor::Edit>,
+    script_list: Option<script_list::List>,
+    production: Option<production_tools::Edit>,
+    obs_keys: Option<obs_keys::Edit>,
     shape_edit: Option<shape_editor::Edit>,
     dirty: bool,
     scenario_generation: u64,
@@ -1457,11 +1491,13 @@ struct Gallery {
     waveform_hover: Option<u64>,
     thumbnail_cache: ThumbnailCache,
     thumbnail_pending: bool,
-    preview_width: Option<f32>,
-    preview_height: f32,
+    dock: dock::Dock,
+    panel_bounds: [dock::Rect; 5],
+    detached: [Option<gpui::AnyWindowHandle>; 5],
+    menu_window: Option<gpui::WindowId>,
+    dialog_host: popup::Host,
     preview_visible: bool,
     inspector_visible: bool,
-    inspector_dock: workspace::InspectorDock,
     tool_titles_visible: bool,
     status_bar_hidden: bool,
     always_show_scene_tabs: bool,
@@ -1498,19 +1534,8 @@ enum WaveformKey {
 }
 type ThumbnailCache = std::collections::VecDeque<((String, u64, bool, bool), Option<std::sync::Arc<gpui::Image>>)>;
 
-fn editor_column_widths(window: f32, requested: Option<f32>, inspector_visible: bool) -> (f32, f32) {
-    if !inspector_visible {
-        return ((window - 1.0).max(420.0), 0.0);
-    }
-    let width = (window - 6.0).max(700.0);
-    let preview = requested.map_or_else(
-        || width - (width - 423.0).clamp(280.0, 396.0),
-        |left| left.clamp(420.0, (width - 280.0).max(420.0)),
-    );
-    (preview, width - preview)
-}
-
 fn set_layer_height(view: &mut Gallery, height: f32) {
+    let height = height.clamp(14., MAX_LAYER_HEIGHT);
     let scroll = view.timeline_scroll_handle();
     let offset = scroll.offset();
     let top = (f32::from(offset.y) / view.layer_height).round();
@@ -1519,8 +1544,10 @@ fn set_layer_height(view: &mut Gallery, height: f32) {
 }
 
 fn set_inspector_dock(view: &mut Gallery, dock: workspace::InspectorDock, cx: &mut Context<Gallery>) {
-    if view.inspector_dock != dock {
-        view.inspector_dock = dock;
+    if view.dock.inspector_side() != Some(dock) || !view.inspector_visible || view.detached[EditorPane::Inspector as usize].is_some() {
+        view.dock.inspector(dock);
+        view.detached[EditorPane::Inspector as usize] = None;
+        view.inspector_visible = true;
         save_workspace(view);
         cx.notify();
     }
@@ -1529,11 +1556,12 @@ fn set_inspector_dock(view: &mut Gallery, dock: workspace::InspectorDock, cx: &m
 fn save_workspace(view: &mut Gallery) {
     if let Err(error) = (workspace::Workspace {
             theme: view.theme,
-            preview_width: view.preview_width,
-            preview_height: view.preview_height,
+            dock: Some(view.dock.clone()),
+            preview_width: Some(view.panel_bounds[EditorPane::Preview as usize].w),
+            preview_height: view.preview_size().1,
             preview_visible: view.preview_visible,
             inspector_visible: view.inspector_visible,
-            inspector_dock: view.inspector_dock,
+            inspector_dock: view.dock.inspector_side().unwrap_or_default(),
             tool_titles_visible: view.tool_titles_visible,
             status_bar_hidden: view.status_bar_hidden,
             always_show_scene_tabs: view.always_show_scene_tabs,
@@ -1568,11 +1596,12 @@ fn save_workspace(view: &mut Gallery) {
 fn save_layout_preset(view: &mut Gallery, _window: &mut Window, cx: &mut Context<Gallery>) {
     let receiver = cx.prompt_for_new_path(Path::new("."), Some("layout.json"));
     let preset = layout::Preset {
-        preview_width: view.preview_width,
-        preview_height: view.preview_height,
+        dock: Some(view.dock.clone()),
+        preview_width: Some(view.panel_bounds[EditorPane::Preview as usize].w.max(1.)),
+        preview_height: view.preview_size().1,
         preview_visible: view.preview_visible,
         inspector_visible: view.inspector_visible,
-        inspector_dock: view.inspector_dock,
+        inspector_dock: view.dock.inspector_side().unwrap_or_default(),
         tool_titles_visible: view.tool_titles_visible,
         status_bar_hidden: view.status_bar_hidden,
         always_show_scene_tabs: view.always_show_scene_tabs,
@@ -1607,11 +1636,10 @@ fn open_layout_preset(_view: &mut Gallery, _window: &mut Window, cx: &mut Contex
         let _ = this.update(cx, |view, cx| {
             match preset {
                 Ok(preset) => {
-                    view.preview_width = preset.preview_width;
-                    view.preview_height = preset.preview_height;
+                    view.dock = preset.dock.unwrap_or_else(|| dock::Dock::legacy(preset.preview_width, preset.preview_height, preset.inspector_dock));
+                    view.detached.fill(None);
                     view.preview_visible = preset.preview_visible;
                     view.inspector_visible = preset.inspector_visible;
-                    view.inspector_dock = preset.inspector_dock;
                     view.tool_titles_visible = preset.tool_titles_visible;
                     view.status_bar_hidden = preset.status_bar_hidden;
                     view.always_show_scene_tabs = preset.always_show_scene_tabs;
@@ -1682,6 +1710,7 @@ fn thumbnail_entry<'a>(
 const CLIP_DETAIL_WIDTH: f32 = 24.;
 
 fn invalidate_media(view: &mut Gallery) {
+    preview_queue::invalidate_cache();
     view.media_generation = view.media_generation.wrapping_add(1);
     view.media_metadata.clear();
     view.mesh_source_size = None;
@@ -1697,7 +1726,7 @@ fn schedule_thumbnail(view: &mut Gallery, viewport_width: f32, cx: &mut Context<
     let selected_source = selected_clip_in_project(view).and_then(|(_, clip)| {
         (matches!(clip.kind, ClipKind::Audio | ClipKind::Video)
             || (matches!(clip.kind, ClipKind::Image)
-                && clip.effects.iter().any(|e| matches!(e.base(), ClipEffect::Standard(d) if d.mesh_size.is_some()))))
+                && (view.preview_position_drag.is_some() || clip.effects.iter().any(|e| matches!(e.base(), ClipEffect::Standard(d) if d.mesh_size.is_some())))))
             .then_some(clip.source.as_deref()).flatten()
     });
     let end = view.timeline_origin_frame.saturating_add((viewport_width / view.timeline_zoom).ceil() as u64);
@@ -1895,11 +1924,11 @@ fn clip_waveform(
 
 impl Render for Gallery {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let geometry = self.geometry(window, cx);
+        let modal = popup::sync(self, window, cx);
+        if !modal { plugin_editor::open_pending(self, window, cx); }
         if std::mem::take(&mut self.reveal_cursor) { reveal_playhead(self, window); }
-        if matches!(self.open_menu, Some(EditorMenu::Timeline { .. })) && let Some(flyout) = &self.item_flyout {
-            flyout.focus_first_row(window);
-        }
-        if self.inline_text_edit.as_ref().is_some_and(|edit| {
+        if self.detached[EditorPane::Inspector as usize].is_none() && self.inline_text_edit.as_ref().is_some_and(|edit| {
             Some(edit.owner_id) != self.selected_clip || !edit.lines.iter().any(|(line, _)| {
                 line.read(cx).focus_handle(cx).is_focused(window)
             })
@@ -1914,27 +1943,82 @@ impl Render for Gallery {
             // still referenced by the previous GPU submission.
             window.on_next_frame(move |window, cx| cx.drop_image(old, Some(window)));
         }
-        if !self.history.can_redo() {
-            let budget = preview_height_budget(f32::from(window.bounds().size.height), self.status_bar_hidden);
-            let height = if self.preview_visible { budget - self.preview_height.clamp(120., budget - 120.) } else { budget };
+        if !self.history.can_redo() && !self.dock.timeline_hidden {
+            let height = self.panel_bounds[EditorPane::Timeline as usize].h;
             self.project.ensure_layer_space((height / self.layer_height).ceil() as usize, &self.history);
         }
         if !self.preview_queue.has_requested() {
             schedule_preview(self, cx);
         }
-        let window_width = f32::from(window.bounds().size.width);
-        let (timeline_width, _) = editor_column_widths(window_width, self.preview_width, self.inspector_visible);
-        let viewport_width = (timeline_width - TIMELINE_WINDOW_X).max(1.0);
-        schedule_waveform(self, viewport_width, cx);
+        let viewport_width = (self.panel_bounds[EditorPane::Timeline as usize].w - TIMELINE_WINDOW_X).max(1.);
+        if !self.dock.timeline_hidden { schedule_waveform(self, viewport_width, cx); }
         schedule_thumbnail(self, viewport_width, cx);
-        let duration = export_range::scene_frames(&self.project);
-        let palette = self.theme.palette();
-        div()
-            .relative()
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if plugin_editor::panel_key(this, event, window, cx) { return; }
+        self.main_surface(window, &geometry, cx)
+            .when(modal, |root| root.child(popup::shield(cx)))
+            .when(self.dialog_host.inline, |root| root.child(self.dialogs(self.theme.palette(), cx)))
+            .child(popup::resize_edges())
+    }
+}
+
+impl Gallery {
+    fn key_down(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+                let this = self;
                 let key = event.keystroke.key.as_str();
+                if let Some(action) = this.shortcut_recording {
+                    if key == "escape" {
+                        this.shortcut_recording = None;
+                        this.shortcut_error = None;
+                    } else if !matches!(key, "control" | "ctrl" | "shift" | "alt" | "meta" | "cmd") {
+                        let mut bindings = this.shortcuts.clone();
+                        let result = if let Some(name) = this.shortcuts.speaker_for(&this.project, key, event.keystroke.modifiers) {
+                            Err(format!("話者「{name}」に割り当て済みです"))
+                        } else {
+                            bindings.rebind(action, key, event.keystroke.modifiers)
+                        };
+                        match result {
+                            Ok(()) => match bindings.save() {
+                                Ok(()) => {
+                                    this.shortcuts = bindings;
+                                    this.shortcut_recording = None;
+                                    this.shortcut_error = None;
+                                    this.status = "ショートカットを変更しました";
+                                }
+                                Err(error) => this.shortcut_error = Some(format!("保存できませんでした: {error}")),
+                            },
+                            Err(error) => this.shortcut_error = Some(error),
+                        }
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.help_page.is_none() {
+                    let cancel: Option<fn(&mut Gallery, &mut Window, &mut Context<Gallery>)> =
+                        if this.curves.is_some() { Some(curves::cancel) }
+                        else if this.mixer.is_some() { Some(mixer::cancel) }
+                        else if this.render_queue.is_some() { Some(render_queue::cancel) }
+                        else if this.transcribe.is_some() { Some(transcribe::cancel) }
+                        else if this.tracking.is_some() { Some(tracking::cancel) }
+                        else if this.camera.is_some() { Some(camera::cancel) }
+                        else { None };
+                    if let Some(cancel) = cancel {
+                        if key == "escape" {
+                            cancel(this, window, cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        } else if key == "tab" {
+                            if event.keystroke.modifiers.shift { window.focus_prev(); } else { window.focus_next(); }
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+                    if this.media_bin.is_some() && media_bin::focused(this, window, cx) {
+                        if key == "escape" { media_bin::cancel(this, window, cx); }
+                        return;
+                    }
+                }
                 if this.preview_position_drag.is_some() {
                     if key == "escape" {
                         preview_position::cancel(this, cx);
@@ -2015,6 +2099,9 @@ impl Render for Gallery {
                     .or_else(|| this.item_color_edit.as_ref().map(|edit| &edit.focus))
                     .or_else(|| this.space_edit.as_ref().map(|edit| &edit.focus))
                     .or_else(|| this.search_edit.as_ref().map(|edit| &edit.focus))
+                    .or_else(|| this.script_list.as_ref().map(|list| &list.focus))
+                    .or_else(|| this.production.as_ref().map(|edit| &edit.focus))
+                    .or_else(|| this.obs_keys.as_ref().map(|edit| &edit.focus))
                     .or_else(|| this.shape_edit.as_ref().map(|edit| &edit.focus)) {
                     if key == "tab" {
                         let previous = window.focused(cx);
@@ -2058,6 +2145,13 @@ impl Render for Gallery {
                             item_color_editor::cancel(this, window, cx);
                         } else if let Some(edit) = &this.space_edit && !edit.is_composing(cx) {
                             space_editor::cancel(this, window, cx);
+                        } else if this.obs_keys.is_some() {
+                            obs_keys::cancel(this, window, cx);
+                        } else if this.production.is_some() {
+                            production_tools::cancel(this, window, cx);
+                        } else if this.script_list.take().is_some() {
+                            window.focus(&this.focus_handle);
+                            cx.notify();
                         } else if let Some(edit) = &this.search_edit && !edit.is_composing(cx) {
                             search_editor::cancel(this, window, cx);
                         } else if let Some(edit) = &this.shape_edit && !edit.is_composing(cx) {
@@ -2069,7 +2163,10 @@ impl Render for Gallery {
                     return;
                 }
                 if this.help_page.is_some() {
-                    if matches!(key, "escape" | "enter" | "space") {
+                    if key == "tab" {
+                        if event.keystroke.modifiers.shift { window.focus_prev(); } else { window.focus_next(); }
+                    } else if matches!(key, "escape" | "enter" | "space") {
+                        this.shortcut_error = None;
                         this.help_page = None;
                         this.project_io_error = None;
                         window.focus(&this.focus_handle);
@@ -2260,24 +2357,9 @@ impl Render for Gallery {
                     }
                     return;
                 }
+                if obs_keys::keydown(this, event, window, cx) { return; }
                 let configured = this.shortcuts.action_for(key, modifiers);
-                let command = configured.map(|action| match action {
-                    shortcuts::Action::Undo => EditorCommand::Undo,
-                    shortcuts::Action::Redo => EditorCommand::Redo,
-                    shortcuts::Action::Copy => EditorCommand::Copy,
-                    shortcuts::Action::Cut => EditorCommand::Cut,
-                    shortcuts::Action::Paste => EditorCommand::Paste,
-                    shortcuts::Action::Delete => EditorCommand::Delete,
-                    shortcuts::Action::Split => EditorCommand::Split { all_tracks: false },
-                    shortcuts::Action::SplitAllTracks => EditorCommand::Split { all_tracks: true },
-                    shortcuts::Action::SelectAll => EditorCommand::SelectAll,
-                    shortcuts::Action::PlayPause => EditorCommand::PlayPause,
-                    shortcuts::Action::ReloadPlayer => EditorCommand::ReloadPlayer,
-                    shortcuts::Action::Group => EditorCommand::Group,
-                    shortcuts::Action::Ungroup => EditorCommand::Ungroup,
-                    shortcuts::Action::Slower => EditorCommand::PreviewSpeed { step: -1 },
-                    shortcuts::Action::Faster => EditorCommand::PreviewSpeed { step: 1 },
-                }).or_else(|| {
+                let command = configured.map(shortcut_command).or_else(|| {
                     if event.keystroke.modifiers.secondary() {
                         match key {
                             "a" | "c" | "x" if modifiers.shift && !modifiers.alt =>
@@ -2319,7 +2401,13 @@ impl Render for Gallery {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
-            }))
+    }
+
+    fn surface(&self, palette: Palette, cx: &Context<Self>) -> gpui::Div {
+        div()
+            .relative()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::key_down))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event, _, cx| {
@@ -2346,6 +2434,7 @@ impl Render for Gallery {
             .on_mouse_up_out(MouseButton::Left, cx.listener(|view, _, _, cx| {
                 preview_position::cancel(view, cx);
                 view.clip_drag = None;
+                if std::mem::take(&mut view.workspace_resized) { save_workspace(view); }
                 if finish_property_drag(view) || finish_inspector_drag(view, cx) {
                     schedule_autosave(view, cx);
                 }
@@ -2372,7 +2461,27 @@ impl Render for Gallery {
             .border_color(palette.border)
             .bg(palette.window)
             .text_color(palette.foreground)
-            .font_family("Noto Sans CJK JP")
+            .font_family(JAPANESE_FONT)
+    }
+
+    fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &self.export_job {
+            job.progress.cancel.store(true, Ordering::Relaxed);
+            self.export_dialog_open = true;
+            cx.notify();
+        } else if self.dirty && project_for_save(&self.project, self.active_scene_index)
+            .save(&recovery::snapshot_path(&self.project_key, self.autosave_generation)).is_err() {
+            self.status = "Could not preserve recovery snapshot";
+            cx.notify();
+        } else {
+            cx.quit();
+        }
+    }
+
+    fn main_surface(&self, window: &Window, geometry: &dock::Geometry, cx: &mut Context<Self>) -> gpui::Div {
+        let duration = export_range::scene_frames(&self.project);
+        let palette = self.theme.palette();
+        self.surface(palette, cx)
             .child(
                 div()
                     .h(px(25.))
@@ -2423,7 +2532,7 @@ impl Render for Gallery {
                                 }),
                             ),
                     )
-                    .child(titlebar_button(
+                    .when(!cfg!(target_os = "macos"), |bar| bar.child(titlebar_button(
                         Icon::Minimize, "最小化",
                         "window-minimize",
                         28.,
@@ -2442,25 +2551,8 @@ impl Render for Gallery {
                         "window-close",
                         32.,
                         palette,
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(job) = &this.export_job {
-                                job.progress.cancel.store(true, Ordering::Relaxed);
-                                this.export_dialog_open = true;
-                                cx.notify();
-                                return;
-                            }
-                            if this.dirty {
-                                if project_for_save(&this.project, this.active_scene_index).save(&recovery::snapshot_path(&this.project_key, this.autosave_generation)).is_ok() {
-                                    cx.quit();
-                                } else {
-                                    this.status = "Could not preserve recovery snapshot";
-                                    cx.notify();
-                                }
-                            } else {
-                                cx.quit();
-                            }
-                        }),
-                    )),
+                        cx.listener(|this, _, _, cx| this.request_quit(cx)),
+                    ))),
             )
             .child(
                 controls::menu_bar(palette.theme()).h(px(18.)).px(px(2.))
@@ -2479,12 +2571,7 @@ impl Render for Gallery {
                             .on_key_down(button_key_handler(activate))
                     })),
             )
-            .child(self.editor(
-                f32::from(window.bounds().size.width),
-                f32::from(window.bounds().size.height),
-                palette,
-                cx,
-            ))
+            .child(self.editor(window, geometry, false, palette, cx))
             .when(!self.status_bar_hidden, |root| root.child(
                 controls::status_bar(palette.theme())
                     .min_h(px(26.)).h(px(26.)).px(px(4.)).gap(px(0.))
@@ -2508,6 +2595,7 @@ impl Render for Gallery {
                             "status-video-info", palette, cx.listener(|view, _, window, cx| project_open::edit_video_info(view, window, cx)))
                             .ml(px(8.)).h(px(21.)).text_size(px(11.)).flex_shrink_0())
                             .child(div().ml(px(10.)).min_w_0().truncate().child(self.status)
+                                .when(self.status == "軌跡を記録しました", |s| s.child(format!("　{}", self.motion_report)))
                                 .when(self.status == "プラグインの実行が完了しました", |s| s.child(format!("　{}", self.plugin_report))));
                         if let Some(error) = self.scenario_error.as_ref().filter(|_| {
                             matches!(self.status, "話者設定を読み込めませんでした" | "台本を開けませんでした"
@@ -2520,6 +2608,16 @@ impl Render for Gallery {
                         }
                     }),
             ))
+    }
+
+    fn dialogs(&self, palette: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div().relative().size_full().track_focus(&self.focus_handle)
+            .when(self.curves.is_some(), |root| root.child(curves::dialog(self, palette, cx)))
+            .when(self.mixer.is_some(), |root| root.child(mixer::dialog(self, palette, cx)))
+            .when(self.render_queue.is_some(), |root| root.child(render_queue::dialog(self, palette, cx)))
+            .when(self.transcribe.is_some(), |root| root.child(transcribe::dialog(self, palette, cx)))
+            .when(self.tracking.is_some(), |root| root.child(tracking::dialog(self, palette, cx)))
+            .when(self.camera.is_some(), |root| root.child(camera::dialog(self, palette, cx)))
             .when(self.export_dialog_open, |root| root.child(export_dialog::render(self, palette, cx)))
             .when_some(self.help_page, |root, page| root.child(help_dialog(page, self, palette, cx)))
             .when_some(self.expression_edit.as_ref(), |root, edit| root.child(expression_editor::dialog(edit, &self.thumbnail_cache, palette, cx)))
@@ -2527,7 +2625,7 @@ impl Render for Gallery {
             .when_some(self.effects_edit.as_ref(), |root, edit| root.child(effect_editor::dialog(edit, palette, cx)))
             .when_some(self.caption_edit.as_ref(), |root, edit| root.child(caption_dialog(edit, &self.project, palette, cx)))
             .when_some(self.character_edit.as_ref(), |root, edit| root.child(character_editor::dialog(edit, palette, cx)))
-            .when_some(self.plugin_edit.as_ref(), |root, edit| root.child(plugin_editor::dialog(edit, palette, cx)))
+            .when_some(self.plugin_edit.as_ref(), |root, edit| root.child(plugin_editor::dialog(edit, &self.packages, palette, cx)))
             .when_some(self.video_info_edit.as_ref(), |root, edit| root.child(project_open::dialog(edit, self.dirty, palette, cx)))
             .when_some(self.scenario_edit.as_ref(), |root, edit| root.child(scenario_editor::dialog(edit, &self.project, palette, cx)))
             .when_some(self.mouth_edit.as_ref(), |root, edit| root.child(mouth_editor::dialog(edit, palette, cx)))
@@ -2537,7 +2635,11 @@ impl Render for Gallery {
             .when_some(self.item_color_edit.as_ref(), |root, edit| root.child(item_color_editor::dialog(edit, palette, cx)))
             .when_some(self.space_edit.as_ref(), |root, edit| root.child(space_editor::dialog(edit, palette, cx)))
             .when_some(self.search_edit.as_ref(), |root, edit| root.child(search_editor::dialog(edit, palette, cx)))
+            .when_some(self.script_list.as_ref(), |root, list| root.child(script_list::dialog(list, palette, cx)))
+            .when_some(self.production.as_ref(), |root, edit| root.child(production_tools::dialog(edit, &self.packages, palette, cx)))
+            .when_some(self.obs_keys.as_ref(), |root, edit| root.child(obs_keys::dialog(edit, palette, cx)))
             .when_some(self.shape_edit.as_ref(), |root, edit| root.child(shape_editor::dialog(edit, palette, cx)))
+            .into_any_element()
     }
 }
 
@@ -2591,6 +2693,7 @@ impl Gallery {
 
     fn toggle_menu(&mut self, menu: EditorMenu, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = (self.open_menu != Some(menu)).then_some(menu);
+        self.menu_window = Some(window.window_handle().window_id());
         if self.open_menu == Some(EditorMenu::Tools) {
             self.plugin_menu = plugins::registry::list().unwrap_or_default();
         }
@@ -2625,18 +2728,23 @@ impl Gallery {
 
     fn editor(
         &self,
-        window_width: f32,
-        window_height: f32,
+        window: &Window,
+        geometry: &dock::Geometry,
+        detached: bool,
         palette: Palette,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let (preview_panel_width, right_panel_width) = editor_column_widths(window_width, self.preview_width, self.inspector_visible);
-        let timeline_window_x = timeline_window_x(self.inspector_dock, self.inspector_visible, right_panel_width);
-        // Leave room for the editor chrome and at least 120 px of timeline.
-        let panel_height_budget = preview_height_budget(window_height, self.status_bar_hidden);
-        let preview_height = self
-            .preview_height
-            .clamp(120.0, panel_height_budget - 120.0);
+    ) -> gpui::AnyElement {
+        let window_width = f32::from(window.viewport_size().width);
+        let window_height = f32::from(window.viewport_size().height);
+        let owns_menu = self.menu_window == Some(window.window_handle().window_id());
+        if owns_menu && matches!(self.open_menu, Some(EditorMenu::Timeline { .. })) && let Some(flyout) = &self.item_flyout {
+            flyout.focus_first_row(window);
+        }
+        let (preview_panel_width, preview_height) = self.preview_size();
+        let inspector = self.panel_bounds[EditorPane::Inspector as usize];
+        let right_panel_width = inspector.w;
+        let timeline = self.panel_bounds[EditorPane::Timeline as usize];
+        let timeline_window_x = timeline.x + TIMELINE_WINDOW_X;
         let (canvas_width, canvas_height, canvas_zoom) = preview_canvas(
             preview_panel_width, preview_height, self.project.width, self.project.height, self.preview_zoom,
         );
@@ -2659,7 +2767,7 @@ impl Gallery {
                     .into_any_element()
             });
         let pixels_per_frame = self.timeline_zoom;
-        let timeline_panel_width = preview_panel_width;
+        let timeline_panel_width = timeline.w;
         let timeline_view_width = (timeline_panel_width - TIMELINE_WINDOW_X).max(1.0);
         let marks: Vec<_> = ruler_marks(self.project.frame_rate_num, self.project.frame_rate_den,
             pixels_per_frame, self.timeline_origin_frame, timeline_view_width).collect();
@@ -2678,7 +2786,7 @@ impl Gallery {
             timeline_view_width
         } else {
             (timeline_view_width * visible_frames / scroll_extent_frames)
-                .clamp(24.0, timeline_view_width)
+                .max(24.).min(timeline_view_width)
         };
         let timeline_thumb_left = if max_scroll_origin == 0.0 {
             0.0
@@ -2702,7 +2810,7 @@ impl Gallery {
             let thumb_width = if extent <= visible_frames {
                 track_width
             } else {
-                (track_width * visible_frames / extent).clamp(24.0, track_width)
+                (track_width * visible_frames / extent).max(24.).min(track_width)
             };
             let max_origin = (extent - visible_frames).max(0.0);
             let thumb_range = (track_width - thumb_width).max(0.0);
@@ -2881,6 +2989,8 @@ impl Gallery {
                 .child(editor_menu_command("プロジェクトを開く…", self.open_shortcut().then_some("Ctrl+O"), false, true,
                     palette.theme(), cx, project_open::open)
                     .menu_icon(Icon::OpenFile, palette.theme(), true))
+                .child(editor_menu_command("PSD・OBS・EXO・VOICEVOX・AivisSpeech を変換…", None, false, true,
+                    palette.theme(), cx, project_open::convert))
                 .child(editor_menu_command("上書き保存", Some("Ctrl+S"), false, true, palette.theme(), cx,
                     |view, window, cx| save_project(view, window, cx, false))
                     .menu_icon(Icon::Save, palette.theme(), true))
@@ -2954,7 +3064,7 @@ impl Gallery {
                     div().flex().flex_col().children(recovery_buttons),
                 )))
         };
-        let popup = self.open_menu.map(|menu| match menu {
+        let popup = self.open_menu.filter(|_| owns_menu).map(|menu| match menu {
             EditorMenu::File => file_toolbar(cx).into_any_element(),
             EditorMenu::Timeline { position, track_id, cursor_split_frame } => {
                 let parent = timeline_menu(self, track_id, cursor_split_frame, item_menu::Page::Main, palette, cx);
@@ -3176,53 +3286,9 @@ impl Gallery {
             .children(preview_position::handle(self, [canvas_width, canvas_height], canvas_zoom, cx))
             .into_any_element();
 
-        let resize_preview_panel =
-            cx.listener(|this, event: &gpui::DragMoveEvent<ResizePreviewWidth>, window, cx| {
-                let window_width = f32::from(window.bounds().size.width);
-                let requested_width = match this.inspector_dock {
-                    workspace::InspectorDock::Left => window_width - f32::from(event.event.position.x) - 2.0,
-                    workspace::InspectorDock::Right => f32::from(event.event.position.x) - 1.0,
-                };
-                let maximum_width = (window_width - 6.0 - 280.0).max(420.0);
-                this.preview_width = Some(requested_width.clamp(420.0, maximum_width));
-                this.workspace_resized = true;
-                cx.notify();
-            });
-        let resize_preview_height =
-            cx.listener(move |this, event: &gpui::DragMoveEvent<ResizePreviewHeight>, _, cx| {
-                let handle_center = event.bounds.origin.y + event.bounds.size.height / 2.0;
-                let requested_height = preview_height + f32::from(event.event.position.y - handle_center);
-                let budget = panel_height_budget;
-                this.preview_height = requested_height.clamp(120.0, budget - 120.0);
-                this.workspace_resized = true;
-                cx.notify();
-            });
-
-        div()
-            .id("editor-panels")
-            .relative()
-            .w_full()
-            .flex_1()
-            .min_h(px(0.))
-            .flex()
-            .overflow_x_scroll()
-            .pr(px(1.))
-            .when(self.inspector_dock == workspace::InspectorDock::Left, |panels| panels.flex_row_reverse())
-            .bg(palette.window)
-            .child(
-                div()
-                    .when(self.preview_width.is_none() || !self.inspector_visible, |this| this.flex_1())
-                    .min_w(px(420.))
-                    .when(self.preview_width.is_some() && self.inspector_visible, |this| {
-                        this.w(px(preview_panel_width)).flex_shrink_0()
-                    })
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .bg(palette.window)
-                    .when(self.preview_visible, |column| column
-                    .when(self.tool_titles_visible, |column| column.child(panel_header(EditorPane::Preview, palette, cx)))
-                    .child(
+        let mut panels = geometry.root(palette, cx);
+        if let Some(panel) = geometry.panel(EditorPane::Preview, self, detached, cx) {
+            panels = panels.child(panel.child(
                         div()
                             .relative()
                             .id("preview-surface")
@@ -3253,16 +3319,10 @@ impl Gallery {
                             .child(preview)
                             .child(preview_zoom_wheel(cx.weak_entity())),
                     )
-                    .child(playback_bar(self, canvas_zoom, palette, cx))
-                    .child(
-                        div()
-                            .h(px(6.)).flex_shrink_0()
-                            .bg(palette.raised)
-                            .cursor_row_resize()
-                            .id("preview-timeline-splitter")
-                            .on_drag(ResizePreviewHeight, |_, _, _, cx| cx.new(|_| DragPreview))
-                            .on_drag_move(resize_preview_height),
-                    ))
+                    .child(playback_bar(self, canvas_zoom, palette, cx)));
+        }
+        if let Some(panel) = geometry.panel(EditorPane::Timeline, self, detached, cx) {
+            panels = panels.child(panel
                     .when(self.always_show_scene_tabs || !self.project.additional_scenes.is_empty()
                         || self.project.tracks.iter().flat_map(|track| &track.clips).any(|clip| clip.scene_ref.is_some()),
                         |column| column.child(
@@ -3273,7 +3333,7 @@ impl Gallery {
                             .bg(palette.raised)
                             .border_b_1()
                             .border_color(palette.border)
-                            .child(div().id("scene-tab-strip").max_w(px(preview_panel_width - 28.)).min_w(px(0.)).h_full()
+                            .child(div().id("scene-tab-strip").max_w(px((timeline_panel_width - 28.).max(0.))).min_w(px(0.)).h_full()
                                 .flex().items_center().overflow_x_scroll()
                                 .children(std::iter::once(self.project.title.as_str())
                                     .chain(self.project.additional_scenes.iter().map(|scene| scene.title.as_str()))
@@ -3374,28 +3434,10 @@ impl Gallery {
                             )
                             .child(timeline_wheel(cx.weak_entity(), timeline_view_width, project_end_frame)),
                     )
-                    .child(div().h(px(2.)).bg(palette.raised))
-                    .child(dialogue::editor_dialogue_bar(self, palette, cx)),
-            )
-            .when(self.inspector_visible, |panels| panels.child(
-                div()
-                    .w(px(3.))
-                    .h_full()
-                    .bg(palette.border)
-                    .cursor_col_resize()
-                    .id("editor-splitter")
-                    .on_drag(ResizePreviewWidth, |_, _, _, cx| cx.new(|_| DragPreview))
-                    .on_drag_move(resize_preview_panel),
-            ).child(
-                div()
-                    .id("inspector-scroll")
-                    .w(px(right_panel_width))
-                    .flex_shrink_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .bg(palette.surface)
-                    .when(self.tool_titles_visible, |panel| panel.child(panel_header(EditorPane::Inspector, palette, cx)))
+            );
+        }
+        if let Some(panel) = geometry.panel(EditorPane::Inspector, self, detached, cx) {
+            panels = panels.child(panel
                     .when(selected_item.is_none(), |panel| panel.child(
                         div().flex_1().flex().items_center().justify_center().px(px(8.))
                             .text_size(px(12.)).text_color(palette.muted)
@@ -3478,10 +3520,11 @@ impl Gallery {
                         }
                         let general = inspector_section(self, "全般", palette, cx, |cx| {
                             div().flex().flex_col()
-                                .child(inspector_frame_row(self, clip, right_panel_width, self.inspector_dock, palette, cx))
-                                .child(inspector_layer_row(self, displayed_layer, right_panel_width, self.inspector_dock, palette, cx))
+                                .child(inspector_frame_row(self, clip, right_panel_width, inspector.x, palette, cx))
+                                .child(inspector_layer_row(self, displayed_layer, right_panel_width, inspector.x, palette, cx))
                                 .child(inspector_length_row(self, displayed_length, selected_track_id, selected,
-                                    right_panel_width, self.inspector_dock, palette, cx))
+                                    right_panel_width, inspector.x, palette, cx))
+                                .when(self.packages.enabled("dialogue"), |rows| rows.child(anchors::row(clip, palette, cx)))
                                 .child(item_color_property(self, clip, palette, cx))
                                 .child(item_text_property(self, ItemText::Remark, palette, cx))
                                         .child(inspector_row()
@@ -3530,6 +3573,14 @@ impl Gallery {
                                                 set_portrait(view, Some(p), cx);
                                             })),
                                         ))))
+                                        .when(portrait.is_some() && !clip.is_expression() && !clip.preview_locked && !clip.manual_pose, |rows| {
+                                            rows.when(clip.position_y_keyframes.is_empty(), |rows| rows.child(file_button("発話バウンスを追加", "speech-bounce", palette,
+                                                cx.listener(|view, _, _, cx| script_list::bounce(view, cx)))))
+                                                .when(clip.scale_keyframes.is_empty(), |rows| rows.child(file_button("呼吸モーションを追加", "idle-breath", palette,
+                                                    cx.listener(|view, _, _, cx| add_acting(view, portrait_timeline::breathing, cx)))))
+                                                .when(clip.position_x_keyframes.is_empty(), |rows| rows.child(file_button("話者へ身を寄せる", "listener-gaze", palette,
+                                                    cx.listener(|view, _, _, cx| add_acting(view, portrait_timeline::gaze, cx)))))
+                                        })
                                         .when_some(portrait.filter(|_| !clip.is_expression()), |rows, p| rows.child(inspector_row().child(inspector_toggle_cell(
                                             "portrait-speaking-only", "話している時のみ表示", p.hide_when_no_speech, 144.,
                                             palette, Rc::new(cx.listener(|view, _, _, cx| {
@@ -3786,6 +3837,8 @@ impl Gallery {
                                 items.child(inspector_section(self, "テキスト", palette, cx, |cx| div().flex().flex_col()
                                     .child(item_text_property(self, ItemText::Caption, palette, cx))
                                     .child(caption_style::property(self, palette, cx))
+                                    .when(!clip.preview_locked && regenerate::editor_pair(&self.project, clip).is_some(),
+                                        |rows| rows.child(script_list::anchor_row(clip, palette, cx)))
                                     .when(regenerate::portrait_voice_id(&self.project, clip).is_some(), |rows| rows.child(file_button(
                                         "このセリフの立ち絵フォルダーを変更…", "change-dialogue-portrait", palette,
                                         cx.listener(|view, _, window, cx| change_dialogue_portrait(view, window, cx)))))
@@ -3799,18 +3852,30 @@ impl Gallery {
                                 items.child(inspector_section(self, "映像エフェクト", palette, cx,
                                     |cx| effect_editor::property(self, clip, false, palette, cx)))
                             })
-                            .when_some(clip.plugin_effect.as_ref(), |items, effect| {
+                            .when(clip.plugin_effect.is_some() || (matches!(clip.kind, ClipKind::Image | ClipKind::Video)
+                                && clip.source.is_some() && clip.scene_ref.is_none() && clip.shape.is_none()
+                                && clip.portrait.is_none() && clip.playback.percent == 100.
+                                && !clip.playback.looped && !speed::animated(clip)), |items| {
                                 items.child(inspector_section(self, "プラグイン映像エフェクト", palette, cx,
-                                    |cx| plugins::live::inspector(effect, palette, cx)))
+                                    |cx| plugins::live::inspector(self, palette, cx)))
                             })
                             .when(clip.transition.is_none() && clip.supports_audio_effects(), |items| {
                                 items.child(inspector_section(self, "音声エフェクト", palette, cx,
                                     |cx| effect_editor::property(self, clip, true, palette, cx)))
                             }))
                     })
-            ))
-            .child(plugin_editor::panels(self, palette, window_width, window_height, cx))
-            .when_some(popup, |this, popup| {
+            );
+        }
+        if let Some(panel) = geometry.panel(EditorPane::Media, self, detached, cx) {
+            panels = panels.child(panel.child(media_bin::dialog(self, palette, cx)));
+        }
+        if let Some(panel) = geometry.panel(EditorPane::Dialogue, self, detached, cx) {
+            panels = panels.child(panel.child(dialogue::editor_dialogue_bar(self, palette, cx)));
+            if self.dialogue_menu_open {
+                panels = panels.child(dialogue::speaker_menu(self, window_height, palette, cx));
+            }
+        }
+        panels.when_some(popup, |this, popup| {
                 let dismiss = |this: &mut Self, _: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| {
                     this.open_menu = None;
                     window.focus(&this.focus_handle);
@@ -3823,7 +3888,7 @@ impl Gallery {
                         .on_mouse_down(MouseButton::Left, cx.listener(dismiss))
                         .on_mouse_down(MouseButton::Right, cx.listener(dismiss)))
                     .child(popup))
-            })
+            }).into_any_element()
     }
 }
 
@@ -3888,21 +3953,21 @@ fn editor_menu_popup(
                     cx.notify();
                 }))
             .child(editor_menu_command("アイテムパネルを左に配置", None,
-                view.inspector_dock == workspace::InspectorDock::Left, true, theme, cx,
+                view.dock.inspector_side() == Some(workspace::InspectorDock::Left), true, theme, cx,
                 |view, _, cx| set_inspector_dock(view, workspace::InspectorDock::Left, cx)))
             .child(editor_menu_command("アイテムパネルを右に配置", None,
-                view.inspector_dock == workspace::InspectorDock::Right, true, theme, cx,
+                view.dock.inspector_side() == Some(workspace::InspectorDock::Right), true, theme, cx,
                 |view, _, cx| set_inspector_dock(view, workspace::InspectorDock::Right, cx)))
             .child(controls::menu_separator(theme))
+            .when(view.packages.enabled("workspace"), |menu| menu.child(dock::profiles(view, palette, cx)))
             .child(editor_menu_command("レイアウトを保存…", None, false, true, theme, cx, save_layout_preset))
             .child(editor_menu_command("レイアウトを開く…", None, false, true, theme, cx, open_layout_preset))
             .child(editor_menu_command("レイアウトを初期化", None, false, true, theme, cx, |view, _, cx| {
                 let defaults = workspace::Workspace::default();
-                view.preview_width = defaults.preview_width;
-                view.preview_height = defaults.preview_height;
+                view.dock = dock::Dock::legacy(None, defaults.preview_height, defaults.inspector_dock);
+                view.detached.fill(None);
                 view.preview_visible = defaults.preview_visible;
                 view.inspector_visible = defaults.inspector_visible;
-                view.inspector_dock = defaults.inspector_dock;
                 view.tool_titles_visible = defaults.tool_titles_visible;
                 view.status_bar_hidden = defaults.status_bar_hidden;
                 view.always_show_scene_tabs = defaults.always_show_scene_tabs;
@@ -3913,12 +3978,24 @@ fn editor_menu_popup(
                 schedule_preview(view, cx);
             })),
         EditorMenu::Tools => popup
-            .children([EditorPane::Preview, EditorPane::Inspector].map(|pane| {
+            .children(dock::PANES.map(|pane| {
                 editor_menu_command(pane.title(), None, pane.visible(view), true, theme, cx,
                     move |view, _, cx| pane.set_visible(view, !pane.visible(view), cx))
                     .when(matches!(pane, EditorPane::Preview), |row| row.track_focus(&view.edit_pane_focus))
             }))
             .child(controls::menu_separator(theme))
+            .child(editor_menu_command("プロキシを使ってプレビュー", None, preview_queue::proxy_enabled(view), true, theme, cx, preview_queue::toggle_proxy))
+            .child(editor_menu_command("グラフエディター…", None, false, view.packages.enabled("motion"), theme, cx, curves::open))
+            .child(editor_menu_command("3Dカメラ…", None, false, view.packages.enabled("camera"), theme, cx, camera::open))
+            .child(editor_menu_command("モーショントラッキング…", None, false, view.packages.enabled("acting"), theme, cx, tracking::open))
+            .child(editor_menu_command("音声ミキサー…", None, false, view.packages.enabled("audio"), theme, cx, mixer::open))
+            .child(editor_menu_command("文字起こし（Whisper）…", None, false, view.packages.enabled("transcription"), theme, cx, transcribe::open))
+            .child(editor_menu_command("書き出しキュー…", None, false, view.packages.enabled("publish"), theme, cx, render_queue::open))
+            .child(controls::menu_separator(theme))
+            .child(editor_menu_command("制作ツール・外部連携…", None, false, true, theme, cx, production_tools::open))
+            .child(editor_menu_command("Spine 立ち絵…", None, false, view.packages.enabled("portrait"), theme, cx, spine::open))
+            .child(editor_menu_command("OBS ホットキー…", None, false, view.packages.enabled("recording"), theme, cx, obs_keys::open))
+            .child(editor_menu_command("台本のクラウド同期…", None, false, view.packages.enabled("dialogue"), theme, cx, cloud_sync::open))
             .child(editor_menu_command("プラグイン管理…", None, false, !view.plugin_busy, theme, cx, plugin_editor::open))
             .children(view.plugin_menu.iter().enumerate().filter(|(_, p)| p.enabled).flat_map(|(index, plugin)| {
                 plugin.manifest.commands.iter().enumerate()
@@ -3927,6 +4004,7 @@ fn editor_menu_popup(
             }).enumerate().map(|(id, (index, i, label))| {
                 editor_menu_command_element(("plugin-command", id), label, None, false, !view.plugin_busy, theme, cx,
                     move |view, window, cx| {
+                        view.plugin_effect_index = None;
                         let plugin = &view.plugin_menu[index];
                         plugin_editor::configure(view, plugin.clone(), plugin.manifest.commands[i].clone(), window, cx);
                     })
@@ -3935,26 +4013,28 @@ fn editor_menu_popup(
             .child(controls::menu_group_label("音声合成", theme))
             .child(editor_menu_command("キャラクター設定…", None, false, true, theme, cx, character_editor::open)
                 .menu_icon(Icon::AddPortrait, theme, true))
-            .child(editor_menu_command("読み上げ辞書…", None, false, true, theme, cx, character_editor::open_pronunciation)
+            .child(editor_menu_command("読み上げ辞書…", None, false, view.packages.enabled("speech"), theme, cx, character_editor::open_pronunciation)
                 .menu_icon(Icon::AddVoice, theme, true))
             .child(voice_tools(cx))
             .child(controls::menu_separator(theme))
             .child(controls::menu_group_label("台本・セリフ", theme))
+            .child(editor_menu_command("セリフ・字幕一覧…", None, false, view.packages.enabled("dialogue"), theme, cx, script_list::open))
             .child(editor_menu_command("台本を作成…", None, false, true, theme, cx, |view, window, cx| {
                 scenario_editor::open(view, Vec::new(), window, cx);
             }))
             .child(editor_menu_command("台本を開く…", None, false, true, theme, cx, dialogue::open_scenario_draft)
                 .menu_icon(Icon::OpenFile, theme, true))
             .child(editor_menu_command("セリフ入力へ移動", None, false, true, theme, cx, |view, window, cx| {
-                window.focus(&view.dialogue_input.read(cx).focus_handle(cx));
+                focus_dialogue(view, window, cx);
             }))
             .child(controls::menu_separator(theme))
             .child(controls::menu_group_label("素材・書き出し", theme))
-            .child(editor_menu_command("欠落素材を再リンク…", None, false, true, theme, cx, relink_editor::open))
-            .child(editor_menu_command("口パク立ち絵を作成…", None, false, can_create_mouth(view), theme, cx, mouth_editor::open))
+            .child(editor_menu_command("欠落素材を再リンク…", None, false, view.packages.enabled("library"), theme, cx, relink_editor::open))
+            .child(editor_menu_command("口パク立ち絵を作成…", None, false, view.packages.enabled("portrait") && can_create_mouth(view), theme, cx, mouth_editor::open))
             .child(editor_menu_command("書き出し…", None, false, true, theme, cx, export_dialog::open)
                 .menu_icon(Icon::Export, theme, true)),
         EditorMenu::Help => popup
+            .child(editor_menu_command("コマンド検索…", None, false, view.packages.enabled("workspace"), theme, cx, plugin_editor::search_commands))
             .child(editor_menu_command("基本操作…", None, false, true, theme, cx, |view, _, _| {
                 view.help_page = Some(HelpPage::QuickStart);
             }).menu_icon(Icon::Help, theme, true).track_focus(&view.edit_pane_focus))
@@ -4099,7 +4179,7 @@ fn edit_menu_popup(
                 (PreviewSpeed { step: 1 }, "プレビューを速くする", None, view.preview_speed < playback_clock::PREVIEW_SPEEDS.last().unwrap().0),
                 (PreviewSpeed { step: 0 }, "プレビューを等速に戻す", None, view.preview_speed != 100),
             ].map(command)).child(controls::menu_separator(theme)).children([
-                (PreviewZoom { factor: Some(1.25) }, "プレビューを拡大", None, view.preview_zoom.is_none_or(|scale| scale < 8.)),
+                (PreviewZoom { factor: Some(1.25) }, "プレビューを拡大", None, view.preview_zoom.is_none_or(|scale| scale < MAX_PREVIEW_ZOOM)),
                 (PreviewZoom { factor: Some(0.8) }, "プレビューを縮小", None, view.preview_zoom.is_none_or(|scale| scale > 0.01)),
                 (PreviewZoom { factor: None }, "プレビューをフィット", None, view.preview_zoom.is_some()),
             ].map(command)),
@@ -4150,7 +4230,7 @@ fn edit_menu_popup(
             }
             EditBranch::Voice => menu
                 .child(editor_menu_command("セリフ入力へ移動", None, false, true, theme, cx, |view, window, cx| {
-                    window.focus(&view.dialogue_input.read(cx).focus_handle(cx));
+                    focus_dialogue(view, window, cx);
                 }).track_focus(&view.edit_pane_focus))
                 .child(editor_menu_command("キャラクター設定…", None, false, true, theme, cx, character_editor::open)
                     .menu_icon(Icon::AddPortrait, theme, true))
@@ -4187,7 +4267,7 @@ fn edit_menu_popup(
                     adjacent_scene(view.active_scene_index, view.project.additional_scenes.len(), false).is_some()),
                 (SwitchScene { forward: true }, "次のシーンを選択", Some("Ctrl+PageDown"),
                     adjacent_scene(view.active_scene_index, view.project.additional_scenes.len(), true).is_some()),
-                (ResizeLayer { taller: true }, "レイヤーを高くする", None, view.layer_height < 512.),
+                (ResizeLayer { taller: true }, "レイヤーを高くする", None, view.layer_height < MAX_LAYER_HEIGHT),
                 (ResizeLayer { taller: false }, "レイヤーを低くする", None, view.layer_height > 14.),
                 (ScrollLayer { down: false }, "上のレイヤーへスクロール", Some("↑"), view.timeline_scroll_handle().offset().y < px(0.)),
                 (ScrollLayer { down: true }, "下のレイヤーへスクロール", Some("↓"),
@@ -4792,6 +4872,27 @@ fn editor_menu_command_element(
     })
 }
 
+fn shortcut_command(action: shortcuts::Action) -> EditorCommand {
+    use shortcuts::Action::*;
+    match action {
+        Undo => EditorCommand::Undo,
+        Redo => EditorCommand::Redo,
+        Copy => EditorCommand::Copy,
+        Cut => EditorCommand::Cut,
+        Paste => EditorCommand::Paste,
+        Delete => EditorCommand::Delete,
+        Split => EditorCommand::Split { all_tracks: false },
+        SplitAllTracks => EditorCommand::Split { all_tracks: true },
+        SelectAll => EditorCommand::SelectAll,
+        PlayPause => EditorCommand::PlayPause,
+        ReloadPlayer => EditorCommand::ReloadPlayer,
+        Group => EditorCommand::Group,
+        Ungroup => EditorCommand::Ungroup,
+        Slower => EditorCommand::PreviewSpeed { step: -1 },
+        Faster => EditorCommand::PreviewSpeed { step: 1 },
+    }
+}
+
 fn configured_command_action(command: EditorCommand) -> Option<shortcuts::Action> {
     use EditorCommand::*;
     Some(match command {
@@ -4917,6 +5018,19 @@ fn save_project(view: &mut Gallery, window: &mut Window, cx: &mut Context<Galler
     }).detach();
 }
 
+const JAPANESE_FONT: &str = if cfg!(target_os = "macos") { "Hiragino Sans" } else { "Noto Sans CJK JP" };
+
+#[cfg(target_os = "macos")]
+fn copy_snapshot_png(image: &Path) -> Result<(), String> {
+    // Pass the path as data, not interpolated AppleScript. pbcopy only handles text.
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", "on run argv", "-e", "set pngFile to POSIX file (item 1 of argv)",
+            "-e", "set the clipboard to (read pngFile as «class PNGf»)", "-e", "end run"])
+        .arg(image).output().map_err(|e| e.to_string())?;
+    if output.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&output.stderr).into_owned()) }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn copy_snapshot_png(image: &Path) -> Result<(), String> {
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty())
         || std::env::var_os("WAYLAND_SOCKET").is_some();
@@ -4988,6 +5102,16 @@ fn report_project_error(view: &mut Gallery, status: &'static str, error: String)
     view.help_page = Some(HelpPage::ProjectError);
 }
 
+fn studio_dialog(title: &'static str, width: f32, palette: Palette, body: impl IntoElement) -> impl IntoElement {
+    div().absolute().inset_0().occlude().bg(rgba(0x00000050))
+        .flex().items_center().justify_center().p(px(12.))
+        .child(popup::movable(div().id(title).tab_group().w(px(width)).max_w_full().max_h_full()
+            .flex().flex_col().border_1().border_color(palette.border).bg(palette.surface)
+            .text_color(palette.foreground).text_size(px(12.)).shadow_sm()
+            .child(controls::pane_header(title, palette.theme()))
+            .child(div().id("studio-body").min_h_0().overflow_y_scroll().p(px(12.)).child(body))))
+}
+
 fn help_dialog(page: HelpPage, view: &Gallery, palette: Palette, cx: &mut Context<Gallery>) -> impl IntoElement {
     let theme = palette.theme();
     let (title, body) = match page {
@@ -4997,9 +5121,7 @@ fn help_dialog(page: HelpPage, view: &Gallery, palette: Palette, cx: &mut Contex
             .child("3. 編集メニューから再生位置の移動、分割、元に戻す操作ができます。")
             .child("4. ツール → 書き出しで、編集した動画を出力します。")),
         HelpPage::Shortcuts => ("キーボードショートカット", div().flex().flex_col().gap(px(5.))
-            .children(view.shortcuts.help_rows().map(|(label, key)| div().flex().gap(px(14.))
-                .child(div().w(px(148.)).flex_shrink_0().child(key))
-                .child(div().child(label))))
+            .child(shortcut_editor::rows(view, cx))
             .children([
                 ("Alt+F/E/L/T/H", "ファイル / 編集 / レイアウト / ツール / ヘルプ"),
                 if view.open_shortcut() { ("Ctrl+N / Ctrl+O", "新規プロジェクト / 開く") } else { ("Ctrl+N", "新規プロジェクト") },
@@ -5017,7 +5139,6 @@ fn help_dialog(page: HelpPage, view: &Gallery, palette: Palette, cx: &mut Contex
                 ("Home / End", "先頭 / 末尾へ"),
                 ("↑ / ↓", "レイヤーを1段ずつスクロール"),
                 ("Ctrl+Enter", "セリフを追加"),
-                ("Alt+F/E/L/T/H", "メニューを開く"),
             ].into_iter().map(|(key, label)| div().flex().gap(px(14.))
                 .child(div().w(px(148.)).flex_shrink_0().child(key))
                 .child(div().child(label))))),
@@ -5032,7 +5153,7 @@ fn help_dialog(page: HelpPage, view: &Gallery, palette: Palette, cx: &mut Contex
     };
     div().absolute().inset_0().occlude().bg(rgba(0x00000050))
         .flex().items_center().justify_center().p(px(12.))
-        .child(popup::movable(div().id("help-dialog").w(px(430.)).max_w_full().bg(palette.surface)
+        .child(popup::movable(div().id("help-dialog").w(px(600.)).max_w_full().max_h_full().overflow_y_scroll().bg(palette.surface)
             .border_1().border_color(palette.border).shadow_sm()
             .child(controls::pane_header(title, theme))
             .child(div().p(px(14.)).text_size(px(12.)).child(body))
@@ -5040,6 +5161,8 @@ fn help_dialog(page: HelpPage, view: &Gallery, palette: Palette, cx: &mut Contex
                 .child(file_button("閉じる", "close-help", palette, cx.listener(|view, _, window, cx| {
                     view.help_page = None;
                     view.project_io_error = None;
+                    view.shortcut_recording = None;
+                    view.shortcut_error = None;
                     window.focus(&view.focus_handle);
                     cx.notify();
                 }))))))
@@ -5705,74 +5828,6 @@ fn section_title(title: &'static str) -> impl IntoElement {
         .child(title)
 }
 
-#[derive(Clone, Copy)]
-enum EditorPane { Preview, Inspector }
-
-impl EditorPane {
-    fn title(self) -> &'static str {
-        match self { Self::Preview => "プレビュー", Self::Inspector => "アイテム" }
-    }
-
-    fn visible(self, view: &Gallery) -> bool {
-        match self { Self::Preview => view.preview_visible, Self::Inspector => view.inspector_visible }
-    }
-
-    fn set_visible(self, view: &mut Gallery, visible: bool, cx: &mut Context<Gallery>) {
-        match self {
-            Self::Preview => {
-                view.preview_visible = visible;
-                if visible { schedule_preview(view, cx); }
-            }
-            Self::Inspector => view.inspector_visible = visible,
-        }
-        save_workspace(view);
-        cx.notify();
-    }
-}
-
-fn panel_header(pane: EditorPane, palette: Palette, cx: &mut Context<Gallery>) -> impl IntoElement {
-    let theme = palette.theme();
-    let close: Rc<ButtonAction> = Rc::new(cx.listener(move |view, _, window, cx| {
-        window.focus(&view.focus_handle);
-        pane.set_visible(view, false, cx);
-    }));
-    let dock: Rc<ButtonAction> = Rc::new(cx.listener(|view, _, _, cx| {
-        let dock = match view.inspector_dock {
-            workspace::InspectorDock::Left => workspace::InspectorDock::Right,
-            workspace::InspectorDock::Right => workspace::InspectorDock::Left,
-        };
-        set_inspector_dock(view, dock, cx);
-    }));
-    controls::pane_header(pane.title(), theme).h(px(16.)).text_size(px(9.5))
-        .child(div().flex_1())
-        .when(matches!(pane, EditorPane::Inspector), |header| header.child(
-            controls::button("dock-inspector", "", theme)
-                .child(Icon::DockPane.view(palette.foreground).size(px(12.)))
-                .h(px(14.)).w(px(18.)).min_w(px(0.)).px(px(0.)).text_size(px(10.))
-                .border_color(gpui::transparent_black()).bg(gpui::transparent_black())
-                .focusable().tab_stop(true)
-                .tooltip(move |_, cx| cx.new(|_| EditorTooltip { text: "アイテムパネルの左右を切り替え".into(), theme }).into())
-                .on_click(button_click_handler(dock.clone()))
-                .on_key_down(button_key_handler(dock))
-        ))
-        .child(controls::button(match pane {
-            EditorPane::Preview => "close-preview-pane",
-            EditorPane::Inspector => "close-inspector-pane",
-        }, "", theme)
-            .child(Icon::ClosePane.view(palette.foreground).size(px(11.)))
-            .h(px(14.)).w(px(16.)).min_w(px(0.)).px(px(0.))
-            .border_color(gpui::transparent_black()).bg(gpui::transparent_black())
-            .focusable().tab_stop(true)
-            .focus(|style| style.border_dashed().border_color(palette.foreground))
-            .tooltip(move |_, cx| cx.new(|_| EditorTooltip { text: format!("{}を閉じる", pane.title()).into(), theme }).into())
-            .on_click(button_click_handler(close.clone()))
-            .on_key_down(button_key_handler(close)))
-}
-
-fn preview_height_budget(window_height: f32, status_bar_hidden: bool) -> f32 {
-    (window_height - 160. - if status_bar_hidden { 0. } else { 26. }).max(240.0)
-}
-
 fn preview_canvas(view_width: f32, view_height: f32, width: u32, height: u32, scale: Option<f32>) -> (f32, f32, f32) {
     let (width, height) = (width as f32, height as f32);
     let scale = scale.unwrap_or_else(|| (view_width / width).min(view_height / height));
@@ -5787,13 +5842,6 @@ fn preview_canvas_fits_landscape_and_portrait_and_supports_zoom() {
     assert_eq!(preview_canvas(320., 640., 1080, 1920, None).1.round(), 569.);
     assert_eq!(preview_canvas(320., 640., 1080, 1920, Some(0.5)), (540., 960., 0.5));
     assert_eq!(preview_canvas(880., 360., 1080, 1920, Some(0.5)), (540., 960., 0.5));
-}
-
-#[test]
-fn editor_columns_restore_saved_split_after_hiding_inspector() {
-    assert_eq!(editor_column_widths(1080., Some(650.), true), (650., 424.));
-    assert_eq!(editor_column_widths(1080., Some(650.), false), (1079., 0.));
-    assert_eq!(editor_column_widths(340., Some(650.), false), (420., 0.));
 }
 
 fn preview_pan_limit(
@@ -5825,7 +5873,7 @@ fn preview_zoom_wheel(view: gpui::WeakEntity<Gallery>) -> impl IntoElement {
                     let (width, height) = (view.project.width as f32, view.project.height as f32);
                     let fit = (f32::from(viewport.width) / width).min(f32::from(viewport.height) / height);
                     let scale = view.preview_zoom.unwrap_or(fit);
-                    let next = (scale * 1.2_f32.powf(delta.y.signum())).clamp(fit.min(scale), fit.max(8.));
+                    let next = (scale * 1.2_f32.powf(delta.y.signum())).clamp(fit.min(scale), fit.max(MAX_PREVIEW_ZOOM));
                     if next == scale { return; }
                     let limit = |scale| preview_pan_limit(gpui::size(px(width * scale), px(height * scale)), viewport);
                     let pan = clamp_preview_pan(view.preview_pan, limit(scale));
@@ -5953,7 +6001,7 @@ fn icon_combo_trigger(
 fn preview_percent(text: &str, fit: f32) -> Option<f32> {
     let text = text.trim();
     let percent = input_number(text.strip_suffix(['%', '％']).unwrap_or(text))?;
-    Some((percent / 100.).clamp(fit, fit.max(8.)))
+    Some((percent / 100.).clamp(fit, fit.max(MAX_PREVIEW_ZOOM)))
 }
 
 #[test]
@@ -5962,8 +6010,9 @@ fn preview_zoom_numeric_entry_accepts_fraction_and_rejects_nonfinite_values() {
     assert_eq!(preview_percent(" １２５．５％ ", 0.5), Some(1.255));
     assert_eq!(preview_percent("100%%", 0.5), None);
     assert_eq!(preview_percent("20", 0.5), Some(0.5));
-    assert_eq!(preview_percent("900%", 0.5), Some(8.));
+    assert_eq!(preview_percent("900%", 0.5), Some(9.));
     assert_eq!(preview_percent("900%", 10.), Some(10.));
+    assert_eq!(preview_percent("99999%", 0.5), Some(MAX_PREVIEW_ZOOM));
     assert_eq!(preview_percent("NaN", 0.5), None);
     assert_eq!(preview_percent("inf", 0.5), None);
     assert_eq!(preview_percent("200%abc", 0.5), None);
@@ -5973,9 +6022,7 @@ fn finish_preview_zoom_input(view: &mut Gallery, apply: bool, window: &Window, c
     let Some((input, _, _)) = &view.preview_zoom_input else { return };
     let input = input.read(cx);
     if apply && !input.is_composing() {
-        let size = window.bounds().size;
-        let (width, _) = editor_column_widths(size.width.into(), view.preview_width, view.inspector_visible);
-        let height = view.preview_height.clamp(120., preview_height_budget(size.height.into(), view.status_bar_hidden) - 120.);
+        let (width, height) = view.preview_size();
         let (_, _, fit) = preview_canvas(width, height, view.project.width, view.project.height, None);
         if let Some(scale) = preview_percent(input.text(), fit) {
             view.preview_zoom = (scale != fit).then_some(scale);
@@ -6340,7 +6387,7 @@ fn inspector_frame_row(
     view: &Gallery,
     clip: &Clip,
     right_panel_width: f32,
-    dock: workspace::InspectorDock,
+    panel_x: f32,
     palette: Palette,
     cx: &mut Context<Gallery>,
 ) -> impl IntoElement {
@@ -6356,8 +6403,8 @@ fn inspector_frame_row(
     struct FrameDrag;
     let track = controls::slider("inspector-frame-slider", frame as f32 / maximum as f32, palette.theme())
         .on_drag(FrameDrag, |_, _, _, cx| cx.new(|_| DragPreview))
-        .on_mouse_down(MouseButton::Left, cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-            let offset = inspector_slide_offset(event.position.x, window, right_panel_width, dock);
+        .on_mouse_down(MouseButton::Left, cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+            let offset = f32::from(event.position.x) - panel_x - 1. - INSPECTOR_SLIDER_START;
             let target = frame_at(offset, inspector_slider_width(right_panel_width));
             view.inspector_drag = Some(InspectorDragSession::Frame { clip_id, target });
             cx.notify();
@@ -6396,7 +6443,7 @@ fn inspector_layer_row(
     view: &Gallery,
     layer: u64,
     right_panel_width: f32,
-    dock: workspace::InspectorDock,
+    panel_x: f32,
     palette: Palette,
     cx: &mut Context<Gallery>,
 ) -> impl IntoElement {
@@ -6424,8 +6471,8 @@ fn inspector_layer_row(
     let on_drag_move = cx.listener(move |view, event: &gpui::DragMoveEvent<LayerDrag>, _, cx| {
         change(view, (event.event.position.x - event.bounds.left()).into(), event.bounds.size.width.into(), cx);
     });
-    let on_mouse_down = cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-        change(view, inspector_slide_offset(event.position.x, window, right_panel_width, dock),
+    let on_mouse_down = cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+        change(view, f32::from(event.position.x) - panel_x - 1. - INSPECTOR_SLIDER_START,
             inspector_slider_width(right_panel_width), cx);
     });
     let keyboard_move = cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
@@ -6491,7 +6538,7 @@ fn inspector_length_row(
     track_id: u64,
     selected_clip: Option<u64>,
     right_panel_width: f32,
-    dock: workspace::InspectorDock,
+    panel_x: f32,
     palette: Palette,
     cx: &mut Context<Gallery>,
 ) -> impl IntoElement {
@@ -6514,8 +6561,8 @@ fn inspector_length_row(
             preview(this, controls::slider_fraction(offset, width), cx);
         }
     });
-    let on_mouse_down = cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-        let offset = inspector_slide_offset(event.position.x, window, right_panel_width, dock);
+    let on_mouse_down = cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+        let offset = f32::from(event.position.x) - panel_x - 1. - INSPECTOR_SLIDER_START;
         preview(this, controls::slider_fraction(offset, inspector_slider_width(right_panel_width)), cx);
     });
     let keyboard_trim = cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -6688,7 +6735,7 @@ fn dialog_checkbox(
 
 fn file_button(
     label: impl Into<gpui::SharedString>,
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     palette: Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
@@ -6918,8 +6965,8 @@ impl NumberField {
                 Ok(timer.command(clip_id))
             }
             Self::FontSize => {
-                if !(8.0..=256.0).contains(&value) || value.fract() != 0. {
-                    return Err("文字サイズは 8 ～ 256 の整数で入力してください");
+                if !TransformProperty::TextSize.range().contains(&value) || value.fract() != 0. {
+                    return Err("文字サイズは 1 ～ 4096 の整数で入力してください");
                 }
                 let mut style = clip.text_style.clone().unwrap_or_default();
                 style.font_size = value as u16;
@@ -6941,7 +6988,7 @@ impl NumberField {
             },
             Self::TimerOffset => ("初期値", "timer-offset", -100., 100., 2, " 秒", clip.timer.unwrap().initial_value as f32),
             Self::TimerRate => ("再生速度", "timer-rate", 0., 100., 1, " %", clip.timer.unwrap().playback_rate as f32),
-            Self::FontSize => ("文字サイズ", "caption-size", 8., 256., 0, " px",
+            Self::FontSize => ("文字サイズ", "caption-size", 1., 256., 0, " px",
                 clip.text_style.as_ref().unwrap_or(&document::TextStyle::default()).font_size as f32),
             Self::AudioTrack => ("音声トラック", "edit-audio-track", 0., 3., 0, "", clip.audio_track_index as f32),
             Self::Speed => ("再生速度", "edit-clip-playback", -400., 400., 1, " %", clip.playback.percent),
@@ -7042,10 +7089,10 @@ fn inspector_font_size_keeps_other_style_and_depth() {
     let mut clip = document::clip(1, "caption", 0, 30, ClipKind::Text);
     clip.depth.z = 35.;
     clip.text_style = Some(document::TextStyle { bold: true, italic: true, ..Default::default() });
-    for value in [7., 12.5, 257.] {
+    for value in [0., 12.5, 4097.] {
         assert!(NumberField::FontSize.command(&clip, value).is_err());
     }
-    for size in [8, 256] {
+    for size in [1, 512, 4096] {
         let EditCommand::SetTextStyle { style: Some(style), .. } = NumberField::FontSize.command(&clip, size as f32).unwrap()
             else { panic!("expected a text style change") };
         assert_eq!(style, document::TextStyle { font_size: size, bold: true, italic: true, ..Default::default() });
@@ -7198,8 +7245,6 @@ fn slider(
 }
 
 struct DragPreview;
-struct ResizePreviewWidth;
-struct ResizePreviewHeight;
 struct ScrollTimeline;
 
 impl Render for DragPreview {
@@ -7260,6 +7305,18 @@ fn property_keyframe_button(
         .on_click(button_click_handler(action.clone()))
         .on_key_down(button_key_handler(action))
 }
+fn adjust_snap_distance(distance: f32, decrease: bool) -> f32 {
+    if decrease { (distance / 2.).max(1.) } else { (distance * 2.).min(4096.) }
+}
+
+#[test]
+fn snap_distance_shift_decreases_and_limits_stay_finite() {
+    assert_eq!(adjust_snap_distance(8., true), 4.);
+    assert_eq!(adjust_snap_distance(1., true), 1.);
+    assert_eq!(adjust_snap_distance(2048., false), 4096.);
+    assert_eq!(adjust_snap_distance(f32::MAX, false), 4096.);
+}
+
 fn timeline_toolbar(
     view: &Gallery,
     palette: Palette,
@@ -7403,16 +7460,18 @@ fn timeline_toolbar(
                 cx.notify();
             })))
         .child(file_button(format!("距離 {:.0}px", view.snap_distance), "timeline-snap-distance", palette,
-            cx.listener(|view, _, _, cx| {
-                const DISTANCES: [f32; 6] = [4., 8., 12., 16., 24., 32.];
-                let next = DISTANCES.iter().position(|value| *value == view.snap_distance).unwrap_or(1);
-                view.snap_distance = DISTANCES[(next + 1) % DISTANCES.len()];
+            cx.listener(|view, event: &gpui::ClickEvent, _, cx| {
+                view.snap_distance = adjust_snap_distance(view.snap_distance, event.modifiers().shift);
                 save_workspace(view);
                 cx.notify();
             })))
         .child(file_button(format!("範囲 {}L", view.layer_distance), "timeline-snap-layers", palette,
-            cx.listener(|view, _, _, cx| {
-                view.layer_distance = (view.layer_distance + 1) % 6;
+            cx.listener(|view, event: &gpui::ClickEvent, _, cx| {
+                view.layer_distance = if event.modifiers().shift {
+                    view.layer_distance.saturating_sub(1)
+                } else {
+                    view.layer_distance.saturating_add(1)
+                };
                 save_workspace(view);
                 cx.notify();
             })))
@@ -7479,6 +7538,7 @@ fn timeline_ruler(
 }
 
 fn ruler_marks(num: u32, den: u32, zoom: f32, origin: u64, width: f32) -> impl Iterator<Item = (u64, f32, u64)> {
+    let zoom = zoom.clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
     let (num, den) = (u64::from(num), u64::from(den.max(1)));
     let target = ((13.0 / zoom) as u64).max(1);
     let span = (1..120).filter(|frame| num % (frame * 10 * den) == 0)
@@ -7506,8 +7566,9 @@ fn ruler_keeps_ticks_on_absolute_frames_at_different_zoom_and_rates() {
 }
 
 fn zoom_timeline(view: &mut Gallery, scale: f32, cursor: f32, width: f32, end: f32) {
+    let scale = scale.clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
     let origin = view.timeline_origin_frame;
-    let old = view.timeline_zoom;
+    let old = view.timeline_zoom.clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
     let playhead_x = (i128::from(view.project.current_frame) - i128::from(origin)) as f32 * old;
     let anchor = if (0.0..=width).contains(&playhead_x) { playhead_x } else { cursor };
     view.timeline_origin_frame = timeline_offset(origin, anchor / old - anchor / scale, width, end, scale);
@@ -7516,6 +7577,7 @@ fn zoom_timeline(view: &mut Gallery, scale: f32, cursor: f32, width: f32, end: f
 }
 
 fn timeline_offset(origin: u64, shift: f32, width: f32, end: f32, scale: f32) -> u64 {
+    let scale = scale.clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
     origin.saturating_add_signed(shift.round() as i64).min((end - width / scale).ceil() as u64)
 }
 
@@ -7542,7 +7604,8 @@ fn timeline_wheel(view: gpui::WeakEntity<Gallery>, width: f32, end: f32) -> impl
                     } else if x < 0. || event.modifiers.alt {
                         run_editor_command(view, EditorCommand::ScrollLayer { down: delta < 0. }, window, cx);
                     } else if event.modifiers.control {
-                        let scale = (view.timeline_zoom * (1. + delta.clamp(-120., 120.) / 960.)).clamp(0.2, 8.);
+                        let scale = (view.timeline_zoom * (1. + delta.clamp(-120., 120.) / 960.))
+                            .clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
                         zoom_timeline(view, scale, x.min(width), width, end);
                     } else {
                         let scale = view.timeline_zoom;
@@ -7567,19 +7630,20 @@ fn timeline_offset_preserves_zoom_anchor_and_stops_at_both_ends() {
 
 fn timeline_zoom_from_position(position: f32) -> f32 {
     let position = position.clamp(0.0, 1.0);
-    if position <= 0.26 {
-        0.2 + position / 0.26 * 0.8
-    } else {
-        1.0 + (position - 0.26) / 0.74 * 7.0
-    }
+    MIN_TIMELINE_ZOOM * (MAX_TIMELINE_ZOOM / MIN_TIMELINE_ZOOM).powf(position)
 }
 
 fn timeline_zoom_position(zoom: f32) -> f32 {
-    let zoom = zoom.clamp(0.2, 8.0);
-    if zoom <= 1.0 {
-        (zoom - 0.2) / 0.8 * 0.26
-    } else {
-        0.26 + (zoom - 1.0) / 7.0 * 0.74
+    let zoom = zoom.clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
+    (zoom / MIN_TIMELINE_ZOOM).ln() / (MAX_TIMELINE_ZOOM / MIN_TIMELINE_ZOOM).ln()
+}
+
+#[test]
+fn timeline_zoom_slider_covers_safe_range_and_round_trips() {
+    assert_eq!(timeline_zoom_from_position(0.), MIN_TIMELINE_ZOOM);
+    assert!((timeline_zoom_from_position(1.) - MAX_TIMELINE_ZOOM).abs() < 0.001);
+    for zoom in [MIN_TIMELINE_ZOOM, 0.1, 1., 8., 64., MAX_TIMELINE_ZOOM] {
+        assert!((timeline_zoom_from_position(timeline_zoom_position(zoom)) - zoom).abs() < 0.001);
     }
 }
 
@@ -7709,7 +7773,7 @@ fn update_clip_drag(gallery: &mut Gallery, pointer: gpui::Point<gpui::Pixels>, s
             ClipDragKind::Marker { from, .. } => timeline_snap::Targets::new(project,
                 std::iter::once(*from), |id| id == clip_id, playhead, *from, layer, layer_distance, false),
             ClipDragKind::Trim { head, .. } => {
-                let edge = if *head { session.original_frame } else { session.original_frame + session.original_duration };
+                let edge = if *head { session.original_frame } else { session.original_frame.saturating_add(session.original_duration) };
                 timeline_snap::Targets::new(project, std::iter::once(edge), |id| id == clip_id, playhead, edge, layer, layer_distance, true)
             }
         });
@@ -7718,7 +7782,7 @@ fn update_clip_drag(gallery: &mut Gallery, pointer: gpui::Point<gpui::Pixels>, s
         ClipDragKind::Move(motion) => (&mut motion.target, motion.anchor, motion.minimum, motion.maximum),
         ClipDragKind::Marker { from, target, minimum, maximum } => (target, *from, *minimum, *maximum),
         ClipDragKind::Trim { head, edge, minimum, maximum } => (edge,
-            if *head { session.original_frame } else { session.original_frame + session.original_duration },
+            if *head { session.original_frame } else { session.original_frame.saturating_add(session.original_duration) },
             *minimum, *maximum),
     };
     let proposed = original.saturating_add_signed(delta).clamp(minimum, maximum);
@@ -8193,6 +8257,12 @@ fn timeline_track(
                         .text_color(palette.muted).child(format!("{}%", track.volume)))
                 })
                 .on_mouse_down(MouseButton::Left, seek)
+                .on_drop(cx.listener(move |view, item: &media_bin::MediaDrag, window, cx| {
+                    let x = (f32::from(window.mouse_position().x) - timeline_window_x).max(0.);
+                    let frame = origin.saturating_add((x / scale).round() as u64);
+                    import_paths(view, None, Some((track_id, frame)), std::future::ready(Ok(vec![item.path.clone()])), cx);
+                    cx.stop_propagation();
+                }))
                 .on_drop(cx.listener(move |view, files: &gpui::ExternalPaths, window, cx| {
                     if files.paths().is_empty() || view.open_menu.is_some() { return; }
                     if let [path] = files.paths() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svvmp")) {
@@ -8600,7 +8670,7 @@ fn insertion_layer(view: &Gallery, clicked_track: Option<u64>) -> usize {
 fn add_voice(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
     if dialogue::selected_voice(view).is_none() { character_editor::open(view, window, cx); }
     else if view.dialogue_input.read(cx).text().trim().is_empty() {
-        window.focus(&view.dialogue_input.read(cx).focus_handle(cx));
+        focus_dialogue(view, window, cx);
     } else { dialogue::add_dialogue(view, cx); }
 }
 
@@ -8824,6 +8894,7 @@ fn empty_timeline(title: String, [width, height]: [u32; 2], [frame_rate_num, fra
     Project {
         schema_version: 1,
         title, width, height, frame_rate_num, frame_rate_den, background_argb,
+        camera: None,
         audio_sample_rate,
         voice_characters: Default::default(),
         pronunciation: Default::default(),
@@ -8843,6 +8914,19 @@ fn empty_timeline(title: String, [width, height]: [u32; 2], [frame_rate_num, fra
     }
 }
 
+fn retimed_zoom(zoom: f32, old_rate: [u32; 2], new_rate: [u32; 2]) -> f32 {
+    (f64::from(zoom) * f64::from(old_rate[0]) * f64::from(new_rate[1])
+        / (f64::from(old_rate[1].max(1)) * f64::from(new_rate[0].max(1))))
+        .clamp(f64::from(MIN_TIMELINE_ZOOM), f64::from(MAX_TIMELINE_ZOOM)) as f32
+}
+
+#[test]
+fn retimed_zoom_preserves_frame_width_and_stays_in_safe_range() {
+    assert!((retimed_zoom(2., [30, 1], [60, 1]) - 1.).abs() < f32::EPSILON);
+    assert_eq!(retimed_zoom(8., [60, 1], [1, 1]), MAX_TIMELINE_ZOOM);
+    assert_eq!(retimed_zoom(0.2, [1, 1], [60, 1]), MIN_TIMELINE_ZOOM);
+}
+
 fn retime_timeline_cursor(view: &mut Gallery, old_rate: [u32; 2]) {
     let new_rate = [view.project.frame_rate_num, view.project.frame_rate_den];
     if old_rate != new_rate {
@@ -8850,9 +8934,7 @@ fn retime_timeline_cursor(view: &mut Gallery, old_rate: [u32; 2]) {
         let retime = |frame| document::convert_timeline_frame(frame, old_rate, new_rate).unwrap_or(end).min(end);
         view.project.current_frame = retime(view.project.current_frame);
         view.timeline_origin_frame = retime(view.timeline_origin_frame);
-        let old_fps = f64::from(old_rate[0]) / f64::from(old_rate[1]);
-        let new_fps = f64::from(new_rate[0]) / f64::from(new_rate[1]);
-        view.timeline_zoom = (f64::from(view.timeline_zoom) * old_fps / new_fps).clamp(0.2, 8.0) as f32;
+        view.timeline_zoom = retimed_zoom(view.timeline_zoom, old_rate, new_rate);
     }
 }
 
@@ -8932,6 +9014,8 @@ fn replace_preview_image(gallery: &mut Gallery, image: Option<std::sync::Arc<gpu
 }
 
 fn reset_scene_local_state(gallery: &mut Gallery) {
+    preview_queue::invalidate_cache();
+    gallery.media_bin = None;
     gallery.project.prepare_editor_layers();
     replace_preview_image(gallery, None);
     gallery.preview_pan = gpui::Point::default();
@@ -8967,6 +9051,13 @@ fn reset_scene_local_state(gallery: &mut Gallery) {
     gallery.inspector_number_drag = None;
     gallery.inline_text_edit = None;
     gallery.character_edit = None;
+    gallery.curves = None;
+    gallery.mixer = None;
+    gallery.transcribe = None;
+    gallery.tracking = None;
+    gallery.camera = None;
+    gallery.render_queue = None;
+    gallery.plugin_effect_index = None;
     gallery.plugin_edit = None;
     gallery.plugin_preview = None;
     gallery.scenario_edit = None;
@@ -8978,6 +9069,9 @@ fn reset_scene_local_state(gallery: &mut Gallery) {
     gallery.expression_edit = None;
     gallery.space_edit = None;
     gallery.search_edit = None;
+    gallery.script_list = None;
+    gallery.production = None;
+    gallery.obs_keys = None;
     gallery.shape_edit = None;
     gallery.video_info_edit = None;
     gallery.preview_position_drag = None;
@@ -9002,6 +9096,7 @@ fn swap_scene_timeline(project: &mut Project, scene_index: usize) -> bool {
     };
     std::mem::swap(&mut project.current_frame, &mut scene.current_frame);
     std::mem::swap(&mut project.grid, &mut scene.grid);
+    std::mem::swap(&mut project.camera, &mut scene.camera);
     std::mem::swap(&mut project.width, &mut scene.width);
     std::mem::swap(&mut project.height, &mut scene.height);
     std::mem::swap(&mut project.frame_rate_num, &mut scene.frame_rate_num);
@@ -9173,6 +9268,11 @@ fn schedule_autosave(gallery: &mut Gallery, cx: &mut Context<Gallery>) {
     .detach();
 }
 
+// GPUI's start_window_move/resize are compositor requests, not AppKit operations.
+fn native_titlebar() -> Option<gpui::TitlebarOptions> {
+    cfg!(target_os = "macos").then(gpui::TitlebarOptions::default)
+}
+
 fn main() {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let live = arguments.first().is_some_and(|flag| flag == "--mcp-gui");
@@ -9216,7 +9316,7 @@ fn main() {
         let startup_project_path = startup_path.filter(|_| !startup_is_ymmp);
         let mut options = WindowOptions::default();
         options.window_decorations = Some(WindowDecorations::Client);
-        options.titlebar = None;
+        options.titlebar = native_titlebar();
         options.window_min_size = Some(size(px(710.), px(412.)));
         cx.open_window(options, move |window, cx| {
             window.set_window_title("SVVM");
@@ -9226,7 +9326,7 @@ fn main() {
             let recoveries = recovery::list();
             let theme = layout.theme;
             let dialogue_input = cx.new(|cx| {
-                TextInput::new("", theme, cx).with_height(22.).with_placeholder("ここにセリフを入力")
+                TextInput::new("", theme, cx).with_height(22.).fill_height().with_placeholder("ここにセリフを入力")
             });
             let menu_focus = cx.focus_handle().tab_index(-1);
             let edit_pane_focus = cx.focus_handle().tab_stop(true);
@@ -9271,6 +9371,8 @@ fn main() {
                 expression_edit: None,
                 project_io_error: None,
                 shortcuts: shortcuts::Shortcuts::load(),
+                shortcut_recording: None,
+                shortcut_error: None,
                 editing: None,
                 collapsed_inspector_sections: BTreeSet::new(),
                 caption_edit: None,
@@ -9283,11 +9385,23 @@ fn main() {
                 inline_text_edit: None,
                 playback_edit: None,
                 character_edit: None,
+                media_bin: None,
+                curves: None,
+                mixer: None,
+                render_queue: None,
+                render_jobs: Default::default(),
+                encoder: Default::default(),
+                transcribe: None,
+                tracking: None,
+                camera: None,
+                plugin_effect_index: None,
                 plugin_edit: None,
                 plugin_panels: Default::default(),
                 plugin_preview: None,
                 plugin_busy: false,
+                packages: packages::Packages::load(),
                 plugin_report: String::new(),
+                motion_report: String::new(),
                 plugin_menu: Vec::new(),
                 video_info_edit: None,
                 scenario_edit: None,
@@ -9297,6 +9411,9 @@ fn main() {
                 field_edit: None,
                 space_edit: None,
                 search_edit: None,
+                script_list: None,
+                production: None,
+                obs_keys: None,
                 clipboard: None,
                 effect_clipboard: None,
                 active_scene_index,
@@ -9356,24 +9473,33 @@ fn main() {
                 waveform_hover: None,
                 thumbnail_cache: Default::default(),
                 thumbnail_pending: false,
-                preview_width: layout.preview_width,
-                preview_height: layout.preview_height,
+                dock: layout.dock.unwrap_or_else(|| dock::Dock::legacy(layout.preview_width, layout.preview_height, layout.inspector_dock)),
+                panel_bounds: Default::default(),
+                detached: [None; 5],
+                menu_window: None,
+                dialog_host: Default::default(),
                 preview_visible: layout.preview_visible,
-        inspector_visible: layout.inspector_visible,
-        inspector_dock: layout.inspector_dock,
-        tool_titles_visible: layout.tool_titles_visible,
-        status_bar_hidden: layout.status_bar_hidden,
+                inspector_visible: layout.inspector_visible,
+                tool_titles_visible: layout.tool_titles_visible,
+                status_bar_hidden: layout.status_bar_hidden,
                 always_show_scene_tabs: layout.always_show_scene_tabs,
                 compact_dialogue: layout.compact_dialogue,
                 timeline_snap: layout.timeline_snap,
                 snap_distance: layout.snap_distance,
                 layer_distance: layout.layer_distance,
-                layer_height: layout.layer_height,
+                layer_height: layout.layer_height.clamp(14., MAX_LAYER_HEIGHT),
                 preview_snap: layout.preview_snap,
                 timeline_guides: layout.timeline_guides,
                 workspace_resized: false,
                 shape_edit: None,
             });
+            if cfg!(target_os = "macos") {
+                let owner = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    let _ = owner.update(cx, Gallery::request_quit);
+                    false
+                });
+            }
             if startup_is_ymmp {
                 view.update(cx, schedule_autosave);
             }

@@ -406,14 +406,29 @@ fn call(
     Ok(result)
 }
 
+fn exposed(plugin: &crate::plugins::Plugin, command: &crate::plugins::Command) -> bool {
+    plugin.enabled && (plugin.manifest.plugin.api_version == 1 || command.expose)
+}
+
+fn require_exposed(plugin_id: &str, command_id: &str) -> Result<(), String> {
+    let plugin = crate::plugins::registry::list()?.into_iter()
+        .find(|plugin| plugin.enabled && plugin.manifest.plugin.id == plugin_id)
+        .ok_or_else(|| format!("Plugin unavailable: {plugin_id}"))?;
+    if !plugin.manifest.commands.iter().any(|cmd| cmd.id == command_id && exposed(&plugin, cmd)) {
+        return Err(format!("Plugin command not exposed to MCP: {plugin_id}/{command_id}"));
+    }
+    Ok(())
+}
+
 fn enabled_plugins() -> Result<Value, String> {
     Ok(json!(crate::plugins::registry::list()?.into_iter().filter(|plugin| plugin.enabled).map(|plugin| json!({
         "id":plugin.manifest.plugin.id,
         "name":plugin.manifest.plugin.name,
         "version":plugin.manifest.plugin.version,
         "description":plugin.manifest.plugin.description,
-        "commands":plugin.manifest.commands.iter().filter(|command| command.id != "voice").map(|command| json!({
-            "id":command.id,"name":command.name,"kind":command.kind,
+        "api_version":plugin.manifest.plugin.api_version,
+        "commands":plugin.manifest.commands.iter().filter(|command| command.id != "voice" && exposed(&plugin, command)).map(|command| json!({
+            "id":command.id,"name":command.name,"kind":command.kind,"role":command.role(),"inputs":command.inputs,
             "parameters":command.parameters.iter().map(|parameter| json!({
                 "id":parameter.id,"name":parameter.name,"type":parameter.kind,"default":parameter.default,
                 "min":parameter.min,"max":parameter.max,"choices":parameter.choices
@@ -426,10 +441,14 @@ fn plugin_command(root: &Path, args: &Value, project: &mut Project) -> Result<Va
     let plugins = crate::plugins::registry::list()?;
     let plugin = plugins.iter().find(|plugin| plugin.enabled && plugin.manifest.plugin.id == text(args, "plugin"))
         .ok_or("Plugin is not installed and enabled")?;
-    let command = plugin.manifest.commands.iter().find(|command| command.id == text(args, "command") && command.id != "voice")
-        .ok_or("Plugin command not found")?;
+    let command = plugin.manifest.commands.iter().find(|command| command.id == text(args, "command")
+        && command.id != "voice" && exposed(plugin, command))
+        .ok_or("Plugin command not found or not exposed to MCP")?;
     let empty = json!({});
-    let parameters = crate::plugins::parameters(command, args.get("parameters").unwrap_or(&empty))?;
+    let mut parameters = crate::plugins::parameters(command, args.get("parameters").unwrap_or(&empty))?;
+    for field in command.parameters.iter().filter(|field| field.kind == "file") {
+        parameters[&field.id] = json!(input(root, parameters[&field.id].as_str().ok_or("Missing file")?)?);
+    }
     let index = args["scene"].as_u64().unwrap_or(0) as usize;
     let selected = args["selected_clips"].as_array().map(|ids| ids.iter().map(|id| id.as_u64().ok_or("Invalid selected clip ID")).collect::<Result<Vec<_>, _>>()).transpose()?.unwrap_or_default();
     if args["non_destructive"] == true {
@@ -641,6 +660,35 @@ pub(super) fn run(root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdk_v2_mcp_requires_per_command_exposure() {
+        let manifest = crate::plugins::parse_manifest(r#"
+            [plugin]
+            id="org.example.exposure"
+            name="Exposure"
+            version="1"
+            api_version=2
+            capabilities=["timeline.edit"]
+            permissions=["lua"]
+            [[commands]]
+            id="private"
+            name="Local"
+            kind="lua"
+            entry="local.lua"
+            [[commands]]
+            id="public"
+            name="Public"
+            kind="lua"
+            entry="public.lua"
+            expose=true
+        "#).unwrap();
+        let mut plugin = crate::plugins::Plugin { manifest, dir: PathBuf::new(), enabled: true };
+        assert!(!exposed(&plugin, &plugin.manifest.commands[0]));
+        assert!(exposed(&plugin, &plugin.manifest.commands[1]));
+        plugin.enabled = false;
+        assert!(!exposed(&plugin, &plugin.manifest.commands[1]));
+    }
 
     #[test]
     fn plugin_tool_contract_is_explicit_and_plugin_steps_are_safe() {

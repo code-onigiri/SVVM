@@ -35,6 +35,8 @@ pub struct Project {
     pub opacity: f32,
     #[serde(default = "default_background_argb", skip_serializing_if = "is_opaque_black")]
     pub background_argb: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<CameraSettings>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pronunciation: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -57,6 +59,74 @@ pub struct Project {
     pub characters: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collapsed_groups: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraSettings {
+    pub position: [f32; 3],
+    pub focal_length: f32,
+    pub focal_distance: f32,
+    pub aperture: f32,
+    #[serde(default)]
+    pub target_layer_start: Option<usize>,
+    #[serde(default)]
+    pub target_layer_end: Option<usize>,
+    #[serde(default)]
+    pub fov: Option<f32>,
+    #[serde(default)]
+    pub shake: f32,
+    #[serde(default)]
+    pub exclude_fixed_captions: bool,
+    pub keyframes: Vec<CameraKeyframe>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraKeyframe {
+    pub frame: u64,
+    pub position: [f32; 3],
+}
+
+impl Default for CameraSettings {
+    fn default() -> Self {
+        Self { position: [0.; 3], focal_length: 1_000., focal_distance: 0., aperture: 0., target_layer_start: None, target_layer_end: None, fov: None, shake: 0., exclude_fixed_captions: false, keyframes: Vec::new() }
+    }
+}
+
+impl CameraSettings {
+    pub(crate) fn view_at(&self, frame: u64, width: u32) -> ([f32; 3], f32) {
+        let mut position = self.position_at(frame);
+        if self.shake > 0. {
+            let t = frame as f32;
+            position[0] += self.shake * (t * 0.173).sin();
+            position[1] += self.shake * (t * 0.137 + 1.7).sin();
+        }
+        (position, self.fov.map_or(self.focal_length, |degrees| width as f32 / (2. * (degrees.to_radians() * 0.5).tan())))
+    }
+
+    pub fn validate(&self) -> bool {
+        self.position.into_iter().all(f32::is_finite)
+            && self.keyframes.iter().all(|key| key.position.into_iter().all(f32::is_finite))
+            && self.keyframes.windows(2).all(|pair| pair[0].frame < pair[1].frame)
+            && self.focal_length.is_finite() && (10. ..=100_000.).contains(&self.focal_length)
+            && self.focal_distance.is_finite() && (-100_000. ..=100_000.).contains(&self.focal_distance)
+            && self.aperture.is_finite() && (0. ..=100.).contains(&self.aperture)
+            && self.target_layer_start.zip(self.target_layer_end).is_none_or(|(start, end)| start <= end)
+            && self.fov.is_none_or(|fov| fov.is_finite() && (1. ..=179.).contains(&fov))
+            && self.shake.is_finite() && (0. ..=100.).contains(&self.shake)
+            && self.position.into_iter().all(|value| (-100_000. ..=100_000.).contains(&value))
+            && self.keyframes.iter().all(|key| key.position.into_iter().all(|value| (-100_000. ..=100_000.).contains(&value)))
+    }
+
+    pub fn position_at(&self, frame: u64) -> [f32; 3] {
+        let Some(first) = self.keyframes.first() else { return self.position };
+        if frame <= first.frame { return first.position; }
+        let Some(pair) = self.keyframes.windows(2).find(|pair| frame <= pair[1].frame) else {
+            return self.keyframes.last().unwrap().position;
+        };
+        let amount = (frame - pair[0].frame) as f32 / (pair[1].frame - pair[0].frame) as f32;
+        std::array::from_fn(|axis| pair[0].position[axis] + (pair[1].position[axis] - pair[0].position[axis]) * amount)
+    }
 }
 
 fn is_zero_usize(value: &usize) -> bool {
@@ -82,7 +152,41 @@ pub struct Track {
     pub color_argb: u32,
     #[serde(default = "default_track_volume", skip_serializing_if = "is_default_track_volume")]
     pub volume: f64,
+    #[serde(default, skip_serializing_if = "TrackAudio::is_default")]
+    pub audio: TrackAudio,
     pub clips: Vec<Clip>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct TrackAudio {
+    pub bass_db: f32,
+    pub mid_db: f32,
+    pub treble_db: f32,
+    pub compressor_ratio: f32,
+    pub compressor_threshold_db: f32,
+    pub duck_from: Option<u64>,
+    pub duck_amount_db: f32,
+}
+
+impl Default for TrackAudio {
+    fn default() -> Self {
+        Self { bass_db: 0., mid_db: 0., treble_db: 0., compressor_ratio: 1.,
+            compressor_threshold_db: -18., duck_from: None, duck_amount_db: 12. }
+    }
+}
+
+impl TrackAudio {
+    pub(crate) fn is_default(value: &Self) -> bool { *value == Self::default() }
+
+    pub(crate) fn validate(self) -> bool {
+        (-24.0..=24.0).contains(&self.bass_db) && self.bass_db.is_finite()
+            && (-24.0..=24.0).contains(&self.mid_db) && self.mid_db.is_finite()
+            && (-24.0..=24.0).contains(&self.treble_db) && self.treble_db.is_finite()
+            && (1.0..=20.0).contains(&self.compressor_ratio) && self.compressor_ratio.is_finite()
+            && (-60.0..=0.0).contains(&self.compressor_threshold_db) && self.compressor_threshold_db.is_finite()
+            && (0.0..=24.0).contains(&self.duck_amount_db) && self.duck_amount_db.is_finite()
+    }
 }
 
 pub(crate) const DEFAULT_TRACK_COLOR: u32 = 0x00ff_ffff;
@@ -103,7 +207,7 @@ impl Track {
 
     fn is_spare(&self) -> bool {
         self.clips.is_empty() && self.name.is_empty() && self.visible && !self.muted
-            && self.color_argb == DEFAULT_TRACK_COLOR && self.volume == 100.
+            && self.color_argb == DEFAULT_TRACK_COLOR && self.volume == 100. && TrackAudio::is_default(&self.audio)
             && matches!(self.kind, TrackKind::Spare)
     }
 }
@@ -970,8 +1074,27 @@ impl VoiceFace {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionAnchor { Start, End, Ratio }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum TimeAnchor {
+    Absolute,
+    Speech { voice_id: u64, policy: CaptionAnchor, offset: u64, duration: u64 },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Clip {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_anchor: Option<CaptionAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) time_anchor: Option<TimeAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) imported_line: Option<Box<crate::vvproj::Origin>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) review: Option<Box<crate::script_list::Review>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) voice: Option<VoiceLine>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1119,6 +1242,8 @@ pub struct Clip {
     pub effects: Vec<ClipEffect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) plugin_effect: Option<crate::plugins::Effect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) matte: Option<crate::scene_render::Matte>,
     #[serde(default, skip_serializing_if = "is_default_clip_audio")]
     pub sound: ClipAudio,
     #[serde(default, skip_serializing_if = "is_default_clip_echo")]
@@ -1195,11 +1320,11 @@ impl Clip {
     pub(crate) fn text_style_at(&self, frame: u64) -> Option<TextStyle> {
         let mut style = self.text_style.clone().unwrap_or_default();
         if !self.text_font_size_keyframes.is_empty() {
-            style.font_size = sample_keys(&self.text_font_size_keyframes, frame).round().clamp(8., 256.) as u16;
+            style.font_size = TransformProperty::TextSize.clamp(sample_keys(&self.text_font_size_keyframes, frame)).round() as u16;
         }
         if !self.text_line_height_keyframes.is_empty() {
             let percent = sample_keys(&self.text_line_height_keyframes, frame);
-            style.line_spacing = ((percent - 100.) * f32::from(style.font_size) / 100.).round().clamp(0., 64.) as u8;
+            style.line_spacing = ((percent - 100.) * f32::from(style.font_size) / 100.).round() as u16;
         }
         if !self.text_letter_spacing_keyframes.is_empty() {
             style.letter_spacing = f64::from(sample_keys(&self.text_letter_spacing_keyframes, frame));
@@ -1699,7 +1824,7 @@ impl Clip {
                 TextWidth => std::mem::replace(&mut style.wrap_width, value.round() as u32) as f32,
                 TextHeight => {
                     let size = f32::from(style.font_size);
-                    let pixels = ((value - 100.) * size / 100.).round().clamp(0., 64.) as u8;
+                    let pixels = ((value - 100.) * size / 100.).round() as u16;
                     100. + 100. * f32::from(std::mem::replace(&mut style.line_spacing, pixels)) / size
                 }
                 _ => unreachable!(),
@@ -1946,12 +2071,12 @@ pub struct TextStyle {
     #[serde(skip_serializing_if = "opaque")]
     pub fill_alpha: u8,
     pub outline: u32,
-    pub outline_width: u8,
+    pub outline_width: u16,
     #[serde(default, skip_serializing_if = "is_round_join")]
     pub border_join: TextBorderJoin,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shadow: Option<TextShadow>,
-    pub line_spacing: u8,
+    pub line_spacing: u16,
     pub alignment: TextAlign,
     pub vertical_alignment: TextVerticalAlign,
     pub bold: bool,
@@ -2027,6 +2152,9 @@ pub(crate) fn valid_font_family(name: &str) -> bool {
 }
 
 impl TextStyle {
+    pub(crate) const MAX_FONT_SIZE: u16 = 4096;
+    pub(crate) const MAX_OUTLINE: u16 = 1024;
+
     pub(crate) fn typewriter(&self) -> bool {
         self.display_interval_ms > 0. || self.hide_interval_ms > 0.
     }
@@ -2036,12 +2164,11 @@ impl TextStyle {
             && (-100_000.0..=100_000.0).contains(&self.letter_spacing)
             && (0.0..=100_000.0).contains(&self.display_interval_ms)
             && (0.0..=100_000.0).contains(&self.hide_interval_ms)
-            && (8..=256).contains(&self.font_size)
+            && (1..=Self::MAX_FONT_SIZE).contains(&self.font_size)
             && self.fill <= 0x00ff_ffff
             && self.outline <= 0x00ff_ffff
-            && self.outline_width <= 20
+            && self.outline_width <= Self::MAX_OUTLINE
             && (self.shadow.is_none() || self.outline_width == 0)
-            && self.line_spacing <= 64
             && self.wrap_width <= 100_000
     }
 }
@@ -2989,6 +3116,7 @@ pub enum EditCommand {
         audio_sample_rate: u32,
         retimed_tracks: Option<Vec<Track>>,
     },
+    SetCamera(Option<CameraSettings>),
     SetPronunciation {
         pronunciation: BTreeMap<String, String>,
     },
@@ -3197,6 +3325,7 @@ pub enum EditCommand {
         volume: f64,
     },
     RenameScene { index: usize, title: String },
+    SetTrackMixer { track_id: u64, volume: f64, audio: TrackAudio },
     SwapScenes { left: usize },
     InsertSceneTemplate { index: usize, scenes: Vec<Project> },
     RemoveSceneTemplate { index: usize, count: usize },
@@ -3379,7 +3508,7 @@ impl TransformProperty {
             Self::TransitionFit | Self::TransitionShadow | Self::TransitionRandomness => 0.0..=100.0,
             Self::TransitionTolerance => -50.0..=450.0,
             Self::TransitionLines => 1.0..=100_000.0,
-            Self::TextSize => 8.0..=256.0,
+            Self::TextSize => 1.0..=f32::from(TextStyle::MAX_FONT_SIZE),
             Self::TextHeight | Self::TextWidth => 0.0..=100_000.0,
             Self::TextSpacing => -100_000.0..=100_000.0,
         }
@@ -3830,6 +3959,7 @@ impl Project {
     pub fn sample() -> Self {
         Self {
             schema_version: 1,
+            camera: None,
             title: "編集プロジェクト".into(),
             width: 1920,
             height: 1080,
@@ -3932,6 +4062,7 @@ impl Project {
                 return Err("Additional scenes must not define pronunciation".into());
             }
             scene.validate_local()?;
+            crate::scene_render::validate_mattes(scene)?;
             for clip in scene.tracks.iter().flat_map(|track| &track.clips) {
                 if let Some(target) = clip.scene_ref {
                     if target >= scenes.len() {
@@ -3974,6 +4105,9 @@ impl Project {
         if !valid_audio_sample_rate(self.audio_sample_rate) {
             return Err("Audio sample rate must be between 8000 and 192000 Hz".into());
         }
+        if self.camera.as_ref().is_some_and(|camera| !camera.validate()) {
+            return Err("Invalid project camera settings".into());
+        }
         use TransformProperty::*;
         if !Scale.range().contains(&self.scale)
             || !PositionX.range().contains(&self.position_x)
@@ -3995,6 +4129,9 @@ impl Project {
             }
             if !track.volume.is_finite() || !(0.0..=10_000.0).contains(&track.volume) {
                 return Err(format!("Invalid volume for track {}", track.id));
+            }
+            if !track.audio.validate() {
+                return Err(format!("Invalid audio settings for track {}", track.id));
             }
             for clip in &track.clips {
                 if !clip_ids.insert(clip.id) {
@@ -4235,6 +4372,12 @@ impl Project {
                     audio_sample_rate: std::mem::replace(&mut self.audio_sample_rate, audio_sample_rate),
                     retimed_tracks: retimed_tracks.map(|tracks| std::mem::replace(&mut self.tracks, tracks)),
                 })
+            }
+            EditCommand::SetCamera(camera) => {
+                if camera.as_ref().is_some_and(|settings| !settings.validate()) {
+                    return Err("カメラ設定が範囲外です。".into());
+                }
+                Ok(EditCommand::SetCamera(std::mem::replace(&mut self.camera, camera)))
             }
             EditCommand::SetPronunciation { pronunciation } => {
                 if !valid_pronunciation(&pronunciation) {
@@ -5199,6 +5342,15 @@ impl Project {
                     color_argb: old_color_argb,
                     volume: old_volume,
                 })
+            }
+            EditCommand::SetTrackMixer { track_id, volume, audio } => {
+                if !volume.is_finite() || !(0.0..=10_000.0).contains(&volume) || !audio.validate() {
+                    return Err("Track mixer settings are invalid".into());
+                }
+                let track = self.track_mut(track_id)?;
+                let old_volume = std::mem::replace(&mut track.volume, volume);
+                let old_audio = std::mem::replace(&mut track.audio, audio);
+                Ok(EditCommand::SetTrackMixer { track_id, volume: old_volume, audio: old_audio })
             }
             EditCommand::SetTrackStateMany(states) => {
                 if states.iter().any(|(id, _, _, volume, _, _)| {
@@ -6293,6 +6445,7 @@ pub(crate) fn track(id: u64, name: &str, kind: TrackKind, clips: Vec<Clip>) -> T
         muted: false,
         color_argb: DEFAULT_TRACK_COLOR,
         volume: 100.0,
+        audio: TrackAudio::default(),
         clips,
     }
 }
@@ -6324,6 +6477,7 @@ pub(crate) fn clip(id: u64, name: impl Into<String>, start_frame: u64, duration_
     group_id: None,
     effects: Vec::new(),
     plugin_effect: None,
+    matte: None,
     scale_keyframes: Vec::new(),
     shared_keyframes: Vec::new(),
     position_x_keyframes: Vec::new(),
@@ -6367,6 +6521,10 @@ pub(crate) fn clip(id: u64, name: impl Into<String>, start_frame: u64, duration_
     manual_pose: false,
     follow_expressions: false,
     single_dialogue: false,
+    caption_anchor: None,
+    time_anchor: None,
+    imported_line: None,
+    review: None,
     portrait_fade_span: None,
     face_start: None,
     native_image_size: false,
@@ -7894,6 +8052,10 @@ mod tests {
         let encoded = serde_json::to_vec(&caption).unwrap();
         let decoded: Clip = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded.text_style_at(5).unwrap().font_size, 31);
+        caption.text_font_size_keyframes[1].value = 640.;
+        caption.text_line_height_keyframes = vec![Keyframe { frame: 0, value: 150., interpolation: InterpolationMode::Linear }];
+        let style = caption.text_style_at(9).unwrap();
+        assert_eq!((style.font_size, style.line_spacing), (640, 320));
     }
 
     #[test]
@@ -7904,7 +8066,9 @@ mod tests {
         .unwrap();
         assert_eq!(legacy.text_style, None);
         assert!(!serde_json::to_value(&legacy).unwrap().as_object().unwrap().contains_key("text_style"));
-        let style = TextStyle { font_family: "源ノ角ゴシック JP".into(), ..Default::default() };
+        let style = TextStyle { font_family: "源ノ角ゴシック JP".into(), font_size: 512,
+            outline_width: 300, line_spacing: 400, ..Default::default() };
+        assert_eq!(serde_json::from_value::<TextStyle>(serde_json::to_value(&style).unwrap()).unwrap(), style);
         let old: TextStyle = serde_json::from_str(r#"{"fill":65280}"#).unwrap();
         assert!(old.font_family.is_empty());
         assert!(serde_json::to_value(&old).unwrap().get("font_family").is_none());
@@ -7930,13 +8094,12 @@ mod tests {
         for style in [
             TextStyle { font_family: "x\nbook".into(), ..Default::default() },
             TextStyle { font_family: "a".repeat(257), ..Default::default() },
-            TextStyle { font_size: 7, ..Default::default() },
-            TextStyle { font_size: 257, ..Default::default() },
+            TextStyle { font_size: 0, ..Default::default() },
+            TextStyle { font_size: TextStyle::MAX_FONT_SIZE + 1, ..Default::default() },
             TextStyle { fill: 0x0100_0000, ..Default::default() },
             TextStyle { outline: 0x0100_0000, ..Default::default() },
-            TextStyle { outline_width: 21, ..Default::default() },
+            TextStyle { outline_width: TextStyle::MAX_OUTLINE + 1, ..Default::default() },
             TextStyle { outline_width: 1, shadow: Some(TextShadow::Normal), ..Default::default() },
-            TextStyle { line_spacing: 65, ..Default::default() },
             TextStyle { wrap_width: 100_001, ..Default::default() },
         ] {
             assert!(validate_clip(&Clip {
@@ -9332,9 +9495,11 @@ mod tests {
         let mut project: Project = serde_json::from_value(legacy).unwrap();
         assert_eq!(project.tracks[0].color_argb, DEFAULT_TRACK_COLOR);
         assert_eq!(project.tracks[0].volume, 100.0);
+        assert_eq!(project.tracks[0].audio, TrackAudio::default());
         let encoded = serde_json::to_value(&project).unwrap();
         assert!(!encoded["tracks"][0].as_object().unwrap().contains_key("color_argb"));
         assert!(!encoded["tracks"][0].as_object().unwrap().contains_key("volume"));
+        assert!(!encoded["tracks"][0].as_object().unwrap().contains_key("audio"));
 
         let mut scene = Project::sample();
         scene.tracks[0].volume = 10_000.0;
@@ -9365,9 +9530,14 @@ mod tests {
         }).unwrap();
         assert_eq!(project.tracks[0].volume, 0.0);
         assert!(history.undo(&mut project).unwrap());
-        assert_eq!((project.tracks[0].name.clone(), project.tracks[0].color_argb, project.tracks[0].volume), original);
+        let audio = TrackAudio { bass_db: 8., compressor_ratio: 4., duck_from: Some(2), ..Default::default() };
+        history.execute(&mut project, EditCommand::SetTrackMixer { track_id, volume: 25., audio }).unwrap();
+        assert_eq!(project.tracks[0].audio, audio);
+        assert!(history.undo(&mut project).unwrap());
+        assert_eq!(project.tracks[0].audio, TrackAudio::default());
         assert!(history.redo(&mut project).unwrap());
-        assert_eq!((project.tracks[0].name.as_str(), project.tracks[0].color_argb, project.tracks[0].volume), ("renamed", 0xff12_3456, 0.0));
+        assert_eq!((project.tracks[0].volume, project.tracks[0].audio), (25., audio));
+        assert_eq!(project.tracks[0].name, original.0);
     }
 
     #[test]

@@ -87,27 +87,11 @@ pub(crate) fn attach(view: &mut Gallery, window: &mut Window, cx: &mut Context<G
 
 fn busy(v: &Gallery) -> bool {
     v.dialogue_busy
-        || v.plugin_edit.is_some()
+        || crate::popup::has_modal(v)
         || v.plugin_busy
-        || v.export_dialog_open
         || v.editing.is_some()
         || v.inline_text_edit.is_some()
-        || v.caption_edit.is_some()
-        || v.effects_edit.is_some()
-        || v.caption_style.is_some()
         || v.playback_edit.is_some()
-        || v.character_edit.is_some()
-        || v.video_info_edit.is_some()
-        || v.scenario_edit.is_some()
-        || v.mouth_edit.is_some()
-        || v.relink_edit.is_some()
-        || v.track_edit.is_some()
-        || v.field_edit.is_some()
-        || v.item_color_edit.is_some()
-        || v.space_edit.is_some()
-        || v.search_edit.is_some()
-        || v.shape_edit.is_some()
-        || v.expression_edit.is_some()
         || v.clip_drag.is_some()
         || v.property_drag.is_some()
         || v.inspector_drag.is_some()

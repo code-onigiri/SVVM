@@ -389,6 +389,7 @@ mod tests {
     fn project(tracks: Vec<Track>) -> Project {
         Project {
             schema_version: 1, title: String::new(), width: 1, height: 1, frame_rate_num: 30,
+            camera: None,
             frame_rate_den: 1, scale: 1.0, rotation: 0.0, position_x: 0.0, position_y: 0.0,
             audio_sample_rate: crate::document::DEFAULT_AUDIO_SAMPLE_RATE,
             opacity: 1.0, background_argb: 0, pronunciation: BTreeMap::new(),
@@ -401,6 +402,7 @@ mod tests {
 
     fn track(id: u64, clips: Vec<Clip>) -> Track {
         Track { id, name: String::new(), kind: TrackKind::Video, visible: false, muted: false,
+            audio: Default::default(),
             color_argb: crate::document::DEFAULT_TRACK_COLOR, volume: 100.0, clips }
     }
 

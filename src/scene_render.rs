@@ -13,6 +13,13 @@ use std::{
 };
 
 struct TemporaryDirectory(PathBuf);
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Matte {
+    pub track_id: u64,
+    pub offset: i32,
+    pub invert: bool,
+}
+
 
 impl Drop for TemporaryDirectory {
     fn drop(&mut self) {
@@ -60,13 +67,14 @@ pub fn export(
 ) -> Result<(), String> {
     check_cancel(cancel)?;
     project.validate()?;
+    for scene in std::iter::once(project).chain(&project.additional_scenes) { validate_mattes(scene)?; }
     let original = project;
     // Use the preview/WAV mixer for retimed scenes and echo tails, independently
     // of video truncation and the intermediate container's timestamp precision.
     let audio_bus = has_group_audio(project) || std::iter::once(project).chain(&project.additional_scenes)
-        .flat_map(|s| &s.tracks).flat_map(|t| &t.clips)
-        .any(|clip| crate::speed::animated(clip)
-            || clip.scene_ref.is_some() && (clip.echo.repeats() > 0 || clip.playback.percent != 100.));
+        .flat_map(|s| &s.tracks)
+        .any(|t| t.audio.duck_from.is_some() || t.clips.iter().any(|clip| crate::speed::animated(clip)
+            || clip.scene_ref.is_some() && (clip.echo.repeats() > 0 || clip.playback.percent != 100.)));
     let prepared = group::prepare(project)?;
     let project = prepared.as_ref();
     let selected = project.scene(scene).ok_or_else(|| format!("Scene index {scene} is out of range"))?;
@@ -75,7 +83,8 @@ pub fn export(
     let visible = || order.iter().copied().flat_map(|i| project.scene(i).unwrap().tracks.iter()
         .filter(|t| t.visible).flat_map(move |t| t.clips.iter().map(move |c| (i,t,c))))
         .filter(|(i,_,c)| !c.hidden && (*i != scene || range.is_none_or(|r| r.intersects(c.start_frame, c.duration_frames))));
-    if visible().any(|(_,_,c)| export::frame_composite(c)) {
+    if order.iter().any(|&i| project.scene(i).is_some_and(|s| s.camera.is_some()))
+        || visible().any(|(_,_,c)| export::frame_composite(c)) {
         let audio = visible().any(|(_,t,c)| !t.muted && matches!(c.kind, ClipKind::Audio | ClipKind::Video));
         return export_frames(original, project, scene, output, settings, cancel, range, audio, progress);
     }
@@ -140,7 +149,7 @@ fn export_frames(original: &Project, project: &Project, scene: usize, output: &P
         export::export_scene_wav(original, scene, &wav, cancel, range, |_| {})?;
         command.arg("-i").arg(wav);
     }
-    command.args(["-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2"]);
+    command.args(["-vf", &format!("pad=ceil(iw/2)*2:ceil(ih/2)*2{}", export::encoder_upload())]);
     export::encode_options(&mut command, timeline, settings, false, audio, output)?;
     let mut child = command.arg(&movie).stdin(Stdio::piped()).spawn()
         .map_err(|e| format!("Could not start video encoder: {e}"))?;
@@ -179,7 +188,7 @@ pub fn preview(project: &Project, scene: usize, frame: u64, output: &Path, playi
     let prepared = group::prepare(project)?;
     let project = prepared.as_ref();
     let selected = project.scene(scene).ok_or_else(|| format!("Scene index {scene} is out of range"))?;
-    if !has_references(selected) && selected.additional_scenes.is_empty() {
+    if selected.camera.is_none() && !has_references(selected) && selected.additional_scenes.is_empty() {
         return export::render_preview_frame(selected, frame, output, playing);
     }
     let directory = TemporaryDirectory(create_temp_directory(output)?);
@@ -317,6 +326,9 @@ fn preview_frame(
             clip.source_start_frame = 0;
         }
     }
+    if flat.camera.is_some() {
+        apply_camera(&mut flat, frame);
+    }
     let path = directory.join(format!("preview-{index}-{frame}-{}-{}.png",
         upper_layers.map_or_else(|| "all".to_owned(), |limit| limit.to_string()), mode.preserve_alpha));
     export::render_transition_preview_frame_mode(&flat, frame, &path, mode)?;
@@ -324,9 +336,82 @@ fn preview_frame(
     Ok(path)
 }
 
+fn apply_camera(project: &mut Project, frame: u64) {
+    let Some(camera) = project.camera.take() else { return };
+    let ([camera_x, camera_y, camera_z], focal) = camera.view_at(frame, project.width);
+    for (layer, track) in project.tracks.iter_mut().enumerate() {
+        if camera.target_layer_start.is_some_and(|start| layer < start)
+            || camera.target_layer_end.is_some_and(|end| layer > end) { continue; }
+        for clip in &mut track.clips {
+        if clip.hidden || matches!(clip.kind, ClipKind::Audio)
+            || (camera.exclude_fixed_captions && clip.is_caption())
+            || frame < clip.start_frame || frame >= clip.start_frame.saturating_add(clip.duration_frames) { continue; }
+        let depth = clip.depth_at(frame).z - camera_z;
+        let denominator = focal - depth;
+        if denominator <= 1.0 {
+            clip.hidden = true;
+            continue;
+        }
+        let perspective = focal / denominator;
+        let scale = clip.value_at(crate::document::TransformProperty::Scale, frame);
+        let x = clip.value_at(crate::document::TransformProperty::PositionX, frame);
+        let y = clip.value_at(crate::document::TransformProperty::PositionY, frame);
+        clip.scale = scale * perspective;
+        clip.position_x = (x - camera_x) * perspective;
+        clip.position_y = (y - camera_y) * perspective;
+        clip.scale_keyframes.clear();
+        clip.position_x_keyframes.clear();
+        clip.position_y_keyframes.clear();
+        clip.depth.z = 0.;
+        clip.z_keyframes.clear();
+        let blur = ((depth - camera.focal_distance).abs() * camera.aperture / focal).clamp(0., 250.);
+        if blur > 0. {
+            clip.effects.push(ClipEffect::GaussianBlur { blur, hard_border: false });
+        }
+        }
+    }
+}
+
+pub(crate) fn validate_mattes(scene: &Project) -> Result<(), String> {
+    if !scene.tracks.iter().flat_map(|t| &t.clips).any(|c| c.matte.is_some()) { return Ok(()); }
+    let by_id: HashMap<_, _> = scene.tracks.iter().enumerate().map(|(i, track)| (track.id, i)).collect();
+    let mut edges = vec![Vec::new(); scene.tracks.len()];
+    for (layer, track) in scene.tracks.iter().enumerate() {
+        for clip in &track.clips {
+            let Some(matte) = clip.matte else { continue };
+            if !matches!(clip.kind, ClipKind::Video | ClipKind::Image | ClipKind::Text)
+                || clip.layer_item.is_some() || clip.transition.is_some() {
+                return Err(format!("Unsupported matte target: {}", clip.id));
+            }
+            if matte.offset.unsigned_abs() > 100_000 {
+                return Err("Matte offset exceeds 100000 frames".into());
+            }
+            let Some(&matte_layer) = by_id.get(&matte.track_id) else {
+                return Err(format!("Matte track {} does not exist", matte.track_id));
+            };
+            edges[layer].push(matte_layer);
+        }
+    }
+    let mut state = vec![0u8; edges.len()];
+    fn visit(node: usize, edges: &[Vec<usize>], state: &mut [u8]) -> bool {
+        if state[node] == 1 { return false; }
+        if state[node] == 2 { return true; }
+        state[node] = 1;
+        if edges[node].iter().any(|&next| !visit(next, edges, state)) { return false; }
+        state[node] = 2;
+        true
+    }
+    for node in 0..edges.len() {
+        if !visit(node, &edges, &mut state) {
+            return Err("Matte references contain a cycle".into());
+        }
+    }
+    Ok(())
+}
+
 fn has_references(scene: &Project) -> bool {
     scene.tracks.iter().filter(|track| track.visible)
-        .flat_map(|track| &track.clips).any(|clip| !clip.hidden && (clip.scene_ref.is_some() || clip.transition.is_some()))
+        .flat_map(|track| &track.clips).any(|clip| !clip.hidden && (clip.scene_ref.is_some() || clip.transition.is_some() || clip.matte.is_some()))
 }
 
 pub(crate) fn render_order(project: &Project, root: usize, range: Option<crate::export_range::FrameRange>) -> Vec<usize> {
@@ -497,6 +582,73 @@ mod tests {
             assert!(child_frame.exists());
         }
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn camera_applies_perspective_and_depth_of_field() {
+        use super::{apply_camera, ClipEffect, ClipKind};
+        use crate::document::{clip, track, CameraSettings, TrackKind};
+        let mut project = Project::sample();
+        project.tracks = vec![track(1, "camera", TrackKind::Mixed, vec![clip(1, "near", 0, 1, ClipKind::Image)])];
+        project.camera = Some(CameraSettings {
+            position: [10., 0., 0.],
+            focal_length: 1_000.,
+            focal_distance: 0.,
+            aperture: 20.,
+            ..Default::default()
+        });
+        project.tracks[0].clips[0].depth.z = 100.;
+        project.tracks[0].clips[0].position_x = 10.;
+        apply_camera(&mut project, 0);
+        let clip = &project.tracks[0].clips[0];
+        assert!((clip.scale - 111.11111).abs() < 0.01);
+        assert!((clip.position_x - 0.).abs() < 0.01);
+        assert!(matches!(clip.effects.last(), Some(ClipEffect::GaussianBlur { blur, .. }) if (*blur - 2.).abs() < 0.01));
+    }
+ 
+    #[test]
+    fn camera_seek_is_deterministic_and_respects_target_layers_and_captions() {
+        use super::{apply_camera, ClipKind};
+        use crate::document::{clip, track, CameraSettings, TrackKind};
+        let mut project = Project::sample();
+        let image = clip(1, "image", 0, 20, ClipKind::Image);
+        let caption = clip(2, "caption", 0, 20, ClipKind::Text);
+        project.tracks = vec![
+            track(1, "target", TrackKind::Mixed, vec![image]),
+            track(2, "caption", TrackKind::Mixed, vec![caption]),
+        ];
+        project.camera = Some(CameraSettings {
+            target_layer_start: Some(0),
+            target_layer_end: Some(0),
+            exclude_fixed_captions: true,
+            fov: Some(60.),
+            shake: 4.,
+            ..Default::default()
+        });
+        let mut sequential = project.clone();
+        apply_camera(&mut sequential, 13);
+        let mut sought = project;
+        apply_camera(&mut sought, 13);
+        assert_ne!(sequential.tracks[0].clips[0].position_x, 0.);
+        assert_eq!(sequential.tracks[0].clips[0].position_x, sought.tracks[0].clips[0].position_x);
+        assert_eq!(sequential.tracks[0].clips[0].position_y, sought.tracks[0].clips[0].position_y);
+        assert_eq!(sequential.tracks[1].clips[0].position_x, 0.);
+    }
+
+    #[test]
+    fn matte_validation_rejects_missing_tracks_and_cycles() {
+        use super::validate_mattes;
+        use crate::document::{clip, track, ClipKind, TrackKind};
+        let mut project = Project::sample();
+        project.tracks = vec![
+            track(1, "a", TrackKind::Mixed, vec![clip(1, "a", 0, 1, ClipKind::Image)]),
+            track(2, "b", TrackKind::Mixed, vec![clip(2, "b", 0, 1, ClipKind::Image)]),
+        ];
+        project.tracks[0].clips[0].matte = Some(super::Matte { track_id: 99, offset: 0, invert: false });
+        assert!(validate_mattes(&project).unwrap_err().contains("does not exist"));
+        project.tracks[0].clips[0].matte = Some(super::Matte { track_id: 2, offset: 0, invert: false });
+        project.tracks[1].clips[0].matte = Some(super::Matte { track_id: 1, offset: 0, invert: false });
+        assert!(validate_mattes(&project).unwrap_err().contains("cycle"));
     }
 
     #[test]

@@ -231,6 +231,7 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
         .into_iter()
         .map(|(layer, (name, visible, color_argb, volume))| (layer, Track {
             id: layer as u64 + 1,
+            audio: Default::default(),
             name: name.unwrap_or_default(),
             kind: TrackKind::Mixed,
             visible,
@@ -245,6 +246,7 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
     for layer in caption_layers.iter().flatten().copied().collect::<BTreeSet<_>>() {
         tracks.entry(layer).or_insert_with(|| Track {
             id: layer as u64 + 1,
+            audio: Default::default(),
             name: String::new(),
             kind: TrackKind::Text,
             visible: true,
@@ -581,8 +583,8 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
                 .map_err(|e| format!("{label}: {property}: {e}"));
             let (font_size, font_keys) = decode_text("FontSize", 34.0)?;
             text_font_size_keyframes = font_keys;
-            if !(8.0..=256.0).contains(&font_size) || font_size.fract() != 0.0 {
-                return Err(format!("{label}: FontSize must be a whole number between 8 and 256"));
+            if !(1.0..=f32::from(TextStyle::MAX_FONT_SIZE)).contains(&font_size) || font_size.fract() != 0.0 {
+                return Err(format!("{label}: FontSize must be a whole number between 1 and {}", TextStyle::MAX_FONT_SIZE));
             }
             let height_key = if item.get("LineHeight2").is_some_and(|v| !v.is_null()) {
                 "LineHeight2"
@@ -592,8 +594,8 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
                 text_line_height_keyframes = decode_text(height_key, 100.)?.1;
             }
             let spacing = (height - 100.0) * f64::from(font_size) / 100.0;
-            if text_line_height_keyframes.is_empty() && (!(0.0..=64.0).contains(&spacing.round()) || (spacing - spacing.round()).abs() > 1e-9) {
-                return Err(format!("{label}: {height_key} must correspond to 0–64 whole pixels of extra line spacing"));
+            if text_line_height_keyframes.is_empty() && (!(0.0..=f64::from(u16::MAX)).contains(&spacing.round()) || (spacing - spacing.round()).abs() > 1e-9) {
+                return Err(format!("{label}: {height_key} must correspond to 0–65535 whole pixels of extra line spacing"));
             }
             let font_color = match item.get("FontColor") {
                 None => 0xffff_ffff,
@@ -645,7 +647,7 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
                 outline_width,
                 border_join,
                 shadow,
-                line_spacing: spacing.round().clamp(0.,64.) as u8,
+                line_spacing: spacing.round() as u16,
                 bold: optional_bool(item, "Bold", &label)?,
                 italic: optional_bool(item, "Italic", &label)?,
                 underline: optional_bool(item, "Underline", &label)?,
@@ -729,6 +731,7 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
         };
         let track = tracks.entry(layer).or_insert_with(|| Track {
             id: layer as u64 + 1,
+            audio: Default::default(),
             name: String::new(),
             kind: track_kind,
             visible: true,
@@ -745,6 +748,7 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
         let mut clip = Clip {
             item_color,
             plugin_effect: None,
+            matte: None,
             timer,
             portrait: if matches!(kind, "TachieItem" | "TachieFaceItem") {
                 Some(crate::document::PortraitClip {
@@ -790,6 +794,10 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
             manual_pose,
             follow_expressions: matches!(kind, "TachieItem" | "TachieFaceItem") && item["SVVMFollowExpressions"].as_bool() == Some(true),
             single_dialogue: kind == "TachieItem" && item["SVVMSingleDialogue"].as_bool() == Some(true),
+            caption_anchor: None,
+            time_anchor: None,
+            imported_line: None,
+            review: None,
             portrait_fade_span: None,
             face_start: None,
             native_image_size: matches!(kind, "ImageItem" | "TachieItem" | "TachieFaceItem"),
@@ -872,6 +880,7 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
     for layer in 0..=max_layer.unwrap_or(-1) {
         tracks.entry(layer).or_insert_with(|| Track {
             id: layer as u64 + 1,
+            audio: Default::default(),
             name: String::new(),
             kind: TrackKind::Mixed,
             visible: true,
@@ -887,6 +896,7 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
 
     Ok(Project {
         schema_version: 1,
+        camera: None,
         title: timeline.get("Name").and_then(Value::as_str).filter(|name| !name.is_empty())
             .map(str::to_owned).unwrap_or_else(|| input.file_stem().and_then(|s| s.to_str())
                 .unwrap_or("Imported YMM4 project").to_owned()),
@@ -1937,8 +1947,8 @@ fn parse_timer(item: &Value, label: &str) -> Result<(crate::timer::Timer, TextSt
         }
     };
     let font_size = static_value(&parameter, "FontSize", 34.0, label)?;
-    if !(1.0..=256.0).contains(&font_size) || font_size.fract() != 0.0 {
-        return Err(format!("{label}: timer FontSize must be a whole number between 1 and 256"));
+    if !(1.0..=f64::from(TextStyle::MAX_FONT_SIZE)).contains(&font_size) || font_size.fract() != 0.0 {
+        return Err(format!("{label}: timer FontSize must be a whole number between 1 and {}", TextStyle::MAX_FONT_SIZE));
     }
     let letter_spacing = static_value(&parameter, "LetterSpacing2", 0.0, label)?;
     if !(-100_000.0..=100_000.0).contains(&letter_spacing) {
@@ -3289,7 +3299,10 @@ mod import_tests {
         assert!((percent - 272.972972973).abs() < 1e-8);
         let after = import(&exported, &output).unwrap();
         assert_eq!(after.tracks[0].clips[0].text_style, project.tracks[0].clips[0].text_style);
-        for height in [json!(99), json!(101), json!(262.5),
+        text["LineHeight2"] = json!(262.5);
+        fs::write(&input, doc(json!([text])).to_string()).unwrap();
+        assert_eq!(import(&input, &output).unwrap().tracks[0].clips[0].text_style.as_ref().unwrap().line_spacing, 65);
+        for height in [json!(99), json!(101),
             json!({"Values":[{"Value":100},{"Value":125}]})] {
             text["LineHeight2"] = height;
             fs::write(&input, doc(json!([text])).to_string()).unwrap();

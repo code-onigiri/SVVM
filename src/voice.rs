@@ -142,7 +142,10 @@ pub(crate) fn synthesize(
         fs::hard_link(temporary, output)
             .map_err(|error| format!("Could not install synthesized audio without overwriting output: {error}"))?;
         Ok(Synthesis {
-            intervals: if lipsync { query.as_ref().and_then(|q| crate::lipsync::voicevox_intervals(&q.to_string())) } else { None },
+            // AivisSpeech moras carry pronunciation but their durations are dummy zeros.
+            intervals: if lipsync && source.engine == Engine::Voicevox {
+                query.as_ref().and_then(|q| crate::lipsync::voicevox_intervals(&q.to_string()))
+            } else { None },
             pronounce: query.map(|q| serde_json::json!({"AudioQuery":q})),
         })
     })
@@ -207,13 +210,12 @@ fn with_synthesized_wav<T>(
     result.map_err(|e| format!("{}: {e}", engine.label()))
 }
 
-fn compatible_synthesis(
+pub(crate) fn compatible_query(
     engine: Engine, base_url: &str, text: &str, custom_reading: bool, speaker: u32, tuning: VoiceTuning,
-    audio_query: Option<&serde_json::Value>, output: &Path,
-) -> Result<Option<serde_json::Value>, String> {
-    // Aivis uses kana for ordinary text and supplies dummy, zero-duration moras.
+    audio_query: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    // AivisSpeech's kana contains ordinary text, not VOICEVOX accent notation.
     let aivis = engine == Engine::AivisSpeech;
-    let audio_query = audio_query.filter(|_| !aivis);
     let mut data = if let Some(query) = audio_query {
         query.clone()
     } else {
@@ -235,8 +237,24 @@ fn compatible_synthesis(
         }
         data
     };
-    if !aivis { crate::ymmp_voice::validate_query(&data)?; }
+    validate_compatible_query(engine, &data)?;
     apply_tuning(&mut data, tuning)?;
+    Ok(data)
+}
+
+pub(crate) fn validate_compatible_query(engine: Engine, query: &serde_json::Value) -> Result<(), String> {
+    if engine == Engine::AivisSpeech && let Some(value) = query.get("tempoDynamicsScale")
+        && !value.as_f64().is_some_and(|n| (0.0..=2.0).contains(&n)) {
+        return Err("Invalid AivisSpeech tempoDynamicsScale".into());
+    }
+    crate::ymmp_voice::validate_query(query)
+}
+
+fn compatible_synthesis(
+    engine: Engine, base_url: &str, text: &str, custom_reading: bool, speaker: u32, tuning: VoiceTuning,
+    audio_query: Option<&serde_json::Value>, output: &Path,
+) -> Result<Option<serde_json::Value>, String> {
+    let data = compatible_query(engine, base_url, text, custom_reading, speaker, tuning, audio_query)?;
     let target = tuning.morphing_style_id.filter(|&id| id >= 0);
     let url = if let Some(target) = target {
         let rate = tuning.morphing_rate.unwrap_or(50.) / 100.;
@@ -248,7 +266,7 @@ fn compatible_synthesis(
         Some(target) => format!("モーフィング（{speaker} → {target}）に失敗しました。スタイルの組み合わせを確認してください。{e}"),
         None => e,
     })?;
-    Ok((!aivis).then_some(data))
+    Ok(Some(data))
 }
 
 fn request_wav(url: &str, body: Option<&str>, output: &Path) -> Result<(), String> {

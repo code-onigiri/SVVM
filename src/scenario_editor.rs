@@ -25,6 +25,7 @@ pub(super) struct Edit {
     scroll: gpui::ScrollHandle,
     continuous: bool,
     replace_all: bool,
+    phrases: Vec<String>,
     missing: Vec<(String, usize)>,
     pub(super) audition: Option<(usize, gpui::Task<()>)>,
     pub(super) focus: FocusHandle,
@@ -52,7 +53,7 @@ impl Edit {
 }
 
 #[derive(Clone, Copy)]
-enum RowAction { Add, InsertBefore(usize), InsertAfter(usize), Duplicate(usize), Pick(usize), Play(usize), Remove(usize), Up(usize), Down(usize), AddTextLine(usize), RemoveTextLine(usize, usize) }
+enum RowAction { Add, InsertBefore(usize), InsertAfter(usize), Duplicate(usize), Pick(usize), Play(usize), Remove(usize), Up(usize), Down(usize), AddTextLine(usize), RemoveTextLine(usize, usize), SavePhrase(usize), UsePhrase(usize) }
 
 fn make_input(text: &str, theme: ThemeKind, window: &mut Window, cx: &mut Context<Gallery>) -> (Entity<TextInput>, Subscription) {
     let input = cx.new(|cx| TextInput::new(text.to_owned(), theme, cx));
@@ -96,7 +97,7 @@ pub(super) fn open(view: &mut Gallery, lines: Vec<scenario::Line>, window: &mut 
     let rows = lines.into_iter().map(|line| make_row(line, theme, window, cx)).collect::<Vec<_>>();
     window.focus(&rows[0].character.0.read(cx).focus_handle(cx));
     view.scenario_edit = Some(Edit {
-        rows, picker: None, scroll: Default::default(), continuous: false, replace_all: false, missing,
+        rows, picker: None, scroll: Default::default(), continuous: false, replace_all: false, phrases: Vec::new(), missing,
         audition: None, focus, error: None, busy: false,
     });
     view.editing = None;
@@ -123,6 +124,67 @@ impl Edit {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ProofreadIssue {
+    row: usize,
+    message: String,
+}
+
+fn proofread_issues(lines: &[scenario::Line]) -> Vec<ProofreadIssue> {
+    let mut issues = Vec::new();
+    let mut speakers = std::collections::HashMap::<String, (String, usize)>::new();
+    for (row, line) in lines.iter().enumerate() {
+        let mut stack = Vec::new();
+        for bracket in line.text.chars() {
+            match bracket {
+                '(' | '（' | '[' | '［' | '「' | '『' | '{' | '｛' => stack.push(bracket),
+                ')' | '）' | ']' | '］' | '」' | '』' | '}' | '｝' => {
+                    let expected = match bracket { ')' => '(', '）' => '（', ']' => '[', '］' => '［', '」' => '「', '』' => '『', '}' => '{', _ => '｛' };
+                    if stack.pop() != Some(expected) {
+                        issues.push(ProofreadIssue { row, message: "閉じ括弧に対応する開き括弧がありません".into() });
+                    }
+                }
+                _ => (),
+            }
+        }
+        if !stack.is_empty() {
+            issues.push(ProofreadIssue { row, message: "開き括弧が閉じられていません".into() });
+        }
+        let name = line.character.trim();
+        if !name.is_empty() {
+            let key = name.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+            if let Some((first, first_row)) = speakers.get(&key) {
+                if first != name {
+                    issues.push(ProofreadIssue { row, message: format!("話者表記の揺れ: 「{first}」（{}行目）", first_row + 1) });
+                }
+            } else {
+                speakers.insert(key, (name.to_owned(), row));
+            }
+        }
+        if row > 0 && !line.text.trim().is_empty() && line.text.trim() == lines[row - 1].text.trim() {
+            issues.push(ProofreadIssue { row, message: "直前のセリフと重複しています".into() });
+        }
+    }
+    issues
+}
+
+#[test]
+fn proofread_detects_brackets_duplicates_and_speaker_variants() {
+    let lines = [
+        scenario::Line { character: "花 子".into(), text: "同じ（".into() },
+        scenario::Line { character: "花子".into(), text: "同じ".into() },
+        scenario::Line { character: "花子".into(), text: "同じ".into() },
+        scenario::Line { character: "別".into(), text: "）".into() },
+    ];
+    let issues = proofread_issues(&lines);
+    assert_eq!(issues.iter().map(|issue| (issue.row, issue.message.as_str())).collect::<Vec<_>>(), [
+        (0, "開き括弧が閉じられていません"),
+        (1, "話者表記の揺れ: 「花 子」（1行目）"),
+        (2, "話者表記の揺れ: 「花 子」（1行目）"),
+        (2, "直前のセリフと重複しています"),
+        (3, "閉じ括弧に対応する開き括弧がありません"),
+    ]);
+}
 #[test]
 fn missing_speakers_list_only_first_occurrence_and_keep_draft_order() {
     let mut project = crate::document::Project::sample();
@@ -230,6 +292,18 @@ fn row_action(view: &mut Gallery, action: RowAction, window: &mut Window, cx: &m
     match action {
         RowAction::Play(index) => return audition(view, index, cx),
         RowAction::Pick(index) => edit.picker = (picker != Some(index)).then_some(index),
+        RowAction::SavePhrase(index) => {
+            let phrase = edit.rows[index].text(cx);
+            if !phrase.trim().is_empty() && !edit.phrases.contains(&phrase) { edit.phrases.push(phrase); }
+        }
+        RowAction::UsePhrase(index) => {
+            let Some(phrase) = edit.phrases.get(index) else { return };
+            let character = edit.rows.last().map_or_else(String::new, |row| row.character.0.read(cx).text().to_owned());
+            let row = make_row(scenario::Line { character, text: phrase.clone() }, view.theme, window, cx);
+            window.focus(&row.text[0].0.read(cx).focus_handle(cx));
+            edit.rows.push(row);
+            edit.scroll.scroll_to_item(edit.rows.len() - 1);
+        }
         RowAction::Add | RowAction::InsertBefore(_) | RowAction::InsertAfter(_) | RowAction::Duplicate(_) => {
             let (at, character, text) = match action {
                 RowAction::InsertBefore(i) | RowAction::InsertAfter(i) | RowAction::Duplicate(i) => {
@@ -278,6 +352,31 @@ pub(super) fn dialog(edit: &Edit, project: &crate::document::Project, palette: P
             .w(px(760.)).max_w_full().border_1().border_color(palette.border).bg(palette.surface).shadow_sm()
             .capture_action(cx.listener(|view, _: &text_input::Backspace, window, cx| delete_empty_line(view, true, window, cx)))
             .capture_action(cx.listener(|view, _: &text_input::Delete, window, cx| delete_empty_line(view, false, window, cx)))
+            .capture_action(cx.listener(|view, _: &text_input::Paste, window, cx| {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && text.contains('\t')
+                {
+                    let Some(edit) = &mut view.scenario_edit else { return };
+                    if edit.busy || edit.is_composing(cx) { return; }
+                    match scenario::parse_spreadsheet(&text) {
+                        Ok(lines) if !lines.is_empty() => {
+                            let at = edit.focused_row(window, cx).unwrap_or(edit.rows.len());
+                            let rows = lines.into_iter().map(|line| make_row(line, view.theme, window, cx)).collect::<Vec<_>>();
+                            let end = at + usize::from(edit.rows.get(at).is_some_and(|row| row.blank(cx)));
+                            edit.rows.splice(at..end, rows);
+                            edit.picker = None;
+                            window.focus(&edit.rows[at].text[0].0.read(cx).focus_handle(cx));
+                            edit.refresh_missing(&view.project, cx);
+                            edit.error = None;
+                            edit.scroll.scroll_to_item(at);
+                        }
+                        Ok(_) => (),
+                        Err((line, reason)) => edit.error = Some(format!("貼り付けを読み込めません（{line}行目: {reason}）。")),
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
             .capture_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
                 let modifiers = event.keystroke.modifiers;
@@ -349,6 +448,28 @@ pub(super) fn dialog(edit: &Edit, project: &crate::document::Project, palette: P
                                 .w(px(130.)).h(px(22.)).on_click(button_click_handler(choose.clone())).on_key_down(button_key_handler(choose))
                         })))
                 ))
+                .child(div().id("proofread").max_h(px(92.)).overflow_y_scroll().text_size(px(11.)).text_color(palette.muted)
+                    .child("校正チェック（行をクリックして移動）")
+                    .children(proofread_issues(&edit.lines(cx).unwrap_or_default()).into_iter().enumerate().map(|(index, issue)| {
+                        let message = format!("{}行目: {}", issue.row + 1, issue.message);
+                        let row = issue.row;
+                        div().id(("proofread-issue", index)).cursor(gpui::CursorStyle::PointingHand)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if let Some(edit) = &mut view.scenario_edit {
+                                    edit.scroll.scroll_to_item(row);
+                                    if let Some(field) = edit.rows.get(row).and_then(|row| row.text.first()) {
+                                        window.focus(&field.0.read(cx).focus_handle(cx));
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(message)
+                    }))
+                    .children(edit.rows.iter().enumerate().map(|(row, item)| {
+                        let text = item.text(cx);
+                        let chars = text.chars().count();
+                        div().child(format!("{}行目: {}文字・推定{}秒", row + 1, chars, (chars as f32 / 5.0).ceil() as usize))
+                    })))
                 .child(div().id("scenario-rows").track_scroll(&edit.scroll).flex().flex_col().gap(px(8.)).max_h(px(420.)).overflow_y_scroll()
                     .children(edit.rows.iter().enumerate().map(|(index, row)| {
                         let playing = edit.audition.as_ref().is_some_and(|(at, _)| *at == index);
@@ -404,9 +525,17 @@ pub(super) fn dialog(edit: &Edit, project: &crate::document::Project, palette: P
                                 .child(action_button("後に挿入", "scenario-insert-after", palette, cx, RowAction::InsertAfter(index), !edit.busy)))
                             .child(div().flex().flex_col().gap(px(4.))
                                 .child(action_button("複製", "scenario-duplicate", palette, cx, RowAction::Duplicate(index), !edit.busy))
+                                .child(action_button("定型文に保存", "scenario-save-phrase", palette, cx, RowAction::SavePhrase(index), !edit.busy))
                                 .child(action_button("削除", "scenario-remove", palette, cx, RowAction::Remove(index), !edit.busy)))
                     })))
                 .child(div().text_color(palette.muted).child("Enter：次のセリフを挿入　Ctrl+D：話者を順に切り替え　Ctrl+↑ / ↓：前後の話者"))
+                .when(!edit.phrases.is_empty(), |body| body.child(div().flex().flex_wrap().items_center().gap(px(4.))
+                    .child("定型文を末尾に追加")
+                    .children(edit.phrases.iter().enumerate().map(|(index, phrase)| {
+                        let title = phrase.chars().take(16).collect::<String>();
+                        file_button(title, ("scenario-use-phrase",index), palette,
+                            cx.listener(move |view,_,window,cx| row_action(view, RowAction::UsePhrase(index), window, cx)))
+                    }))))
                 .child(action_button("行を追加", "scenario-add", palette, cx, RowAction::Add, !edit.busy))
                 .children(edit.error.as_ref().map(|error| div().text_color(palette.foreground).child(error.clone())))
                 .when(edit.busy, |body| body.child(div().text_color(palette.muted).child("処理中…")))

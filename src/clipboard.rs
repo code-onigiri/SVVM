@@ -271,6 +271,7 @@ mod tests {
         let mut project = Project::sample();
         project.tracks[5].kind = TrackKind::Video;
         project.tracks.push(crate::document::Track {
+            audio: Default::default(),
             id: 10,
             name: "Mixed".into(),
             kind: TrackKind::Mixed,

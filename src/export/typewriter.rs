@@ -170,7 +170,7 @@ pub(super) fn filter(
     let native_layout = meiryo(&style.font_family) && !style.vertical;
     let fallback = native_layout && !*HAS_MEIRYO;
     let family = if fallback || style.font_family.is_empty() || style.font_family.contains(',') {
-        "Noto Sans CJK JP"
+        crate::JAPANESE_FONT
     } else {
         &style.font_family
     };

@@ -408,6 +408,11 @@ pub(super) fn set_remark(view: &mut Gallery, index: usize, remark: String) {
 }
 
 pub(super) fn open(view: &mut Gallery, target: Target, window: &mut Window, cx: &mut Context<Gallery>) {
+    if !view.packages.enabled("effects") {
+        view.status = "プラグイン管理で effects を有効にしてください";
+        cx.notify();
+        return;
+    }
     let Some((_, clip)) = selected_clip_in_project(view) else { return };
     let (audio, kind) = match target {
         Target::Clip(_) => (clip.supports_audio_effects(), clip.kind),
@@ -1399,6 +1404,9 @@ const PRESETS: &[Preset] = &[
     Preset { title: "発光", effect: ClipEffect::Bloom { strength: 0., threshold: 20., blur: 40., fixed_size: false,
         colorize: false, color_argb: u32::MAX }, edge: 180., normal: 0. },
     Preset { title: "色収差", effect: ClipEffect::ChromaticAberration { strength: 0. }, edge: 100., normal: 0. },
+    Preset { title: "紙めくり風の傾斜", effect: ClipEffect::Skew { angle_x: 0., angle_y: 0.,
+        center: crate::document::SkewCenter::Center, center_x: 0., center_y: 0. }, edge: -65., normal: 0. },
+    Preset { title: "水彩にじみ", effect: ClipEffect::GaussianBlur { blur: 0., hard_border: false }, edge: 12., normal: 0. },
 ];
 
 impl Preset {
