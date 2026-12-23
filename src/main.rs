@@ -2472,7 +2472,7 @@ impl Gallery {
             .font_family(JAPANESE_FONT)
     }
 
-    fn project_title(&self) -> &str {
+    pub(crate) fn project_title(&self) -> &str {
         self.project_path.as_deref().and_then(Path::file_name)
             .and_then(|name| name.to_str()).unwrap_or(&self.project.title)
     }
