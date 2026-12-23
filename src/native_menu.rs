@@ -334,10 +334,13 @@ fn tools_menu(view: &Gallery) -> Builder {
         .item("プラグイン管理…", !view.plugin_busy, plugin_editor::open)
         .fold(plugins, |menu, (plugin, command)| {
             let label = format!("{} / {}…", plugin.manifest.plugin.name, command.name);
-            let (plugin, command) = (plugin.clone(), command.clone());
+            let (id, command) = (plugin.manifest.plugin.id.clone(), command.id.clone());
+            // Look the plugin up when chosen: an update can keep the title but change the manifest.
             menu.item(label, !view.plugin_busy, move |view, window, cx| {
+                let Some(plugin) = view.plugin_menu.iter().find(|p| p.enabled && p.manifest.plugin.id == id).cloned() else { return };
+                let Some(command) = plugin.manifest.commands.iter().find(|c| c.id == command).cloned() else { return };
                 view.plugin_effect_index = None;
-                plugin_editor::configure(view, plugin.clone(), command.clone(), window, cx);
+                plugin_editor::configure(view, plugin, command, window, cx);
             })
         })
         .separator()
