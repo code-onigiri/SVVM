@@ -389,7 +389,8 @@ fn parse_speakers(body: &str) -> Result<Vec<Speaker>, String> {
     let mut speakers: Vec<Speaker> = serde_json::from_str(body)
         .map_err(|e| format!("話者一覧を読み込めません：{e}"))?;
     for speaker in &mut speakers {
-        speaker.styles.retain(|s| s.r#type.as_deref().is_none_or(|kind| kind == "talk"));
+        // VOICEVOX 0.26 reports talk styles that also stream as "streaming_talk".
+        speaker.styles.retain(|s| s.r#type.as_deref().is_none_or(|kind| matches!(kind, "talk" | "streaming_talk")));
     }
     speakers.retain(|speaker| !speaker.styles.is_empty());
     if speakers.is_empty() { return Err("読み上げ用の話者がありません。".into()); }
@@ -727,12 +728,12 @@ mod tests {
     fn style_choices_use_engine_identity_and_only_spoken_styles() {
         let body = r#"[{"name":"A","styles":[{"id":0,"name":"普通"}]},
             {"name":"B","styles":[{"id":1,"name":"柔らかい"},{"id":3,"name":"普通","type":"talk"},
-            {"id":8,"name":"歌","type":"sing"}]}]"#;
+            {"id":8,"name":"歌","type":"sing"},{"id":9,"name":"ささやき","type":"streaming_talk"}]}]"#;
         let speakers = parse_speakers(body).unwrap();
         assert_eq!(speakers[0].styles[0].id, 0);
         assert_eq!(speakers[1].name, "B");
         assert_eq!(speakers[1].styles.iter().map(|s| (s.id, s.name.as_str())).collect::<Vec<_>>(),
-            [(1, "柔らかい"), (3, "普通")]);
+            [(1, "柔らかい"), (3, "普通"), (9, "ささやき")]);
         assert!(parse_speakers(r#"[{"name":"A","styles":[{"id":8,"name":"歌","type":"sing"}]}]"#).is_err());
         assert!(parse_speakers("{}").is_err());
     }
