@@ -6,7 +6,7 @@ use dynamic_aero2_for_gpui::{
 };
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, IntoElement, PathPromptOptions, Subscription, WeakEntity, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgba, size,
+    WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -426,43 +426,28 @@ fn perform_confirm(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gal
     cx.notify();
 }
 
+pub(super) fn window_title(edit: &Edit) -> &'static str {
+    match edit.page {
+        Page::Manager => "SVVM — プラグイン管理",
+        Page::Configure { .. } => "SVVM — プラグインを設定",
+    }
+}
+
 pub(super) fn dialog(edit: &Edit, packages: &crate::packages::Packages, palette: Palette, cx: &mut Context<Gallery>) -> impl IntoElement {
-    let theme = palette.theme();
-    let title = match edit.page {
-        Page::Manager => "プラグイン管理",
-        Page::Configure { .. } => "プラグインを設定",
-    };
     let body = match &edit.page {
         Page::Manager => manager_body(edit, packages, palette, cx),
         Page::Configure { plugin, command } => configure_body(edit, plugin, command, palette, cx),
     };
-    div()
-        .absolute()
-        .inset_0()
-        .occlude()
-        .bg(rgba(0x00000050))
-        .flex()
-        .items_center()
-        .justify_center()
-        .p(px(12.))
-        .child(crate::popup::movable(
-            div()
+    div().absolute().inset_0().occlude()
                 .id("plugin-editor")
                 .track_focus(&edit.focus)
                 .tab_index(-1)
                 .tab_stop(false)
                 .tab_group()
-                .w(px(520.))
-                .max_w_full()
-                .max_h_full()
                 .flex()
                 .flex_col()
-                .border_1()
-                .border_color(palette.border)
                 .bg(palette.surface)
-                .shadow_sm()
                 .when(edit.installing, |panel| panel.child(div().text_color(palette.muted).child("カタログを確認しています…")))
-                .child(controls::pane_header(title, theme).cursor(gpui::CursorStyle::OpenHand))
                 .children(edit.error.iter().map(|error| {
                     div()
                         .p(px(10.))
@@ -474,7 +459,7 @@ pub(super) fn dialog(edit: &Edit, packages: &crate::packages::Packages, palette:
                     div()
                         .id("plugin-editor-content")
                         .min_h_0()
-                        .max_h(px(480.))
+                        .flex_1()
                         .overflow_y_scroll()
                         .p(px(12.))
                         .text_size(px(12.))
@@ -483,6 +468,8 @@ pub(super) fn dialog(edit: &Edit, packages: &crate::packages::Packages, palette:
                 .child(
                     div()
                         .flex()
+                        .flex_none()
+                        .flex_wrap()
                         .justify_end()
                         .gap(px(6.))
                         .p(px(10.))
@@ -498,8 +485,7 @@ pub(super) fn dialog(edit: &Edit, packages: &crate::packages::Packages, palette:
                             row.child(file_button("ピン留め", "pin-plugin-panel", palette, cx.listener(pin)))
                                 .child(actions(edit, palette, cx))
                         }),
-                ),
-        ))
+                )
 }
 
 fn manager_body(edit: &Edit, packages: &crate::packages::Packages, palette: Palette, cx: &mut Context<Gallery>) -> gpui::Div {
