@@ -47,7 +47,9 @@ pub(super) fn sync(view: &mut Gallery, main: &mut Window, cx: &mut Context<Galle
             let window_owner = owner.clone();
             let observer = owner_entity.clone();
             let handle = match cx.open_window(options, move |window, cx| {
-                window.set_window_title("SVVM — 編集");
+                window.set_window_title(window_owner.upgrade().and_then(|owner|
+                    owner.read(cx).plugin_edit.as_ref().map(crate::plugin_editor::window_title)
+                ).unwrap_or("SVVM — 編集"));
                 window.focus(&initial_focus);
                 let close = window_owner.clone();
                 window.on_window_should_close(cx, move |window, cx| cancel(&close, window, cx));
@@ -124,7 +126,7 @@ impl Render for DialogWindow {
             window.remove_window();
             return div();
         };
-        let title = "SVVM — 編集";
+        let title = owner.read(cx).plugin_edit.as_ref().map(crate::plugin_editor::window_title).unwrap_or("SVVM — 編集");
         let palette = owner.read(cx).theme.palette();
         let close_owner = self.owner.clone();
         let close = move |_: &gpui::ClickEvent, window: &mut Window, app: &mut App| {

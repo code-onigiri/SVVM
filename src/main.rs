@@ -2569,7 +2569,12 @@ impl Gallery {
                             }))
                             .on_click(button_click_handler(activate.clone()))
                             .on_key_down(button_key_handler(activate))
-                    })),
+                    }))
+                    .child(controls::menu_header("plugin-manager", "プラグイン管理", palette.theme(), !self.plugin_busy, false)
+                        .flex_none()
+                        .when(!self.plugin_busy, |button| button.on_click(cx.listener(|view, _, window, cx| {
+                            plugin_editor::open(view, window, cx);
+                        })))),
             )
             .child(self.editor(window, geometry, false, palette, cx))
             .when(!self.status_bar_hidden, |root| root.child(

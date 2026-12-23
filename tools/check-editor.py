@@ -130,7 +130,7 @@ def tools(offset):
             if offset == 3:
                 if 'WIDTH=700' in geometry and 'HEIGHT=520' in geometry:
                     return w
-            elif title(w) == 'SVVM — 編集' and 'WIDTH=760' in geometry and 'HEIGHT=600' in geometry:
+            elif title(w) == ('SVVM — プラグインを設定' if offset >= 5 else 'SVVM — 編集') and 'WIDTH=760' in geometry and 'HEIGHT=600' in geometry:
                 return w
     return wait(f'Tools dialog at offset {offset}', child)
 
@@ -190,6 +190,13 @@ with ExitStack() as stack:
     try:
         clean = launch()
         capture(editor, 'opened')
+        click(editor, 385, 35)
+        manager = wait('plugin manager', lambda: active() if title(active()) == 'SVVM — プラグイン管理' else None)
+        for height in (380, 880):
+            x('windowsize', '--sync', manager, 980, height)
+            text(manager, f'95x32+885+{height-36}', 15)
+            capture(manager, f'manager-{height}')
+        dismiss(manager)
         dialog = tools(0)
         text(dialog, '165x48+31+34')
         capture(dialog, 'production')
