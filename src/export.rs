@@ -5968,7 +5968,7 @@ mod tests {
     #[test]
     fn spectrum_uses_item_time_and_real_frequency_in_preview_movie_and_ymmp() {
         let assets = TemporaryAssets::create(&std::env::temp_dir().join("svvm-spectrum.mp4")).unwrap();
-        let wav = assets.0.join("tones.wav");
+        let wav = assets.0.canonicalize().unwrap().join("tones.wav");
         assert!(Command::new("ffmpeg").args(["-v","error","-f","lavfi","-i",
             "aevalsrc=if(lt(t\\,0.3)\\,sin(2*PI*440*t)\\,sin(2*PI*4000*t)):s=48000:d=0.7"])
             .arg(&wav).status().unwrap().success());
@@ -8115,12 +8115,15 @@ fn temporary_assets_path(output: &Path) -> PathBuf {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    // macOS clocks tick in microseconds, so concurrent exports can share a timestamp.
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     parent.join(format!(
-        ".dynamic-aero-render-{}-{nonce}",
+        ".dynamic-aero-render-{}-{nonce}-{sequence}",
         std::process::id()
     ))
 }

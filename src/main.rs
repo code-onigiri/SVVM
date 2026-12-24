@@ -34,6 +34,7 @@ mod document;
 mod export;
 mod recovery;
 mod file_menu;
+mod native_menu;
 mod portrait;
 mod portrait_timeline;
 mod subtitles;
@@ -1354,6 +1355,7 @@ impl Drop for ExportJob {
 
 struct Gallery {
     theme: ThemeKind,
+    follow_system_theme: bool,
     status: &'static str,
     export_error: Option<String>,
     export_job: Option<ExportJob>,
@@ -1375,6 +1377,7 @@ struct Gallery {
     item_headers: [FocusHandle; item_menu::Page::Shapes as usize],
     open_menu: Option<EditorMenu>,
     file_menu_section: Option<file_menu::Section>,
+    native_menus: native_menu::NativeMenus,
     help_page: Option<HelpPage>,
     expression_edit: Option<expression_editor::Edit>,
     project_io_error: Option<String>,
@@ -1556,6 +1559,7 @@ fn set_inspector_dock(view: &mut Gallery, dock: workspace::InspectorDock, cx: &m
 fn save_workspace(view: &mut Gallery) {
     if let Err(error) = (workspace::Workspace {
             theme: view.theme,
+            follow_system_theme: view.follow_system_theme,
             dock: Some(view.dock.clone()),
             preview_width: Some(view.panel_bounds[EditorPane::Preview as usize].w),
             preview_height: view.preview_size().1,
@@ -1924,6 +1928,12 @@ fn clip_waveform(
 
 impl Render for Gallery {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if cfg!(target_os = "macos") {
+            native_menu::sync(self, cx);
+            let title = format!("SVVM — {}", self.project_title());
+            if window.window_title() != title { window.set_window_title(&title); }
+            window.set_window_edited(self.dirty);
+        }
         let geometry = self.geometry(window, cx);
         let modal = popup::sync(self, window, cx);
         if !modal { plugin_editor::open_pending(self, window, cx); }
@@ -2194,7 +2204,7 @@ impl Gallery {
                     }
                     return;
                 }
-                if event.keystroke.modifiers.alt && let Some(menu) = match key {
+                if !cfg!(target_os = "macos") && event.keystroke.modifiers.alt && let Some(menu) = match key {
                     "f" => Some(EditorMenu::File), "e" => Some(EditorMenu::Edit),
                     "l" => Some(EditorMenu::Layout), "t" => Some(EditorMenu::Tools),
                     "h" => Some(EditorMenu::Help), _ => None,
@@ -2286,7 +2296,9 @@ impl Gallery {
                     cx.stop_propagation();
                     return;
                 }
+                // ⌃⌘F is the macOS full screen shortcut.
                 if matches!(key, "f" | "h") && modifiers.secondary() && !modifiers.alt && !modifiers.shift
+                    && !(cfg!(target_os = "macos") && modifiers.control)
                     && !this.dialogue_input.read(cx).is_composing() {
                     if !event.is_held {
                         this.open_menu = None;
@@ -2464,6 +2476,11 @@ impl Gallery {
             .font_family(JAPANESE_FONT)
     }
 
+    pub(crate) fn project_title(&self) -> &str {
+        self.project_path.as_deref().and_then(Path::file_name)
+            .and_then(|name| name.to_str()).unwrap_or(&self.project.title)
+    }
+
     fn request_quit(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = &self.export_job {
             job.progress.cancel.store(true, Ordering::Relaxed);
@@ -2482,7 +2499,9 @@ impl Gallery {
         let duration = export_range::scene_frames(&self.project);
         let palette = self.theme.palette();
         self.surface(palette, cx)
-            .child(
+            .on_action(cx.listener(native_menu::run))
+            .on_action(cx.listener(native_menu::run_shortcut))
+            .when(!cfg!(target_os = "macos"), |root| root.child(
                 div()
                     .h(px(25.))
                     .flex_shrink_0()
@@ -2511,9 +2530,7 @@ impl Gallery {
                             .ml(px(7.))
                             .min_w_0().truncate()
                             .child({
-                                let name = self.project_path.as_deref().and_then(Path::file_name)
-                                    .and_then(|name| name.to_str()).unwrap_or(&self.project.title);
-                                format!("SVVM — {name}{}", if self.dirty { " *" } else { "" })
+                                format!("SVVM — {}{}", self.project_title(), if self.dirty { " *" } else { "" })
                             }),
                     )
                     .child(
@@ -2575,7 +2592,7 @@ impl Gallery {
                         .when(!self.plugin_busy, |button| button.on_click(cx.listener(|view, _, window, cx| {
                             plugin_editor::open(view, window, cx);
                         })))),
-            )
+            ))
             .child(self.editor(window, geometry, false, palette, cx))
             .when(!self.status_bar_hidden, |root| root.child(
                 controls::status_bar(palette.theme())
@@ -2692,7 +2709,7 @@ impl Gallery {
     }
 
     fn open_shortcut(&self) -> bool {
-        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        let ctrl = gpui::Modifiers::secondary_key();
         self.shortcuts.action_for("o", ctrl).is_none() && self.shortcuts.speaker_for(&self.project, "o", ctrl).is_none()
     }
 
@@ -2860,57 +2877,7 @@ impl Gallery {
                         "話者設定を読み込む…",
                         "load-voice-characters",
                         palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.open_menu = None;
-                            this.scenario_error = None;
-                            cx.notify();
-                            let receiver = cx.prompt_for_paths(PathPromptOptions {
-                                files: true,
-                                directories: false,
-                                multiple: false,
-                                prompt: Some("話者設定を読み込む（JSON）".into()),
-                            });
-                            let key = this.project_key.clone();
-                            let generation = this.autosave_generation;
-                            cx.spawn(async move |this, cx| {
-                                let result = match receiver.await {
-                                    Ok(Ok(Some(mut paths))) => {
-                                        let Some(path) = paths.pop() else { return; };
-                                        cx.background_executor().spawn(async move { scenario::speakers(&path) }).await
-                                    }
-                                    Ok(Ok(None)) => return,
-                                    Ok(Err(error)) => Err(format!("File chooser: {error}")),
-                                    Err(error) => Err(format!("File chooser closed: {error}")),
-                                };
-                                let _ = this.update(cx, |view, cx| {
-                                    if view.project_key != key || view.autosave_generation != generation {
-                                        return;
-                                    }
-                                    match result {
-                                        Ok(characters) => {
-                                            if characters != view.project.voice_characters {
-                                                match view.history.execute(&mut view.project, EditCommand::SetVoiceCharacters { characters }) {
-                                                    Ok(()) => {
-                                                        view.status = "話者設定を読み込みました";
-                                                        schedule_autosave(view, cx);
-                                                        workspace::save_characters(view);
-                                                    }
-                                                    Err(error) => {
-                                                        view.status = "話者設定を読み込めませんでした";
-                                                        view.scenario_error = Some(error);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Err(error) => {
-                                            view.status = "話者設定を読み込めませんでした";
-                                            view.scenario_error = Some(error);
-                                        }
-                                    }
-                                    cx.notify();
-                                });
-                            }).detach();
-                        }),
+                        cx.listener(|this, _, _, cx| load_voice_characters(this, cx)),
                     ));
         let file_toolbar = |cx: &Context<Gallery>| {
             let scene_buttons = std::iter::once((0, self.project.title.clone()))
@@ -2939,39 +2906,7 @@ impl Gallery {
                     label,
                     id,
                     palette,
-                    cx.listener(move |this, _, window, cx| {
-                        this.open_menu = None;
-                        window.focus(&this.focus_handle);
-                        if this.dirty
-                            && project_for_save(&this.project, this.active_scene_index)
-                                .save(&recovery::snapshot_path(&this.project_key, this.autosave_generation))
-                                .is_err()
-                        {
-                            this.status = "現在のプロジェクトを復旧用に保存できませんでした";
-                            cx.notify();
-                            return;
-                        }
-                        this.recoveries = recovery::list();
-                        match Project::load(&path) {
-                            Ok(mut project) => {
-                                this.autosave_generation = this.autosave_generation.wrapping_add(1);
-                                this.active_scene_index = restore_active_scene(&mut project);
-                                this.project = project;
-                                project_open::discard_scene_copy(this);
-                                this.history = History::default();
-                                this.scene_windows.clear();
-                                invalidate_media(this);
-                                reset_scene_local_state(this);
-                                this.dirty = true;
-                                this.project_path = None;
-                                this.project_key = recovery::new_session_key();
-                                this.status = "復旧データを読み込みました";
-                                schedule_preview(this, cx);
-                            }
-                            Err(_) => this.status = "復旧データを読み込めませんでした",
-                        }
-                        cx.notify();
-                    }),
+                    cx.listener(move |this, _, window, cx| load_recovery(this, path.clone(), window, cx)),
                 )
             });
             let section = |section, title, content| file_menu::section(
@@ -3923,13 +3858,10 @@ fn editor_menu_popup(
         | EditorMenu::AddEffect { .. } | EditorMenu::EffectAnimation { .. }
         | EditorMenu::Interpolation { .. } => unreachable!("handled in the editor"),
         EditorMenu::Layout => popup.child(controls::menu_group_label("テーマ", theme))
+            .child(editor_menu_command("システムに合わせる", None, view.follow_system_theme, true, theme, cx, toggle_system_theme))
             .children(ThemeKind::ALL.into_iter().map(|item| {
-                editor_menu_command(item.name(), None, theme == item, true, theme, cx, move |view, _, cx| {
-                    view.theme = item;
-                    view.dialogue_input.update(cx, |input, cx| input.set_theme(item, cx));
-                    view.status = "テーマを変更しました";
-                    save_workspace(view);
-                }).when(theme == item, |row| row.track_focus(&view.edit_pane_focus))
+                let checked = !view.follow_system_theme && theme == item;
+                editor_menu_command(item.name(), None, checked, true, theme, cx, move |view, _, cx| set_theme(view, item, cx)).when(theme == item, |row| row.track_focus(&view.edit_pane_focus))
             }))
             .child(controls::menu_separator(theme))
             .child(editor_menu_command("ツールのタイトルを表示", None, view.tool_titles_visible, true, theme, cx,
@@ -3949,17 +3881,7 @@ fn editor_menu_popup(
                     save_workspace(view);
                 }))
             .child(editor_menu_command("セリフを1行にまとめて表示", None, view.compact_dialogue, true, theme, cx,
-                |view, _, cx| {
-                    view.compact_dialogue = !view.compact_dialogue;
-                    if view.compact_dialogue && let Some((_, clip)) = selected_clip_in_project(view)
-                        && let Some((voice, _)) = regenerate::editor_pair(&view.project, clip) {
-                        let id = voice.id;
-                        select_only(view, Some(id));
-                    }
-                    view.reveal_selected_layer();
-                    save_workspace(view);
-                    cx.notify();
-                }))
+                toggle_compact_dialogue))
             .child(editor_menu_command("アイテムパネルを左に配置", None,
                 view.dock.inspector_side() == Some(workspace::InspectorDock::Left), true, theme, cx,
                 |view, _, cx| set_inspector_dock(view, workspace::InspectorDock::Left, cx)))
@@ -3970,21 +3892,7 @@ fn editor_menu_popup(
             .when(view.packages.enabled("workspace"), |menu| menu.child(dock::profiles(view, palette, cx)))
             .child(editor_menu_command("レイアウトを保存…", None, false, true, theme, cx, save_layout_preset))
             .child(editor_menu_command("レイアウトを開く…", None, false, true, theme, cx, open_layout_preset))
-            .child(editor_menu_command("レイアウトを初期化", None, false, true, theme, cx, |view, _, cx| {
-                let defaults = workspace::Workspace::default();
-                view.dock = dock::Dock::legacy(None, defaults.preview_height, defaults.inspector_dock);
-                view.detached.fill(None);
-                view.preview_visible = defaults.preview_visible;
-                view.inspector_visible = defaults.inspector_visible;
-                view.tool_titles_visible = defaults.tool_titles_visible;
-                view.status_bar_hidden = defaults.status_bar_hidden;
-                view.always_show_scene_tabs = defaults.always_show_scene_tabs;
-                view.compact_dialogue = defaults.compact_dialogue;
-                set_layer_height(view, defaults.layer_height);
-                view.status = "レイアウトを初期化しました";
-                save_workspace(view);
-                schedule_preview(view, cx);
-            })),
+            .child(editor_menu_command("レイアウトを初期化", None, false, true, theme, cx, reset_layout)),
         EditorMenu::Tools => popup
             .children(dock::PANES.map(|pane| {
                 editor_menu_command(pane.title(), None, pane.visible(view), true, theme, cx,
@@ -4049,48 +3957,8 @@ fn editor_menu_popup(
             .child(editor_menu_command("キーボードショートカット…", None, false, true, theme, cx, |view, _, _| {
                 view.help_page = Some(HelpPage::Shortcuts);
             }).menu_icon(Icon::Keyboard, theme, true))
-            .child(editor_menu_command("ショートカット設定を読み込む…", None, false, true, theme, cx, |_, _, cx| {
-                let receiver = cx.prompt_for_paths(PathPromptOptions {
-                    files: true, directories: false, multiple: false,
-                    prompt: Some("キーボードショートカット設定（JSON）".into()),
-                });
-                cx.spawn(async move |this, cx| {
-                    let result = match receiver.await {
-                        Ok(Ok(Some(mut paths))) => {
-                            let Some(path) = paths.pop() else { return; };
-                            cx.background_executor().spawn(async move {
-                                shortcuts::Shortcuts::from_json(&std::fs::read(path).map_err(|error| error.to_string())?)
-                            }).await
-                        }
-                        Ok(Ok(None)) | Err(_) => return,
-                        Ok(Err(error)) => Err(error.to_string()),
-                    };
-                    let _ = this.update(cx, |view, cx| {
-                        match result {
-                            Ok(bindings) => match bindings.save() {
-                                Ok(()) => {
-                                    view.shortcuts = bindings;
-                                    view.status = "ショートカット設定を読み込みました";
-                                }
-                                Err(error) => report_project_error(view, "ショートカット設定を保存できませんでした", error.to_string()),
-                            },
-                            Err(error) => report_project_error(view, "ショートカット設定を読み込めませんでした", error),
-                        }
-                        cx.notify();
-                    });
-                }).detach();
-            }))
-            .child(editor_menu_command("既定のショートカットに戻す", None, false, true, theme, cx, |view, _, cx| {
-                let bindings = shortcuts::Shortcuts::default();
-                match bindings.save() {
-                    Ok(()) => {
-                        view.shortcuts = bindings;
-                        view.status = "既定のショートカットに戻しました";
-                    }
-                    Err(error) => report_project_error(view, "ショートカット設定を保存できませんでした", error.to_string()),
-                }
-                cx.notify();
-            }))
+            .child(editor_menu_command("ショートカット設定を読み込む…", None, false, true, theme, cx, import_shortcuts))
+            .child(editor_menu_command("既定のショートカットに戻す", None, false, true, theme, cx, reset_shortcuts))
             .child(controls::menu_separator(theme))
             .child(editor_menu_command("SVVM について…", None, false, true, theme, cx, |view, _, _| {
                 view.help_page = Some(HelpPage::About);
@@ -4158,7 +4026,6 @@ fn edit_menu_popup(
         let menu = controls::menu_popup(theme).id("edit-submenu")
             .absolute().top(px(top)).left(px(branch_left)).w(px(BRANCH_WIDTH))
             .max_h(px((window_height - top - 66.).max(24.))).overflow_y_scroll();
-        let has_clip = view.selected_clip.is_some();
         root.child(match branch {
             EditBranch::Preview => menu
                 .child(command((PlayPause, "再生 / 一時停止", Some("Space"), true)).track_focus(&view.edit_pane_focus))
@@ -4192,36 +4059,7 @@ fn edit_menu_popup(
                 (PreviewZoom { factor: None }, "プレビューをフィット", None, view.preview_zoom.is_some()),
             ].map(command)),
             EditBranch::Items => {
-                let overlapping = clip_selection::has_overlapping(view);
-                let actions = [
-                (Cut, "切り取り", Some("Ctrl+X"), has_clip),
-                (Copy, "コピー", Some("Ctrl+C"), has_clip),
-                (Paste, "再生位置に貼り付け", Some("Ctrl+V"), view.clipboard.is_some()),
-                (Delete, "削除", Some("Delete"), has_clip),
-                (RippleDelete { all_tracks: true }, "削除して左寄せ", Some("Shift+Delete"), has_clip),
-                (RippleDelete { all_tracks: false }, "削除してレイヤーを左寄せ", Some("Ctrl+Shift+Delete"), has_clip),
-                (DeleteIsolated, "孤立区間を削除", None, has_clip && ripple::can_delete_isolated(&view.project, &clip_selection::selected(view))),
-                (ResetLength, "アイテムの長さをリセット", None, has_clip),
-                (Group, "グループ化", Some("Ctrl+G"), clip_selection::can_group(view)),
-                (Ungroup, "グループを解除", Some("Ctrl+Shift+G"), clip_selection::can_ungroup(view)),
-                (SelectAll, "すべて選択", Some("Ctrl+A"), view.project.tracks.iter().any(|track| !track.clips.is_empty())),
-                (SelectSide { right: false }, "再生位置より左を選択", Some("Ctrl+Shift+←"),
-                    view.project.tracks.iter().flat_map(|track| &track.clips).any(|clip| clip.start_frame < view.project.current_frame)),
-                (SelectSide { right: true }, "再生位置以降を選択", Some("Ctrl+Shift+→"),
-                    view.project.tracks.iter().flat_map(|track| &track.clips).any(|clip| clip.start_frame >= view.project.current_frame)),
-                (SelectNeighbor(clip_selection::Direction::Left), "左のアイテムを選択", Some("Ctrl+Alt+Shift+←"), has_clip),
-                (SelectNeighbor(clip_selection::Direction::Right), "右のアイテムを選択", Some("Ctrl+Alt+Shift+→"), has_clip),
-                (SelectNeighbor(clip_selection::Direction::Up), "上のアイテムを選択", Some("Ctrl+Alt+Shift+↑"), has_clip),
-                (SelectNeighbor(clip_selection::Direction::Down), "下のアイテムを選択", Some("Ctrl+Alt+Shift+↓"), has_clip),
-                (PlayheadItems(PlayheadAction::Select), "再生位置のアイテムを選択", Some("Ctrl+Shift+A"), overlapping),
-                (PlayheadItems(PlayheadAction::Copy), "再生位置のアイテムをコピー", Some("Ctrl+Shift+C"), overlapping),
-                (PlayheadItems(PlayheadAction::Cut), "再生位置のアイテムを切り取り", Some("Ctrl+Shift+X"), overlapping),
-                (PlayheadItems(PlayheadAction::Delete), "再生位置のアイテムを削除", None, overlapping),
-                (Split { all_tracks: false }, "再生位置で分割", Some("Ctrl+B"), split_available(view, false)),
-                (Split { all_tracks: true }, "再生位置の全クリップを分割", Some("Ctrl+Shift+B"), split_available(view, true)),
-                (TrimHead, "再生位置まで先頭をトリム", None, cut_available(view)),
-                (TrimTail, "再生位置から末尾をトリム", None, cut_available(view)),
-                ];
+                let actions = item_commands(view);
                 let first = actions.iter().position(|entry| entry.3);
                 menu.children(actions.into_iter().enumerate().map(|(index, action)| {
                     command(action).when(first == Some(index), |row| row.track_focus(&view.edit_pane_focus))
@@ -4287,6 +4125,227 @@ fn edit_menu_popup(
                 .children(global_track_entries(view, theme, cx)),
         })
     })
+}
+
+fn load_voice_characters(this: &mut Gallery, cx: &mut Context<Gallery>) {
+    this.open_menu = None;
+    this.scenario_error = None;
+    cx.notify();
+    let receiver = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("話者設定を読み込む（JSON）".into()),
+    });
+    let key = this.project_key.clone();
+    let generation = this.autosave_generation;
+    cx.spawn(async move |this, cx| {
+        let result = match receiver.await {
+            Ok(Ok(Some(mut paths))) => {
+                let Some(path) = paths.pop() else { return; };
+                cx.background_executor().spawn(async move { scenario::speakers(&path) }).await
+            }
+            Ok(Ok(None)) => return,
+            Ok(Err(error)) => Err(format!("File chooser: {error}")),
+            Err(error) => Err(format!("File chooser closed: {error}")),
+        };
+        let _ = this.update(cx, |view, cx| {
+            if view.project_key != key || view.autosave_generation != generation {
+                return;
+            }
+            match result {
+                Ok(characters) => {
+                    if characters != view.project.voice_characters {
+                        match view.history.execute(&mut view.project, EditCommand::SetVoiceCharacters { characters }) {
+                            Ok(()) => {
+                                view.status = "話者設定を読み込みました";
+                                schedule_autosave(view, cx);
+                                workspace::save_characters(view);
+                            }
+                            Err(error) => {
+                                view.status = "話者設定を読み込めませんでした";
+                                view.scenario_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    view.status = "話者設定を読み込めませんでした";
+                    view.scenario_error = Some(error);
+                }
+            }
+            cx.notify();
+        });
+    }).detach();
+}
+
+fn load_recovery(this: &mut Gallery, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Gallery>) {
+    this.open_menu = None;
+    window.focus(&this.focus_handle);
+    if this.dirty
+        && project_for_save(&this.project, this.active_scene_index)
+            .save(&recovery::snapshot_path(&this.project_key, this.autosave_generation))
+            .is_err()
+    {
+        this.status = "現在のプロジェクトを復旧用に保存できませんでした";
+        cx.notify();
+        return;
+    }
+    this.recoveries = recovery::list();
+    match Project::load(&path) {
+        Ok(mut project) => {
+            this.autosave_generation = this.autosave_generation.wrapping_add(1);
+            this.active_scene_index = restore_active_scene(&mut project);
+            this.project = project;
+            project_open::discard_scene_copy(this);
+            this.history = History::default();
+            this.scene_windows.clear();
+            invalidate_media(this);
+            reset_scene_local_state(this);
+            this.dirty = true;
+            this.project_path = None;
+            this.project_key = recovery::new_session_key();
+            this.status = "復旧データを読み込みました";
+            schedule_preview(this, cx);
+        }
+        Err(_) => this.status = "復旧データを読み込めませんでした",
+    }
+    cx.notify();
+}
+
+fn import_shortcuts(_: &mut Gallery, _: &mut Window, cx: &mut Context<Gallery>) {
+    let receiver = cx.prompt_for_paths(PathPromptOptions {
+        files: true, directories: false, multiple: false,
+        prompt: Some("キーボードショートカット設定（JSON）".into()),
+    });
+    cx.spawn(async move |this, cx| {
+        let result = match receiver.await {
+            Ok(Ok(Some(mut paths))) => {
+                let Some(path) = paths.pop() else { return; };
+                cx.background_executor().spawn(async move {
+                    shortcuts::Shortcuts::from_json(&std::fs::read(path).map_err(|error| error.to_string())?)
+                }).await
+            }
+            Ok(Ok(None)) | Err(_) => return,
+            Ok(Err(error)) => Err(error.to_string()),
+        };
+        let _ = this.update(cx, |view, cx| {
+            match result {
+                Ok(bindings) => match bindings.save() {
+                    Ok(()) => {
+                        view.shortcuts = bindings;
+                        view.status = "ショートカット設定を読み込みました";
+                    }
+                    Err(error) => report_project_error(view, "ショートカット設定を保存できませんでした", error.to_string()),
+                },
+                Err(error) => report_project_error(view, "ショートカット設定を読み込めませんでした", error),
+            }
+            cx.notify();
+        });
+    }).detach();
+}
+
+fn reset_shortcuts(view: &mut Gallery, _: &mut Window, cx: &mut Context<Gallery>) {
+    let bindings = shortcuts::Shortcuts::default();
+    match bindings.save() {
+        Ok(()) => {
+            view.shortcuts = bindings;
+            view.status = "既定のショートカットに戻しました";
+        }
+        Err(error) => report_project_error(view, "ショートカット設定を保存できませんでした", error.to_string()),
+    }
+    cx.notify();
+}
+
+fn reset_layout(view: &mut Gallery, _: &mut Window, cx: &mut Context<Gallery>) {
+    let defaults = workspace::Workspace::default();
+    view.dock = dock::Dock::legacy(None, defaults.preview_height, defaults.inspector_dock);
+    view.detached.fill(None);
+    view.preview_visible = defaults.preview_visible;
+    view.inspector_visible = defaults.inspector_visible;
+    view.tool_titles_visible = defaults.tool_titles_visible;
+    view.status_bar_hidden = defaults.status_bar_hidden;
+    view.always_show_scene_tabs = defaults.always_show_scene_tabs;
+    view.compact_dialogue = defaults.compact_dialogue;
+    set_layer_height(view, defaults.layer_height);
+    view.status = "レイアウトを初期化しました";
+    save_workspace(view);
+    schedule_preview(view, cx);
+}
+
+fn toggle_compact_dialogue(view: &mut Gallery, _: &mut Window, cx: &mut Context<Gallery>) {
+    view.compact_dialogue = !view.compact_dialogue;
+    if view.compact_dialogue && let Some((_, clip)) = selected_clip_in_project(view)
+        && let Some((voice, _)) = regenerate::editor_pair(&view.project, clip) {
+        let id = voice.id;
+        select_only(view, Some(id));
+    }
+    view.reveal_selected_layer();
+    save_workspace(view);
+    cx.notify();
+}
+
+fn system_theme(appearance: gpui::WindowAppearance) -> ThemeKind {
+    match appearance {
+        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark => ThemeKind::Dark,
+        gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight => ThemeKind::NormalColor,
+    }
+}
+
+fn apply_theme(view: &mut Gallery, item: ThemeKind, cx: &mut Context<Gallery>) {
+    view.theme = item;
+    view.dialogue_input.update(cx, |input, cx| input.set_theme(item, cx));
+}
+
+fn set_theme(view: &mut Gallery, item: ThemeKind, cx: &mut Context<Gallery>) {
+    view.follow_system_theme = false;
+    apply_theme(view, item, cx);
+    view.status = "テーマを変更しました";
+    save_workspace(view);
+}
+
+fn toggle_system_theme(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
+    view.follow_system_theme = !view.follow_system_theme;
+    if view.follow_system_theme {
+        apply_theme(view, system_theme(window.appearance()), cx);
+    }
+    view.status = "テーマを変更しました";
+    save_workspace(view);
+}
+
+fn item_commands(view: &Gallery) -> Vec<(EditorCommand, &'static str, Option<&'static str>, bool)> {
+    use EditorCommand::*;
+    let has_clip = view.selected_clip.is_some();
+    let overlapping = clip_selection::has_overlapping(view);
+    vec![
+                (Cut, "切り取り", Some("Ctrl+X"), has_clip),
+                (Copy, "コピー", Some("Ctrl+C"), has_clip),
+                (Paste, "再生位置に貼り付け", Some("Ctrl+V"), view.clipboard.is_some()),
+                (Delete, "削除", Some("Delete"), has_clip),
+                (RippleDelete { all_tracks: true }, "削除して左寄せ", Some("Shift+Delete"), has_clip),
+                (RippleDelete { all_tracks: false }, "削除してレイヤーを左寄せ", Some("Ctrl+Shift+Delete"), has_clip),
+                (DeleteIsolated, "孤立区間を削除", None, has_clip && ripple::can_delete_isolated(&view.project, &clip_selection::selected(view))),
+                (ResetLength, "アイテムの長さをリセット", None, has_clip),
+                (Group, "グループ化", Some("Ctrl+G"), clip_selection::can_group(view)),
+                (Ungroup, "グループを解除", Some("Ctrl+Shift+G"), clip_selection::can_ungroup(view)),
+                (SelectAll, "すべて選択", Some("Ctrl+A"), view.project.tracks.iter().any(|track| !track.clips.is_empty())),
+                (SelectSide { right: false }, "再生位置より左を選択", Some("Ctrl+Shift+←"),
+                    view.project.tracks.iter().flat_map(|track| &track.clips).any(|clip| clip.start_frame < view.project.current_frame)),
+                (SelectSide { right: true }, "再生位置以降を選択", Some("Ctrl+Shift+→"),
+                    view.project.tracks.iter().flat_map(|track| &track.clips).any(|clip| clip.start_frame >= view.project.current_frame)),
+                (SelectNeighbor(clip_selection::Direction::Left), "左のアイテムを選択", Some("Ctrl+Alt+Shift+←"), has_clip),
+                (SelectNeighbor(clip_selection::Direction::Right), "右のアイテムを選択", Some("Ctrl+Alt+Shift+→"), has_clip),
+                (SelectNeighbor(clip_selection::Direction::Up), "上のアイテムを選択", Some("Ctrl+Alt+Shift+↑"), has_clip),
+                (SelectNeighbor(clip_selection::Direction::Down), "下のアイテムを選択", Some("Ctrl+Alt+Shift+↓"), has_clip),
+                (PlayheadItems(PlayheadAction::Select), "再生位置のアイテムを選択", Some("Ctrl+Shift+A"), overlapping),
+                (PlayheadItems(PlayheadAction::Copy), "再生位置のアイテムをコピー", Some("Ctrl+Shift+C"), overlapping),
+                (PlayheadItems(PlayheadAction::Cut), "再生位置のアイテムを切り取り", Some("Ctrl+Shift+X"), overlapping),
+                (PlayheadItems(PlayheadAction::Delete), "再生位置のアイテムを削除", None, overlapping),
+                (Split { all_tracks: false }, "再生位置で分割", Some("Ctrl+B"), split_available(view, false)),
+                (Split { all_tracks: true }, "再生位置の全クリップを分割", Some("Ctrl+Shift+B"), split_available(view, true)),
+                (TrimHead, "再生位置まで先頭をトリム", None, cut_available(view)),
+                (TrimTail, "再生位置から末尾をトリム", None, cut_available(view)),
+    ]
 }
 
 fn interpolation_label(mode: InterpolationMode) -> &'static str {
@@ -5930,7 +5989,7 @@ fn editor_combo_popup(
 
 fn combo_panel(bounds: gpui::Bounds<gpui::Pixels>, window_height: f32, min_width: f32, preferred: f32,
     theme: ThemeKind, content: impl IntoElement) -> impl IntoElement {
-    let above = (f32::from(bounds.top()) - 45.).max(0.);
+    let above = (f32::from(bounds.top()) - dock::WINDOW_CHROME - 2.).max(0.);
     let below = (window_height - 26. - f32::from(bounds.bottom())).max(0.);
     let (anchor, y, room) = if below < preferred && above > below {
         (gpui::Corner::BottomLeft, bounds.top(), above)
@@ -9276,6 +9335,20 @@ fn schedule_autosave(gallery: &mut Gallery, cx: &mut Context<Gallery>) {
     .detach();
 }
 
+// An unbundled binary has no Info.plist icon, so the Dock would show a terminal icon.
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::{AllocAnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+    let Some(main_thread) = MainThreadMarker::new() else { return };
+    let data = NSData::with_bytes(include_bytes!("../assets/svvm.png"));
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+        // SAFETY: called on the main thread with a fully initialised image.
+        unsafe { NSApplication::sharedApplication(main_thread).setApplicationIconImage(Some(&image)) };
+    }
+}
+
 // GPUI's start_window_move/resize are compositor requests, not AppKit operations.
 fn native_titlebar() -> Option<gpui::TitlebarOptions> {
     cfg!(target_os = "macos").then(gpui::TitlebarOptions::default)
@@ -9313,6 +9386,8 @@ fn main() {
         }
     };
     Application::new().with_assets(icons::Assets).run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        set_dock_icon();
         text_input::bind_keys(cx);
         let layout = workspace::Workspace::load();
         let mut project = initial_project.unwrap_or_else(|| {
@@ -9332,7 +9407,7 @@ fn main() {
             let focus_handle = cx.focus_handle();
             window.focus(&focus_handle);
             let recoveries = recovery::list();
-            let theme = layout.theme;
+            let theme = if layout.follow_system_theme { system_theme(window.appearance()) } else { layout.theme };
             let dialogue_input = cx.new(|cx| {
                 TextInput::new("", theme, cx).with_height(22.).fill_height().with_placeholder("ここにセリフを入力")
             });
@@ -9342,6 +9417,7 @@ fn main() {
             let item_headers = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
             let view = cx.new(|_| Gallery {
                 theme,
+                follow_system_theme: layout.follow_system_theme,
                 status: if startup_is_ymmp { "YMM4プロジェクトを読み込みました。編集はSVVM形式で保存できます" }
                     else if startup_project_path.is_none() { "Ctrl+S で保存してから話者を設定してください" }
                     else { "プロジェクトを開きました" },
@@ -9375,6 +9451,7 @@ fn main() {
                 dialogue_busy: false,
                 open_menu: None,
                 file_menu_section: None,
+                native_menus: Default::default(),
                 help_page: None,
                 expression_edit: None,
                 project_io_error: None,
@@ -9410,7 +9487,8 @@ fn main() {
                 packages: packages::Packages::load(),
                 plugin_report: String::new(),
                 motion_report: String::new(),
-                plugin_menu: Vec::new(),
+                // The macOS menu bar lists plugin commands without opening the in-window Tools menu.
+                plugin_menu: if cfg!(target_os = "macos") { plugins::registry::list().unwrap_or_default() } else { Vec::new() },
                 video_info_edit: None,
                 scenario_edit: None,
                 mouth_edit: None,
@@ -9501,11 +9579,34 @@ fn main() {
                 workspace_resized: false,
                 shape_edit: None,
             });
+            let owner = view.downgrade();
+            window.observe_window_appearance(move |window, cx| {
+                let _ = owner.update(cx, |view, cx| {
+                    if view.follow_system_theme {
+                        apply_theme(view, system_theme(window.appearance()), cx);
+                        cx.notify();
+                    }
+                });
+            }).detach();
             if cfg!(target_os = "macos") {
                 let owner = view.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
                     let _ = owner.update(cx, Gallery::request_quit);
                     false
+                });
+                // The editor's own listener handles commands while it is key; this one covers
+                // detached panes and dialogs, whose dispatch falls through to global listeners.
+                let (handle, owner) = (window.window_handle(), view.downgrade());
+                cx.on_action(move |command: &native_menu::NativeCommand, cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        owner.update(cx, |view, cx| native_menu::run(view, command, window, cx))
+                    });
+                });
+                let (handle, owner) = (window.window_handle(), view.downgrade());
+                cx.on_action(move |shortcut: &native_menu::NativeShortcut, cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        owner.update(cx, |view, cx| native_menu::run_shortcut(view, shortcut, window, cx))
+                    });
                 });
             }
             if startup_is_ymmp {

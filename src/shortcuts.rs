@@ -61,6 +61,11 @@ struct FileBindings {
     #[serde(default)] obs_hotkeys: std::collections::BTreeMap<String, SpeakerKey>,
 }
 
+/// "Ctrl" in a binding is the secondary key (Command on macOS), so the other one is unbindable.
+fn foreign_modifier(mods: gpui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") { mods.control } else { mods.platform }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Binding {
     key: String,
@@ -283,14 +288,14 @@ impl Shortcuts {
     }
 
     pub(crate) fn obs_for(&self, key: &str, mods: gpui::Modifiers) -> Option<&str> {
-        if self.1.is_empty() || mods.platform { return None; }
+        if self.1.is_empty() || foreign_modifier(mods) { return None; }
         let key = SpeakerKey::new(key, mods.secondary(), mods.alt, mods.shift)?;
         self.1.iter().find(|(_, k)| **k == key).map(|(name, _)| name.as_str())
     }
 
     pub(crate) fn bind_obs(&mut self, name: &str, key: &str, mods: gpui::Modifiers) -> Result<(), String> {
         let key = SpeakerKey::new(key, mods.secondary(), mods.alt, mods.shift)
-            .filter(|_| !mods.platform)
+            .filter(|_| !foreign_modifier(mods))
             .ok_or("Ctrl または Alt と英数字の組み合わせ、もしくは F1〜F24 を指定してください。")?;
         self.set_obs(name, Some(key))
     }
@@ -326,7 +331,7 @@ impl Shortcuts {
     }
 
     pub(crate) fn speaker_for<'a>(&self, project: &'a crate::document::Project, key: &str, mods: gpui::Modifiers) -> Option<&'a String> {
-        if mods.platform { return None; }
+        if foreign_modifier(mods) { return None; }
         let key = SpeakerKey::new(key, mods.secondary(), mods.alt, mods.shift)?;
         let mut matches = project.voice_characters.iter()
             .filter(|(_, profile)| profile.defaults().and_then(|d| d.shortcut) == Some(key));
@@ -349,7 +354,7 @@ impl Shortcuts {
             if modifiers.shift { "Shift+" } else { "" },
             if modifiers.alt { "Alt+" } else { "" },
             key))?;
-        if modifiers.platform || binding.key == "tab" || binding.shadows_reserved() {
+        if foreign_modifier(modifiers) || binding.key == "tab" || binding.shadows_reserved() {
             return Err(format!("{} はエディターの予約キーです", binding.label()));
         }
         if let Some(name) = self.obs_for(key, modifiers) {
@@ -408,7 +413,7 @@ mod tests {
         project.additional_scenes.push(crate::document::Project::sample());
         crate::swap_scene_timeline(&mut project, 1);
         let mut project: crate::document::Project = serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
-        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        let ctrl = gpui::Modifiers::secondary_key();
         let bindings = Shortcuts::default();
         assert_eq!(bindings.speaker_for(&project, "2", ctrl).map(String::as_str), Some("A"));
         assert_eq!(bindings.speaker_for(&project, "2", Default::default()), None);
@@ -447,7 +452,7 @@ mod tests {
     #[test]
     fn rebinding_reports_conflicts_and_reset_restores_defaults() {
         let mut shortcuts = Shortcuts::default();
-        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        let ctrl = gpui::Modifiers::secondary_key();
         assert!(shortcuts.rebind(Action::Undo, "x", ctrl).unwrap_err().contains("切り取り"));
         shortcuts.rebind(Action::Undo, "u", ctrl).unwrap();
         assert!(shortcuts.rebind(Action::Redo, "u", ctrl).unwrap_err().contains("元に戻す"));

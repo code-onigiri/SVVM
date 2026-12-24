@@ -165,6 +165,7 @@ mod tests {
             .duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         let original = root.join("original");
         fs::create_dir_all(&original).unwrap();
+        let (root, original) = (root.canonicalize().unwrap(), original.canonicalize().unwrap());
         let media = original.join("image.png");
         let effect_media = original.join("effect.png");
         fs::write(&media, b"image").unwrap();

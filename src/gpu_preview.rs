@@ -28,7 +28,7 @@ static DECODED: LazyLock<Mutex<DecodedCache>> = LazyLock::new(|| {
 static GPU: LazyLock<Option<Gpu>> = LazyLock::new(|| {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL,
             ..Default::default()
         });
         let adapter = instance
@@ -320,6 +320,7 @@ pub(super) fn render(
                 || !clip.effects.is_empty()
                 || clip.layer_item.is_some()
                 || clip.clipping
+                || clip.matte.is_some()
                 || clip.always_on_top
                 || !clip.blend.is_normal()
                 || clip
@@ -511,7 +512,8 @@ pub(super) fn render(
                         r: premultiply(background >> 16),
                         g: premultiply(background >> 8),
                         b: premultiply(background),
-                        a: f64::from(background_alpha) / 255.,
+                        // The CPU preview flattens the background onto black (preserve_alpha: false).
+                        a: 1.,
                     }),
                     store: wgpu::StoreOp::Store,
                 },
@@ -575,7 +577,7 @@ pub(super) fn render(
 mod tests {
     use super::*;
     #[test]
-    fn overlaps_alpha_layers_on_vulkan() {
+    fn overlaps_alpha_layers_on_gpu() {
         let mut project = Project::sample();
         project.width = 16;
         project.height = 16;
@@ -604,7 +606,7 @@ mod tests {
             crate::document::track(1, "a", crate::document::TrackKind::Mixed, vec![a]),
             crate::document::track(2, "b", crate::document::TrackKind::Mixed, vec![b]),
         ];
-        let png = render(&project, 0, 0, false).expect("lavapipe Vulkan and ffmpeg");
+        let png = render(&project, 0, 0, false).expect("Vulkan or Metal and ffmpeg");
         let path = dir.join("out.png");
         std::fs::write(&path, png).unwrap();
         let pixels = Command::new("ffmpeg")
