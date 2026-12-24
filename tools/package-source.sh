@@ -7,7 +7,7 @@ files=(
     .gitignore .github/ISSUE_TEMPLATE/bug_report.yml .github/workflows/release.yml LICENSE README.md
     Cargo.toml Cargo.lock flake.nix flake.lock zundamon.py bench_export.py bench_regression.py tools/package-source.sh tools/check-desktop.sh
     tools/check-plan.py tools/check-editor.py tools/aviutl/frame.h tools/aviutl/filter_host.c tools/aviutl/test_filter.c
-    screenshots/{timeline,captions,export}.png screenshots/demo.gif src/**/*.rs
+    assets/svvm.png screenshots/{timeline,captions,export}.png screenshots/demo.gif src/**/*.rs
     plugins/{SDK.md,catalog.json,package.py,dist/*.svvmp,examples/*/plugin.toml}
     plugins/examples/*/*.{py,lua,wgsl,wasm} plugins/examples/*/src/*.rs
     DynamicAero2_for_GPUI/{Cargo.toml,README.md,THIRD_PARTY_NOTICES.md,assets/themes.json,src/{lib,controls,text_input,theme}.rs}

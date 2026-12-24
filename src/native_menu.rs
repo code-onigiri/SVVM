@@ -270,7 +270,7 @@ fn file_menu(view: &Gallery) -> Builder {
     Builder::default()
         .keyed("新規プロジェクト…", Some("Ctrl+N"), true, project_open::create)
         .keyed("プロジェクトを開く…", view.open_shortcut().then_some("Ctrl+O"), true, project_open::open)
-        .item("PSD・OBS・EXO・VOICEVOX・AivisSpeech を変換…", true, project_open::convert)
+        .item("PSD・OBS・AviUtl・音声合成を変換…", true, project_open::convert)
         .keyed("上書き保存", Some("Ctrl+S"), true, |view, window, cx| save_project(view, window, cx, false))
         .keyed("名前を付けて保存…", Some("Ctrl+Shift+S"), true, |view, window, cx| save_project(view, window, cx, true))
         .separator()
