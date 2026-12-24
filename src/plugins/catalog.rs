@@ -217,6 +217,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn extended_catalog_keeps_downloads_and_distinguishes_mixed_runtimes() {
+        let legacy: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../plugins/catalog.json")).unwrap();
+        let extended: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../plugins/catalog-v2.json")).unwrap();
+        assert_eq!(legacy.len(), extended.len());
+        for item in legacy {
+            let entry = extended.iter().find(|e| e["id"] == item["id"]).unwrap();
+            for (key, value) in item.as_object().unwrap() {
+                assert_eq!(&entry[key], value);
+            }
+            assert!(entry["platforms"].as_array().is_some_and(|p| !p.is_empty()));
+        }
+        let studio = extended.iter().find(|e| e["id"] == "org.svvm.studio").unwrap();
+        assert_eq!(studio["runtimes"], serde_json::json!(["lua", "wgsl"]));
+    }
+
+    #[test]
     fn offline_examples_match_their_manifests() {
         let entries: Vec<Entry> = serde_json::from_str(include_str!("../../plugins/catalog.json")).unwrap();
         for bytes in EXAMPLES {

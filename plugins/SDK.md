@@ -158,6 +158,8 @@ fn effect(uv: vec2<f32>, color: vec4<f32>, time: f32) -> vec4<f32> {
 
 カタログ項目に任意の文字列 `category` を指定できます。旧版の SVVM でも利用するカタログでは省略してください。
 
+外部ツール向けの [catalog-v2.json](https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/catalog-v2.json) も同時に生成します。従来の各項目に `author`（未指定は空文字）、`api_version`、`platforms`（`linux` / `macos` / `any`）、`dependencies`（依存プラグイン ID の配列）、`runtimes`（`wasm` / `lua` / `wgsl` / `external` の配列）を追加します。`any` は OS 制限の宣言なしを意味し、動作保証ではありません。`external` は Python など別途実行環境が必要です。SVVM 本体には引き続き `catalog.json` を指定してください。
+
 ```sh
 python3 plugins/package.py
 ```

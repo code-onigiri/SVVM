@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build deterministic .svvmp archives and the matching local catalog.json."""
+"""Build deterministic .svvmp archives and matching legacy and extended catalogs."""
 import argparse
 import hashlib
 import json
@@ -16,10 +16,8 @@ CATALOG = ROOT / "catalog.json"
 DEFAULT_BASE = "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist"
 
 
-def archive(example, target):
-    manifest = tomllib.loads((example / "plugin.toml").read_text(encoding="utf-8"))
-    info = manifest["plugin"]
-    plugin_id = info["id"]
+def archive(example, target, manifest):
+    plugin_id = manifest["plugin"]["id"]
     entries = [(Path("plugin.toml"), example / "plugin.toml")]
     entries += [(path.relative_to(example), path) for path in example.rglob("*")
                 if path.is_file() and path.name != "plugin.toml"]
@@ -51,20 +49,35 @@ def main():
                         help="raw URL prefix used by catalog entries")
     args = parser.parse_args()
     catalog = []
+    extended = []
     for example in sorted(EXAMPLES.iterdir()):
         if not example.is_dir() or not (example / "plugin.toml").is_file():
             continue
         manifest = tomllib.loads((example / "plugin.toml").read_text(encoding="utf-8"))
         info = manifest["plugin"]
         package = DIST / f"{info['id']}.svvmp"
-        archive(example, package)
+        archive(example, package, manifest)
         digest = hashlib.sha256(package.read_bytes()).hexdigest()
-        catalog.append({
+        entry = {
             "id": info["id"], "name": info["name"], "version": info["version"],
             "description": info.get("description", ""),
             "url": f"{args.base_url.rstrip('/')}/{package.name}", "sha256": digest,
+        }
+        # Released SVVM versions reject unknown fields in catalog.json.
+        catalog.append(entry)
+        kinds = {cmd["kind"] for cmd in manifest["commands"]}
+        extended.append({
+            **entry,
+            "author": info.get("author", ""),
+            "api_version": info["api_version"],
+            "platforms": info.get("platforms") or ["any"],
+            "dependencies": info.get("dependencies", []),
+            "runtimes": sorted({kind if kind in ("wasm", "external") else
+                                "wgsl" if kind in ("shader", "transition") else "lua"
+                                for kind in kinds}),
         })
-    CATALOG.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    for path, entries in [(CATALOG, catalog), (ROOT / "catalog-v2.json", extended)]:
+        path.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

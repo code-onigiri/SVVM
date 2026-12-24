@@ -1,0 +1,139 @@
+[
+  {
+    "id": "org.svvm.espeak",
+    "name": "eSpeak NG 音声",
+    "version": "1.0.0",
+    "description": "システムにインストールした espeak-ng で音声を合成します。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.espeak.svvmp",
+    "sha256": "5d4d4210f465e9328b55e2366a2792cd0fc91d4df209454fb1206e75c681abb5",
+    "author": "SVVM",
+    "api_version": 1,
+    "platforms": [
+      "any"
+    ],
+    "dependencies": [],
+    "runtimes": [
+      "external"
+    ]
+  },
+  {
+    "id": "org.svvm.glow",
+    "name": "グロー効果",
+    "version": "1.0.0",
+    "description": "選択クリップに適用する、時間で揺らぐ青い発光色効果です。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.glow.svvmp",
+    "sha256": "987fd75d6409d64fd944d2df27f800fd977816603f734e0b300c0624b9dd8f9d",
+    "author": "SVVM",
+    "api_version": 1,
+    "platforms": [
+      "any"
+    ],
+    "dependencies": [],
+    "runtimes": [
+      "wgsl"
+    ]
+  },
+  {
+    "id": "org.svvm.lua-captions",
+    "name": "Lua 連続字幕",
+    "version": "1.0.0",
+    "description": "区切り文字ごとに字幕を分け、再生位置から順に配置します。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.lua-captions.svvmp",
+    "sha256": "98c264845a8d1b57bf0253daace992170b6b1e4f4b78a6e06635886153f3f100",
+    "author": "SVVM",
+    "api_version": 1,
+    "platforms": [
+      "any"
+    ],
+    "dependencies": [],
+    "runtimes": [
+      "lua"
+    ]
+  },
+  {
+    "id": "org.svvm.quickstart",
+    "name": "クイックスタート",
+    "version": "1.0.0",
+    "description": "外部コマンドで字幕と図形を追加するサンプルです。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.quickstart.svvmp",
+    "sha256": "65f7954ed884d3514d925fcb36cbf7b502bae81031cc4c925d250255a96c6fa9",
+    "author": "SVVM",
+    "api_version": 1,
+    "platforms": [
+      "any"
+    ],
+    "dependencies": [],
+    "runtimes": [
+      "external"
+    ]
+  },
+  {
+    "id": "org.svvm.studio",
+    "name": "SDK Studio",
+    "version": "2.0.0",
+    "description": "タイトルパネル、音量解析、2素材のディゾルブと非破壊ミックス。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.studio.svvmp",
+    "sha256": "959cd602be84fd024dd5067a08de906ddc419bb2787b73307c52c6e7de81069e",
+    "author": "",
+    "api_version": 2,
+    "platforms": [
+      "any"
+    ],
+    "dependencies": [],
+    "runtimes": [
+      "lua",
+      "wgsl"
+    ]
+  },
+  {
+    "id": "org.svvm.wasm-title",
+    "name": "WASM テキスト",
+    "version": "1.0.0",
+    "description": "Rust wasm32 で字幕追加ステップを返す小さな例です。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.wasm-title.svvmp",
+    "sha256": "3a63572d90f5846b2fe322f857d92824a61eec0411f8f1285b0c799aacc00dee",
+    "author": "SVVM",
+    "api_version": 1,
+    "platforms": [
+      "any"
+    ],
+    "dependencies": [],
+    "runtimes": [
+      "wasm"
+    ]
+  },
+  {
+    "id": "org.svvm.waves",
+    "name": "波形ジェネレーター",
+    "version": "1.0.0",
+    "description": "何も選択していない状態でも色の波を生成します。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.waves.svvmp",
+    "sha256": "ebb297cf2630387427cd7f625f9e8965aa67994601decff9a06fd45c8ba8d645",
+    "author": "SVVM",
+    "api_version": 1,
+    "platforms": [
+      "any"
+    ],
+    "dependencies": [],
+    "runtimes": [
+      "wgsl"
+    ]
+  },
+  {
+    "id": "org.svvm.wavgain",
+    "name": "WAV 音量調整",
+    "version": "1.0.0",
+    "description": "選択したPCM 16-bit WAVを増幅してタイムラインに追加します。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.wavgain.svvmp",
+    "sha256": "ed60365ff55fee5bbe083a83739be1cb5da6414de952e5f39131492a74f4743a",
+    "author": "SVVM",
+    "api_version": 1,
+    "platforms": [
+      "any"
+    ],
+    "dependencies": [],
+    "runtimes": [
+      "external"
+    ]
+  }
+]
