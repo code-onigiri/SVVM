@@ -5,7 +5,8 @@ use gpui::Entity;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Tool {
     Letters, Shapes, Bake, Matte, Cues, Cuts, Sound, ImportLabels, ExportLabels, Credits,
-    InspectExo, ExportExo, Refresh, SaveFace, ApplyFace, LockFace, Watch, Usage, Doctor, Init, Validate,
+    InspectExo, ExportExo, ExportExoV2, ExportObject, ExportAup2, PatchText, ApplyScript, RenderDll,
+    Refresh, SaveFace, ApplyFace, LockFace, Watch, Usage, Doctor, Init, Validate,
 }
 use Tool::*;
 
@@ -22,9 +23,15 @@ const TOOLS: &[(Tool, &str, &str)] = &[
     (ApplyFace, "PSD 表情を適用", "portrait"), (LockFace, "PSD パーツの手動固定", "portrait"),
     (Refresh, "PSD・調声の差分を別名保存", ""), (Watch, "録画・セリフの監視取込", "recording"),
     (ImportLabels, "ラベルを取り込む", "interchange"), (ExportLabels, "ラベルを書き出す", "interchange"),
-    (InspectExo, "EXO 変換前診断", "interchange"), (ExportExo, "EXO 書き出し", "interchange"),
+    (InspectExo, "AviUtl 変換前診断", "interchange"), (ExportExo, "AviUtl 1 EXO 書き出し", "interchange"),
     (Credits, "クレジット出力", "publish"), (Usage, "素材IDと使用箇所", "library"),
     (Doctor, "拡張の欠落診断", ""), (Init, "プラグインひな型作成", ""), (Validate, "プラグイン検証", ""),
+    (ExportExoV2, "AviUtl 2 EXO 書き出し", "interchange"),
+    (ExportObject, "AviUtl 2 .object 書き出し", "interchange"),
+    (ExportAup2, "AviUtl 2 AUP2 書き出し", "interchange"),
+    (PatchText, "AUP / AUP2 字幕の差し替え", "interchange"),
+    (ApplyScript, "AviUtl スクリプト適用", "interchange"),
+    (RenderDll, "AviUtl 1 映像フィルター", "interchange"),
 ];
 
 impl Tool {
@@ -41,8 +48,13 @@ impl Tool {
             Sound => &[("効果音", File, ""), ("適用するフレーム（カンマ区切り）", Text, "")],
             ImportLabels => &[("Audacity ラベル TXT", File, "")],
             ExportLabels => &[("出力先 TXT", Output, "")],
-            ExportExo => &[("出力先 EXO", Output, "")],
-            InspectExo => &[("変換元 EXO", File, "")],
+            ExportExo | ExportExoV2 => &[("出力先 EXO", Output, "")],
+            ExportObject => &[("出力先 .object", Output, "")],
+            InspectExo => &[("プロジェクト・素材・拡張機能", File, "")],
+            ExportAup2 => &[("出力先 .aup2", Output, "")],
+            PatchText => &[("入力 AUP / AUP2", File, ""), ("出力先（同じ拡張子）", Output, ""), ("診断結果の字幕 ID", Text, "1"), ("置換テキスト", Text, "")],
+            ApplyScript => &[("スクリプト .anm / .anm2", File, ""), ("パラメーター JSON", Text, "{}"), ("信頼して実行（on と入力）", Text, "")],
+            RenderDll => &[("動画または静止画", File, ""), ("フィルター .auf", File, ""), ("出力先 .mkv / .mp4", Output, ""), ("信頼して実行（on と入力）", Text, "")],
             Credits => &[("素材別の表記 JSON", File, ""), ("出力先 TXT", Output, "")],
             Refresh => &[("元ファイル .psd / .vvproj / .aisp", File, ""), ("新規プロジェクト .json", Output, "")],
             SaveFace => &[("表情ライブラリ JSON（更新）", Output, ""), ("表情名", Text, "")],
@@ -83,7 +95,9 @@ fn choose(view: &mut Gallery, index: usize, cx: &mut Context<Gallery>) {
     let set = |i: usize, text: String, cx: &mut Context<Gallery>| edit.fields[i].update(cx, |input, cx| input.set_text(text, cx));
     let selected = view.project.tracks.iter().find_map(|t| t.clips.iter().find(|c| Some(c.id) == view.selected_clip).map(|c| (t, c)));
     edit.message = match tool {
-        Letters | Bake | Matte => if let Some((_, clip)) = selected {
+        RenderDll => "Wine 経由で外部コードを実行します。隔離環境ではありません。信頼できる 32bit フィルターだけを指定してください。".into(),
+        PatchText => "変換前診断で ID を確認してください。元のファイルは変更せず、別名で保存します。".into(),
+        Letters | Bake | Matte | ApplyScript => if let Some((_, clip)) = selected {
             if tool == Matte {
                 if let Some(m) = clip.matte {
                     set(0, m.track_id.to_string(), cx);
@@ -156,7 +170,7 @@ pub(super) fn dialog(edit: &Edit, packages: &packages::Packages, palette: Palett
                     cx.listener(move |_, _, _, cx| browse(input.clone(), kind, cx)))))
         }))
         .child(div().flex().mt(px(10.)).gap(px(8.)).when(!edit.busy, |row| row
-            .child(file_button("実行", "production-run", palette, cx.listener(|view, _, _, cx| start(view,cx))))
+            .child(file_button("実行", "production-run", palette, cx.listener(|view, _, window, cx| start(view, window, cx))))
             .child(file_button("閉じる", "production-close", palette, cx.listener(|view, _, window, cx| cancel(view,window,cx)))))
             .when(edit.busy && tool == Watch, |row| row.child(file_button("監視を停止", "stop-watch", palette,
                 cx.listener(|view, _, window, cx| cancel(view, window, cx)))))
@@ -169,11 +183,16 @@ pub(super) fn dialog(edit: &Edit, packages: &packages::Packages, palette: Palett
 
 enum ResultData { Message(String), Edit(EditCommand), Proposals(Vec<u64>, String) }
 
-fn start(view: &mut Gallery, cx: &mut Context<Gallery>) {
+fn start(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
     let Some(edit) = view.production.as_mut().filter(|e| !e.busy) else { return };
     if edit.fields.iter().any(|field| field.read(cx).is_composing()) { return; }
+    // The focused Run button disappears while the background job owns the form.
+    window.focus(&edit.focus);
     let tool = TOOLS[edit.index].0;
-    let args = edit.fields.iter().map(|f| f.read(cx).text().trim().to_owned()).collect::<Vec<_>>();
+    let args = edit.fields.iter().enumerate().map(|(index, f)| {
+        let text = f.read(cx).text();
+        if tool == PatchText && index == 3 { text.to_owned() } else { text.trim().to_owned() }
+    }).collect::<Vec<_>>();
     edit.busy = true;
     edit.message = "処理中…".into();
     let identity = edit.focus.clone();
@@ -181,7 +200,7 @@ fn start(view: &mut Gallery, cx: &mut Context<Gallery>) {
     let revision = (view.project_key.clone(), view.autosave_generation, view.active_scene_index);
     let selected = view.selected_clip;
     let project = match tool {
-        Refresh | Credits | Doctor | Usage => project_for_save(&view.project, view.active_scene_index).into_owned(),
+        Refresh | Credits | Doctor | Usage | ExportAup2 => project_for_save(&view.project, view.active_scene_index).into_owned(),
         _ => view.project.clone(),
     };
     cx.notify();
@@ -223,8 +242,13 @@ fn run(mut project: Project, selected: Option<u64>, tool: Tool, a: &[String], st
     let message = |s: String| Ok(ResultData::Message(s));
     let done = || message("完了しました。".to_string());
     match tool {
-        Bake | Matte => {
+        Bake | Matte | ApplyScript => {
             let id = target()?;
+            if tool == ApplyScript {
+                if a[2] != "on" { return Err("信頼するスクリプトの場合のみ on と入力してください".into()); }
+                let params = serde_json::from_str(&a[1]).map_err(|e| format!("パラメーター JSON が不正です: {e}"))?;
+                exo::script::apply(&mut project, id, path(0)?, &params)?;
+            }
             if tool == Bake { numeric_motion::bake(&mut project, id, &a[0], &a[1])?; }
             let (track, clip) = project.tracks.iter_mut().find_map(|t| t.clips.iter_mut().find(|c| c.id == id).map(|c| (t.id, c))).ok_or("対象がありません")?;
             if clip.preview_locked { return Err("対象はロックされています".into()); }
@@ -293,8 +317,17 @@ fn run(mut project: Project, selected: Option<u64>, tool: Tool, a: &[String], st
         Watch => { watch_input::watch(path(0)?,path(1)?,(!a[3].is_empty()).then_some(a[3].as_str()),int(2)?,stop)?; return done(); }
         ExportLabels => { labels::export(&project,path(0)?)?; return done(); }
         Credits => { credits::export(&project,path(0)?,path(1)?)?; return done(); }
-        InspectExo => return message(exo::inspect(path(0)?)?.to_string()),
+        InspectExo => return message(exo::inspect_file(path(0)?)?.to_string()),
+        ExportAup2 => { exo::export_aup2(&project,path(0)?)?; return done(); }
+        PatchText => { exo::patch_text(path(0)?,path(1)?,int(2)?,&a[3])?; return done(); }
+        RenderDll => {
+            if a[3] != "on" { return Err("DLL 実行には明示的な信頼確認として on を入力してください".into()); }
+            exo::dll::render(path(0)?,path(1)?,path(2)?)?;
+            return done();
+        }
         ExportExo => { exo::export(&project,path(0)?)?; return done(); }
+        ExportExoV2 => { exo::export_v2(&project,path(0)?)?; return done(); }
+        ExportObject => { exo::alias::export(&project,path(0)?)?; return done(); }
         Doctor => return message(plugins::dev::doctor(&project)?.to_string()),
         Usage => return message(serde_json::to_string_pretty(&relink::usage(&project)).map_err(|e|e.to_string())?),
         Init => { plugins::dev::init(&path(0)?.join(&a[1]),&a[1])?; return done(); }

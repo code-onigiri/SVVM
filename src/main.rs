@@ -2994,7 +2994,7 @@ impl Gallery {
                 .child(editor_menu_command("プロジェクトを開く…", self.open_shortcut().then_some("Ctrl+O"), false, true,
                     palette.theme(), cx, project_open::open)
                     .menu_icon(Icon::OpenFile, palette.theme(), true))
-                .child(editor_menu_command("PSD・OBS・EXO・VOICEVOX・AivisSpeech を変換…", None, false, true,
+                .child(editor_menu_command("PSD・OBS・AviUtl・音声合成を変換…", None, false, true,
                     palette.theme(), cx, project_open::convert))
                 .child(editor_menu_command("上書き保存", Some("Ctrl+S"), false, true, palette.theme(), cx,
                     |view, window, cx| save_project(view, window, cx, false))

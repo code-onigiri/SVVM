@@ -33,6 +33,15 @@ const USAGE: &str = "Usage:
   svvm --matte PROJECT OUTPUT.json CLIP TRACK SIGNED_FRAME_OFFSET [--invert]
   svvm --import-obs RECORDING OUTPUT.json    Separate synchronized recording tracks
   svvm --import-exo INPUT.exo OUTPUT.json    Convert supported AviUtl objects
+  svvm --import-aup INPUT.aup OUTPUT.json
+  svvm --import-aup2 INPUT.aup2 OUTPUT.json
+  svvm --export-aup2 PROJECT OUTPUT.aup2
+  svvm --inspect-aviutl INPUT
+  svvm --inspect-aup INPUT.aup
+  svvm --inspect-aup2 INPUT.aup2
+  svvm --set-aviutl-text INPUT OUTPUT ID TEXT
+  svvm --apply-aviutl-script PROJECT OUTPUT CLIP SCRIPT PARAMS.json --trust-script
+  svvm --render-aviutl-filter INPUT FILTER OUTPUT --trust-filter
   svvm --import-vvproj INPUT.vvproj OUTPUT.json    Synthesize saved VOICEVOX talk queries
   svvm --update-vvproj PROJECT INPUT.vvproj OUTPUT.json   Resynthesize changed audio keys only
   svvm --export-exo PROJECT OUTPUT.exo
@@ -43,6 +52,10 @@ const USAGE: &str = "Usage:
   svvm --suggest-sfx PROJECT
   svvm --detect-cuts PROJECT
   svvm --inspect-exo INPUT.exo
+  svvm --export-exo2 PROJECT OUTPUT.exo
+  svvm --import-object INPUT.object OUTPUT.json
+  svvm --inspect-object INPUT.object
+  svvm --export-object PROJECT OUTPUT.object
   svvm --apply-sfx PROJECT OUTPUT.json SOUND FRAME...
   svvm --bake-motion PROJECT OUTPUT.json CLIP PROPERTY EXPRESSION
   svvm --generate-array PROJECT OUTPUT.json CONFIG.json
@@ -189,7 +202,7 @@ pub fn run(arguments: &[OsString]) -> Result<(), String> {
             );
         }
         [flag, input, output] if flag.to_str().is_some_and(|s| matches!(s,
-            "--import-ymmp" | "--import-psd" | "--import-obs" | "--import-exo" | "--import-vvproj" | "--import-aisp")) => {
+            "--import-ymmp" | "--import-psd" | "--import-obs" | "--import-exo" | "--import-object" | "--import-vvproj" | "--import-aisp" | "--import-aup" | "--import-aup2")) => {
             crate::project_open::convert_file(&flag.to_str().unwrap()[9..], Path::new(input), Path::new(output))?;
         }
         [flag, project, input, output] if matches!(flag.to_str(), Some("--update-vvproj" | "--update-psd" | "--update-aisp")) => {
@@ -228,8 +241,37 @@ pub fn run(arguments: &[OsString]) -> Result<(), String> {
         [flag, input] if flag == "--detect-cuts" => {
             println!("{}", crate::auto_sfx::detect_cuts(&Project::load(Path::new(input))?)?);
         }
-        [flag, input] if flag == "--inspect-exo" => {
-            println!("{}", crate::exo::inspect(Path::new(input))?);
+        [flag, input] if matches!(flag.to_str(), Some("--inspect-exo" | "--inspect-aviutl" | "--inspect-aup" | "--inspect-aup2")) => {
+            println!("{}", serde_json::to_string_pretty(&crate::exo::inspect_file(Path::new(input))?)
+                .map_err(|error| error.to_string())?);
+        }
+        [flag, input] if flag == "--inspect-object" => {
+            println!("{}", crate::exo::alias::inspect(Path::new(input))?);
+        }
+        [flag, input, output] if flag == "--export-exo2" => {
+            let project = Project::load(Path::new(input))?;
+            crate::exo::export_v2(&project, Path::new(output))?;
+        }
+        [flag, input, output] if flag == "--export-aup2" => {
+            crate::exo::export_aup2(&Project::load(Path::new(input))?, Path::new(output))?;
+        }
+        [flag, input, output, id, text] if flag == "--set-aviutl-text" => {
+            crate::exo::patch_text(Path::new(input), Path::new(output), number(id, "id")?, text.to_str().ok_or("Invalid text")?)?;
+        }
+        [flag, input, filter, output, trust] if flag == "--render-aviutl-filter" && trust == "--trust-filter" => {
+            crate::exo::dll::render(Path::new(input), Path::new(filter), Path::new(output))?;
+        }
+        [flag, input, output, clip, script, params, trust] if flag == "--apply-aviutl-script" && trust == "--trust-script" => {
+            let mut project = Project::load(Path::new(input))?;
+            let id = number(clip, "clip id")?;
+            let params: serde_json::Value = serde_json::from_slice(&fs::read(params).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            crate::exo::script::apply(&mut project, id, Path::new(script), &params)?;
+            save_new_project(&project, Path::new(output))?;
+        }
+        [flag, input, output] if flag == "--export-object" => {
+            let project = Project::load(Path::new(input))?;
+            crate::exo::alias::export(&project, Path::new(output))?;
         }
         [flag, input] if flag == "--suggest-sfx" => {
             println!("{}", crate::auto_sfx::propose(&Project::load(Path::new(input))?));
@@ -1335,6 +1377,18 @@ pub fn run(arguments: &[OsString]) -> Result<(), String> {
         _ => return Err(USAGE.into()),
     }
     Ok(())
+}
+
+fn save_new_project(project: &Project, output: &Path) -> Result<(), String> {
+    if output.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("json"))
+        || fs::symlink_metadata(output).is_ok()
+    {
+        return Err("Output must be an unused .json file".into());
+    }
+    let staging = crate::export::TemporaryAssets::create(output)?;
+    let temporary = staging.0.join("project.json");
+    project.save(&temporary)?;
+    fs::hard_link(temporary, output).map_err(|e| format!("{}: {e}", output.display()))
 }
 
 fn scene_index(index: &OsString) -> Result<usize, String> {

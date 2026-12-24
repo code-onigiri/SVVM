@@ -272,14 +272,17 @@ pub(super) fn convert_with_previous(format: &str, input: &Path, output: &Path, p
     } else { None };
     let project = match format {
         "ymmp" => crate::ymmp::import(input, output)?,
+        "aup" => crate::exo::aup::import(input)?,
+        "aup2" => crate::exo::import_aup2(input)?,
         "psd" => if let Some(mut project) = previous {
             crate::psd::refresh(&mut project, input, &assets.as_ref().unwrap().0)?;
             project
         } else { crate::psd::import(input, &assets.as_ref().unwrap().0)? },
         "obs" => crate::obs::import(input, output)?,
         "exo" => crate::exo::import(input, output)?,
+        "object" => crate::exo::alias::import(input)?,
         "vvproj" | "aisp" => crate::vvproj::import(input, &assets.as_ref().unwrap().0, previous, format == "aisp")?,
-        _ => return Err("PSD、OBS録画、EXO、VOICEVOX、AivisSpeech のいずれかを選択してください。".into()),
+        _ => return Err("PSD、OBS録画、EXO/AUP/AUP2、AviUtl 2 (.object)、VOICEVOX、AivisSpeech のいずれかを選択してください。".into()),
     };
     // Conversion may run for minutes. Publish without replacing a file created meanwhile.
     let temporary = staging.0.join("project.json");

@@ -214,11 +214,29 @@ with ExitStack() as stack:
         capture(dialog, 'production')
         header = '340x22+209+43'
         headers = {text(dialog, header, 15)}
-        for row in range(2, 21):
+        for row in range(2, 24):
             click(dialog, 95, 28 + 6 + 23 * row + 11)
             wait(f'production form {row}', lambda: pixels(dialog, header) not in headers)
             headers.add(text(dialog, header, 15))
             capture(dialog, f'form-{row}')
+            if row in (15, 21, 22, 23):
+                extension = {22: 'object', 23: 'aup2'}.get(row, 'exo')
+                target = out / f'editor-{row}.{extension}'
+                click(dialog, 445, 84)
+                x('type', '--delay', 3, str(target))
+                click(dialog, 231, 119)
+                wait(f'export {target.name}', target.is_file)
+                inspected = json.loads(run(str(binary), '--inspect-' + extension, str(target)))
+                items = inspected['objects' if row == 23 else 'clips']
+                assert not inspected['unsupported'] and items[0]['text'] == caption['name'], inspected
+                text(dialog, '220x26+208+135', 30)
+        x('mousemove', '--window', dialog, 95, 540, 'click', '--repeat', 6, 5)
+        for row in (24, 25, 26):
+            click(dialog, 95, 600 - 6 - 12 - (26 - row) * 23)
+            wait(f'production form {row}', lambda: pixels(dialog, header) not in headers)
+            headers.add(text(dialog, header, 15))
+            capture(dialog, f'form-{row}')
+        x('mousemove', '--window', dialog, 95, 180, 'click', '--repeat', 6, 4)
         click(dialog, 95, 28 + 6 + 23 + 11)
         # Shapes has eleven 26px fields, unlike the initial eight-field Letters form.
         text(dialog, '170x24+210+382', 20)

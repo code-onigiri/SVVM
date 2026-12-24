@@ -113,9 +113,56 @@ svvm --spine-fixture demo-spine
 svvm --spine-render demo-spine/flag.json demo-spine/flag.atlas wave flag.mov default
 ```
 
+### AviUtl 1 / 2 と素材・字幕を交換する
+
+**ファイル → PSD・OBS・AviUtl・音声合成を変換…** で `.exo`、`.object`、`.aup`、`.aup2` を選び、新規の `.json` に変換します。元ファイルは変更しません。**ツール → 制作ツール・外部連携… → AviUtl 変換前診断** で、字幕 ID や未対応の効果を確認できます。出力も同じ画面で形式を選びます。
+
+| 形式 | 用途 |
+|---|---|
+| AviUtl 1 EXO | Shift-JIS の拡張編集オブジェクト。最大100レイヤー |
+| AviUtl 2 EXO | 旧EXOをシーンとして追加するための出力。SVVM側は最大1024レイヤー。AviUtl 2での再現性はバージョンに依存 |
+| AviUtl 2 .object | UTF-8 のエイリアス。タイムラインへドラッグして再利用。シーン設定を持たないため、SVVMへの取込時は1920×1080、30fps、48kHz。フレーム番号を保持 |
+| AviUtl 1 .aup | 0.18 / 拡張編集の基本オブジェクトの取込。中間点、別シーン、独自効果の変換や新規 AUP 作成には非対応 |
+| AviUtl 2 .aup2 | UTF-8 の基本オブジェクトと独立した複数シーンを取込・出力。シーン参照と独自効果は変換不可 |
+
+対象はテキスト、画像、動画、音声、基本書式、位置・拡大率・回転・透明度の固定値と始終点の直線移動です。EXOでは動画の音声を隣のレイヤーに分けます。素材自体は埋め込まれません。別のPCで開く場合は素材も移し、必要に応じて再リンクしてください。フォントや描画結果の一致は保証されません。
+
+**AUP / AUP2 字幕の差し替え** は全体を変換せずに指定した字幕だけを置換し、元と同じ拡張子の別ファイルに保存します。AUP は最大 1023 UTF-16 単位。診断で表示された ID を指定します。
+
+```sh
+svvm --inspect-aviutl input.aup2
+svvm --set-aviutl-text input.aup2 copy.aup2 1 '新しい字幕'
+svvm --import-aup2 copy.aup2 edit.json
+svvm --export-aup2 edit.json out.aup2
+```
+
+**AviUtl スクリプト適用** は選択クリップの `obj.x/y/z/zoom/alpha/rz` をキーフレームに変換します。単体の `.anm`（CP932）と `.anm2`（UTF-8）の数値演算のみ。`obj.effect`、描画 API、外部ライブラリは使用できません。パラメーターは `{"track0":30}` 等の JSON です。CLI は `svvm --apply-aviutl-script edit.json baked.json 1 motion.anm params.json --trust-script`。
+
+**AviUtl 1 映像フィルター** は Wine と FFmpeg、32bit ヘルパーが必要です。単独で動作する x86 `.auf` の既定設定に対応し、プレビューではなく別ファイルに書き出します。音声フィルター、設定画面、ホストサービス、`.auf2` の実行は非対応です。**Wine は隔離環境ではありません。** 読み込み・診断では実行しません。信頼できるファイルに限り GUI で `on`、CLI では `--trust-filter` を指定してください。
+
+```sh
+i686-w64-mingw32-gcc -municode -O2 tools/aviutl/filter_host.c -o filter_host.exe
+export SVVM_AVIUTL_HOST="$PWD/filter_host.exe"
+svvm --render-aviutl-filter input.mp4 trusted.auf output.mkv --trust-filter
+```
+
+形式の参照：[AupDotNet](https://github.com/karoterra/AupDotNet)、[AUP2 実例](https://github.com/sevenc-nanashi/aviutl2-rs/tree/HEAD/projects)、[AviUtl フィルター SDK](https://github.com/oov/aviutl_plugin_sdk/blob/HEAD/filter.h)。
+
+```sh
+svvm --inspect-exo scene.exo
+svvm --import-exo scene.exo scene.json
+svvm --export-exo scene.json classic.exo
+svvm --export-exo2 scene.json scene-for-2.exo
+svvm --export-object scene.json title.object
+svvm --inspect-object title.object
+svvm --import-object title.object title.json
+```
+
+参考：[AviUtl 2の操作説明](https://docs.aviutl2.jp/usage)、[エイリアスの実例](https://github.com/beive60/aviutl2-alias-inserter/blob/HEAD/tests/fixtures/simple.object)、[EXOとAUP2の変換例](https://github.com/Gurz1019MP/AviUtlExoToAup2Converter/tree/HEAD/AviUtlExoToAup2Converter/Resources)、[旧版からの項目対応](https://github.com/nonakaAI-0608/AviUtl2AliasConverter/blob/HEAD/alias_core.py)。Windows実機での読み込みは未検証です。
+
 ### 音声合成を使う場合（任意）
 
-**調声済みデータ**：ファイルメニューの「PSD・OBS・EXO・VOICEVOX を変換…」または `svvm --import-vvproj INPUT.vvproj OUTPUT.json` で、保存済みのトークを設定先のVOICEVOXエンジンで再合成します。音声は出力先の隣の `.json.assets` に保存します。変換には未使用の保存先を指定してください。
+**調声済みデータ**：ファイルメニューの「PSD・OBS・AviUtl・音声合成を変換…」または `svvm --import-vvproj INPUT.vvproj OUTPUT.json` で、保存済みのトークを設定先のVOICEVOXエンジンで再合成します。音声は出力先の隣の `.json.assets` に保存します。変換には未使用の保存先を指定してください。
 
 使うエンジンを別途インストールし、API サーバーを起動します。VOICEVOX の CPU 版は以下で起動できます（モデル 0：四国めたん・ずんだもん・春日部つむぎ・雨晴はう。終了は `Ctrl+C`）。
 

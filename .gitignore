@@ -28,6 +28,11 @@
 !/tools/
 /tools/*
 !/tools/package-source.sh
+!/tools/aviutl/
+/tools/aviutl/*
+!/tools/aviutl/*.c
+!/tools/aviutl/*.h
+!/tools/aviutl/*.sh
 !/tools/check-desktop.sh
 !/tools/check-editor.py
 !/tools/check-plan.py

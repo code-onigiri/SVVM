@@ -373,6 +373,33 @@ def main():
     check(source.read_bytes() == sample.encode('cp932') and not result['unsupported'] and result['clips'] == audit['clips']
           and Path(image['source']) == bg and (image['start_frame'], image['end_frame']) == (4, 14)
           and [(k['frame'], k['value']) for k in image['movement']['x']] == [(4, -10), (13, 20)], result)
+    sv('--export-exo2', 'converted.json', 'scene.exo')
+    check(json.loads(sv('--inspect-exo', 'scene.exo')) == result, 'AviUtl 2 EXO profile')
+    sv('--export-object', 'converted.json', 'scene.object')
+    # Aliases store frame numbers but do not carry a scene canvas or frame rate.
+    alias = json.loads(sv('--inspect-object', 'scene.object'))
+    check(alias['clips'] == result['clips'] and not alias['unsupported'], 'native alias scene')
+    sv('--import-object', 'scene.object', 'alias.json')
+    sv('--export-exo', 'alias.json', 'from-alias.exo')
+    check(json.loads(sv('--inspect-exo', 'from-alias.exo')) == alias, 'alias to classic EXO')
+    saved_alias = (root / 'alias.json').read_bytes()
+    sv('--import-object', 'scene.object', 'alias.json', reject='未使用')
+    check((root / 'alias.json').read_bytes() == saved_alias, 'destination overwritten')
+    sv('--export-aup2', 'converted.json', 'native.aup2')
+    original = (root / 'native.aup2').read_bytes()
+    native = json.loads(sv('--inspect-aup2', 'native.aup2'))
+    check(not native['unsupported'] and native['objects'][0]['id'] == 2, native)
+    sv('--set-aviutl-text', 'native.aup2', 'patched.aup2', '2', '変更\n字幕')
+    check((root / 'native.aup2').read_bytes() == original and
+          (root / 'patched.aup2').read_bytes() == original.replace('テキスト=字幕'.encode(), 'テキスト=変更\\n字幕'.encode()), 'lossy AUP2 patch')
+    sv('--import-aup2', 'patched.aup2', 'patched.json')
+    patched = json.loads((root / 'patched.json').read_bytes())
+    check(patched['tracks'][1]['clips'][0]['name'] == '変更\n字幕' and patched['width'] == 160, patched)
+    (root / 'motion.anm').write_bytes('--track0:速度,0,100,30\nobj.x=obj.time*obj.track0'.encode('cp932'))
+    (root / 'params.json').write_text('{"track0":60}')
+    sv('--apply-aviutl-script', 'patched.json', 'baked.json', '1', 'motion.anm', 'params.json', '--trust-script')
+    baked = json.loads((root / 'baked.json').read_bytes())['tracks'][0]['clips'][0]
+    check(baked['position_x_keyframes'][-1]['frame'] == 13 and baked['position_x_keyframes'][-1]['value'] == 18, baked)
     sv('--plugin-init', 'example', 'org.svvm.chapter-five')
     sv('--plugin-validate', 'example')
     # Only enable the bundled, reviewed sample inside this test's isolated XDG roots.
