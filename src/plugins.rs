@@ -35,6 +35,7 @@ pub(crate) struct Plugin {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest {
     pub plugin: Info,
+    #[serde(default)]
     pub commands: Vec<Command>,
     #[serde(default)]
     pub voice: bool,
@@ -162,7 +163,8 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
     if !valid_id(&info.id)
         || !label(&info.name)
         || !label(&info.version)
-        || !(1..=64).contains(&manifest.commands.len())
+        || manifest.commands.len() > 64
+        || (manifest.commands.is_empty() && !(info.api_version == 2 && info.capabilities.iter().any(|cap| cap == "presets")))
     {
         return Err("プラグインの ID・名前・バージョン・コマンド数を確認してください。".into());
     }
@@ -286,7 +288,7 @@ pub(crate) fn parameters(command: &Command, values: &Value) -> Result<Value, Str
     Ok(result)
 }
 
-fn data_root() -> Result<PathBuf, String> {
+pub(crate) fn data_root() -> Result<PathBuf, String> {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -653,6 +655,19 @@ permissions=["shader"]"#);
         assert!(parse_manifest(&v2).is_ok());
         assert!(parse_manifest(&v2.replace("shader.effect", "host.exec")).is_err());
         assert!(parse_manifest(&v2.replace(r#"permissions=["shader"]"#, r#"permissions=["filesystem"]"#)).is_err());
+    }
+
+    #[test]
+    fn permissionless_presets_pack_can_have_no_commands() {
+        let manifest = r#"[plugin]
+id="org.example.presets"
+name="Presets"
+version="1.0"
+api_version=2
+capabilities=["presets"]
+"#;
+        assert!(parse_manifest(manifest).is_ok());
+        assert!(parse_manifest(&manifest.replace("capabilities=[\"presets\"]", "capabilities=[]")).is_err());
     }
 
     #[test]

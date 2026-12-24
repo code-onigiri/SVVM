@@ -20,7 +20,7 @@ const LUA_ROLES: &[(&str, &str, Option<&str>)] = &[
 ];
 
 pub(super) fn known(capability: &str) -> bool {
-    matches!(capability, "timeline.edit" | "media.generate" | "shader.effect" | "shader.transition" | "voice")
+    matches!(capability, "timeline.edit" | "media.generate" | "shader.effect" | "shader.transition" | "voice" | "presets")
         || LUA_ROLES.iter().any(|(_, cap, _)| *cap == capability)
 }
 

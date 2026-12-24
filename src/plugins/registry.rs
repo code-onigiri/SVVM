@@ -258,6 +258,9 @@ pub(crate) fn install_bytes(bytes: &[u8], expected: Option<(&str, &str)>) -> Res
         if staged.plugin.id != manifest.plugin.id || staged.plugin.version != manifest.plugin.version {
             return Err("plugin manifest changed during install".into());
         }
+        if staged.plugin.capabilities.iter().any(|capability| capability == "presets") {
+            crate::preset_pack::validate_plugin(&temp)?;
+        }
         for command in &staged.commands {
             let entry = Path::new(&command.entry);
             if entry.as_os_str().is_empty()
@@ -469,6 +472,30 @@ entry = "run"
         assert!(!dependencies_available(&a, &[a.clone(), disabled]));
     }
 
+
+    #[test]
+    fn commandless_preset_archive_installs_and_validates() {
+        if std::env::var_os("SVVM_TEST_PRESET_REGISTRY").is_none() {
+            let dir = crate::export::TemporaryAssets::create(&std::env::temp_dir().join("pack.svvmp")).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "plugins::registry::tests::commandless_preset_archive_installs_and_validates"])
+                .env("SVVM_TEST_PRESET_REGISTRY", "1").env_remove("SVVM_SAFE_MODE")
+                .env("XDG_CONFIG_HOME", &dir.0).env("XDG_DATA_HOME", &dir.0).status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let plugin = install_bytes(include_bytes!("../../plugins/dist/org.svvm.styles.svvmp"), None).unwrap();
+        assert!(plugin.manifest.commands.is_empty());
+        let id = &plugin.manifest.plugin.id;
+        let looks = || crate::preset_pack::Library::load().unwrap().looks;
+        assert_eq!(looks().len(), 3);
+        set_enabled(id, true).unwrap();
+        let selected = looks()[3].clone();
+        uninstall(id).unwrap();
+        assert_eq!(looks().len(), 3);
+        assert_eq!(selected.name, "Midnight Neon");
+        assert_eq!(selected.outline, "#55E7FF");
+    }
 
     #[test]
     fn upgrade_and_rollback_require_fresh_trust() {

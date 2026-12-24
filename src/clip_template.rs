@@ -190,6 +190,30 @@ fn shift_clip(clip: &mut Clip, forward: bool, delta: u64) -> Result<(), String> 
     result.map_err(|()| shift_error(&clip.name))
 }
 
+pub(crate) fn validate_pack_template(path: &Path) -> Result<(), String> {
+    require_extension(path)?;
+    let project = Project::load(path).map_err(|error| format!("Could not load clip template: {error}"))?;
+    for clip in project.tracks.iter().flat_map(|track| &track.clips) {
+        if clip.scene_ref.is_some() {
+            return Err(format!("Clip '{}': scene references are not supported in templates", clip.name));
+        }
+        if clip.plugin_effect.is_some() || clip.portrait.is_some() || clip.voice.is_some() {
+            return Err("Plugin templates must be self-contained".into());
+        }
+        if !matches!(clip.kind, ClipKind::Text) && clip.source.is_some() {
+            return Err(format!("Clip '{}': plugin templates cannot reference media files", clip.name));
+        }
+        if clip.transition_rule_file.is_some() || clip.voice_face.as_ref().is_some_and(|face| face.source.is_some()) {
+            return Err(format!("Clip '{}': plugin templates cannot reference media files", clip.name));
+        }
+        if clip.all_effects().any(|effect| matches!(effect.base(),
+            crate::document::ClipEffect::Standard(data) if data.entry.spec.file && !data.text.is_empty())) {
+            return Err(format!("Clip '{}': plugin templates cannot reference effect files", clip.name));
+        }
+    }
+    Template::load(path).map(|_| ())
+}
+ 
 fn require_extension(path: &Path) -> Result<(), String> {
     if path.extension().is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("svvmt")) {
         Ok(())
@@ -202,6 +226,33 @@ fn require_extension(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::document::{EditCommand, History, Keyframe};
+
+    #[test]
+    fn plugin_templates_reject_external_media_and_allow_self_contained_clips() {
+        use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+        let root = std::env::temp_dir().join(format!("svvm-pack-template-{}", SystemTime::now()
+            .duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("template.svvmt");
+        let mut project = Project::sample();
+        project.tracks.truncate(1);
+        project.tracks[0].clips.truncate(1);
+        let clip = &mut project.tracks[0].clips[0];
+        clip.source = None;
+        clip.shape = Some(Default::default());
+        project.save(&path).unwrap();
+        assert!(validate_pack_template(&path).is_ok());
+        project.tracks[0].clips[0].shape = None;
+        project.tracks[0].clips[0].source = Some("outside.png".into());
+        project.save(&path).unwrap();
+        assert!(validate_pack_template(&path).unwrap_err().contains("media files"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plugin_template_extension_must_be_svvmt() {
+        assert!(validate_pack_template(Path::new("template.svvms")).unwrap_err().contains(".svvmt"));
+    }
 
     #[test]
     fn load_rebases_stale_media_after_directory_move() {

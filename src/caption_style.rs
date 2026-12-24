@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 const FIELDS: [&str; 10] = ["文字サイズ (1–4096 px)", "文字色 (#RRGGBB / #AARRGGBB)", "縁取り色 (#RRGGBB)", "縁取り幅 (0–1024 px)", "行間 (px)", "最大折り返し幅 (0=無効, px)", "フォント名 (空欄で既定)", "文字表示間隔 (ms, 0=無効)", "文字非表示間隔 (ms, 0=無効)", "文字間隔 (px)"];
 
+mod shelf;
+
 pub(super) struct Edit {
     clip_id: u64,
     original: Option<TextStyle>,
@@ -33,11 +35,37 @@ pub(super) struct Edit {
     error: Option<&'static str>,
     fit_margin: u8,
     fit_min_size: u16,
+    library: crate::preset_pack::Library,
+    library_open: bool,
+    search: Entity<TextInput>,
+    _search_observer: Subscription,
+    category: Option<String>,
+    notice: Option<String>,
+    favorites_only: bool,
+    save_name: Entity<TextInput>,
+    save_category: Entity<TextInput>,
+    path: Entity<TextInput>,
 }
 
 impl Edit {
     pub(super) fn is_composing(&self, cx: &gpui::App) -> bool {
         self.fields.iter().chain(&self.effects).any(|(field, _)| field.read(cx).is_composing())
+            || [&self.search, &self.save_name, &self.save_category, &self.path].iter().any(|input| input.read(cx).is_composing())
+    }
+
+    fn draft(&self, cx: &gpui::App) -> Result<TextStyle, &'static str> {
+        let mut values = std::array::from_fn(|i| self.fields[i].0.read(cx).text().trim());
+        if self.shadow.is_some() { values[3] = "0"; }
+        let effects = std::array::from_fn(|i| self.effects[i].0.read(cx).text().trim());
+        let mut style = parse_style(values, self.alignment, self.vertical_alignment, self.display_direction, self.hide_direction,
+            self.bold, self.italic, self.underline, self.strikethrough, effects, self.outer_outline, self.drop_shadow)?;
+        style.shadow = self.shadow;
+        style.vertical = self.vertical;
+        style.trim_end_space = self.trim_end_space;
+        style.split_by_character = self.split_by_character;
+        style.whole_word = self.whole_word && style.wrap_width != 0;
+        if style.outline_width > 0 { style.border_join = self.border_join; }
+        Ok(style)
     }
 }
 
@@ -72,6 +100,11 @@ fn open(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
         shadow.x.to_string(), shadow.y.to_string(), shadow.blur.to_string(),
     ].map(field);
     window.focus(&fields[0].0.read(cx).focus_handle(cx));
+    let search = cx.new(|cx| TextInput::new(String::new(), theme, cx).with_placeholder("書式名・カテゴリを検索"));
+    let (library, notice) = match crate::preset_pack::Library::load() {
+        Ok(lib) => (lib, None),
+        Err(e) => (Default::default(), Some(format!("ライブラリ読込失敗：{e}"))),
+    };
     view.caption_style = Some(Edit {
         pickers: [fields[1].0.clone(), fields[2].0.clone(), effects[0].0.clone(), effects[2].0.clone()]
             .map(|input| super::item_color_editor::Picker::new(&input, cx)),
@@ -84,6 +117,11 @@ fn open(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
         display_direction: style.display_direction, hide_direction: style.hide_direction, bold: style.bold, italic: style.italic, underline: style.underline,
         strikethrough: style.strikethrough, shadow: style.shadow, border_join: style.border_join, original, focus: cx.focus_handle(), error: None,
         fit_margin: 10, fit_min_size: 8,
+        library, notice, library_open: false, category: None, favorites_only: false,
+        _search_observer: cx.observe(&search, |_, _, cx| cx.notify()), search,
+        save_name: cx.new(|cx| TextInput::new(String::new(), theme, cx).with_placeholder("書式名")),
+        save_category: cx.new(|cx| TextInput::new("マイスタイル".to_string(), theme, cx).with_placeholder("カテゴリ")),
+        path: cx.new(|cx| TextInput::new(String::new(), theme, cx).with_placeholder("読込元・書出先の JSON パス")),
     });
     view.editing = None;
     view.dialogue_menu_open = false;
@@ -97,19 +135,8 @@ fn finish(view: &mut Gallery, action: Finish, window: &mut Window, cx: &mut Cont
         Finish::Reset => edit.original.as_ref().map(|_| None),
         Finish::Apply => {
             if edit.is_composing(cx) { return; }
-            let mut values = std::array::from_fn(|index| edit.fields[index].0.read(cx).text().trim());
-            if edit.shadow.is_some() { values[3] = "0"; }
-            let effects = std::array::from_fn(|index| edit.effects[index].0.read(cx).text().trim());
-            match parse_style(values, edit.alignment, edit.vertical_alignment, edit.display_direction, edit.hide_direction, edit.bold, edit.italic, edit.underline, edit.strikethrough, effects, edit.outer_outline, edit.drop_shadow) {
-                Ok(mut style) => {
-                    style.shadow = edit.shadow;
-                    style.vertical = edit.vertical;
-                    style.trim_end_space = edit.trim_end_space;
-                    style.split_by_character = edit.split_by_character;
-                    style.whole_word = edit.whole_word && style.wrap_width != 0;
-                    if style.outline_width > 0 { style.border_join = edit.border_join; }
-                    (&style != edit.original.as_ref().unwrap_or(&TextStyle::default())).then_some(Some(style))
-                }
+            match edit.draft(cx) {
+                Ok(style) => (&style != edit.original.as_ref().unwrap_or(&TextStyle::default())).then_some(Some(style)),
                 Err(error) => { edit.error = Some(error); cx.notify(); return; }
             }
         }
@@ -330,27 +357,7 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                 .child(div().flex().items_center().gap(px(8.)).child(div().w(px(163.)).child("追加装飾"))
                     .child(toggle("caption-outer-outline", "外縁取り", edit.outer_outline, |e| &mut e.outer_outline))
                     .child(toggle("caption-drop-shadow", "ドロップシャドウ", edit.drop_shadow, |e| &mut e.drop_shadow)))
-                .child(div().flex().items_center().gap(px(6.)).child(div().w(px(163.)).child("かんたんスタイル"))
-                    .children([
-                        ("バラエティ", ["#FFFFFFFF", "#000000", "5"], true, ["#FFFFD400", "4", "#D9000000", "5", "5", "3"]),
-                        ("映画字幕", ["#FFFFFFFF", "#000000", "3"], false, ["#FF000000", "3", "#CC000000", "2", "3", "2"]),
-                        ("ネオン", ["#FFFF4DFF", "#180022", "2"], true, ["#FF00E5FF", "5", "#CC12002A", "0", "2", "8"]),
-                    ].into_iter().enumerate().map(|(index, (label, colors, outer, effects))| {
-                        let action = cx.listener(move |view, _, _, cx| {
-                            if let Some(edit) = &mut view.caption_style {
-                                for ((input, _), value) in edit.fields[1..4].iter().zip(colors).chain(edit.effects.iter().zip(effects)) {
-                                    input.update(cx, |field, cx| field.set_text(value.to_owned(), cx));
-                                }
-                                edit.outer_outline = outer;
-                                edit.drop_shadow = true;
-                                edit.shadow = None;
-                                edit.border_join = TextBorderJoin::Round;
-                                edit.error = None;
-                                cx.notify();
-                            }
-                        });
-                        file_button(label, ("caption-look", index), palette, action)
-                    })))
+                .child(shelf::panel(edit, palette, cx))
                 .children([
                     (edit.outer_outline, "外縁取り色 (RGB / ARGB)", Some(2), 0., 0.),
                     (edit.outer_outline, "外縁取り幅 (1–500 px)", None, 1., 500.),

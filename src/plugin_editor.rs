@@ -188,6 +188,7 @@ fn install_async(
                         edit.versions = archived_versions(&plugins);
                         view.plugin_menu = plugins.clone();
                         edit.plugins = plugins;
+                        crate::media_bin::refresh_templates(view, cx);
                         crate::preview_queue::invalidate_cache();
                         crate::schedule_preview(view, cx);
                     }
@@ -421,6 +422,7 @@ fn perform_confirm(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gal
                 view.plugin_menu = plugins.clone();
                 edit.plugins = plugins;
                 edit.error = None;
+                crate::media_bin::refresh_templates(view, cx);
             }
             Err(error) => edit.error = Some(error),
         }
@@ -641,6 +643,11 @@ fn manager_body(edit: &Edit, packages: &crate::packages::Packages, palette: Pale
                     }),
                 )),
         );
+        if plugin.manifest.plugin.capabilities.iter().any(|capability| capability == "presets") {
+            panel = panel.child(div().text_color(palette.muted).child("プリセットを提供します"));
+        } else if plugin.manifest.commands.is_empty() {
+            panel = panel.child(div().text_color(palette.muted).child("コマンドはありません"));
+        }
         if plugin.enabled {
             for (i, command) in plugin.manifest.commands.iter().enumerate().filter(|(_, c)| visible(c)) {
                 panel = panel.child(div().flex().items_center().gap(px(6.))

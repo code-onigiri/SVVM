@@ -2211,7 +2211,7 @@ impl TextStyle {
         self.display_interval_ms > 0. || self.hide_interval_ms > 0.
     }
 
-    fn validate(&self) -> bool {
+    pub(crate) fn validate(&self) -> bool {
         valid_font_family(&self.font_family)
             && (-100_000.0..=100_000.0).contains(&self.letter_spacing)
             && (0.0..=100_000.0).contains(&self.display_interval_ms)

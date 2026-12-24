@@ -76,6 +76,8 @@ pub(super) fn open(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gal
             .flat_map(|track| &track.clips)
             .filter_map(|clip| clip.source.as_ref().map(PathBuf::from)),
     );
+    paths.retain(|p| !is_pack_path(p));
+    paths.extend(crate::preset_pack::template_paths());
     paths.sort();
     paths.dedup();
     view.media_bin = Some(Edit {
@@ -93,6 +95,18 @@ pub(super) fn open(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gal
     view.open_menu = None;
     window.focus(&query_focus);
     load_paths(view, paths, cx);
+    cx.notify();
+}
+
+fn is_pack_path(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "svvmt")
+        && crate::plugins::data_root().is_ok_and(|root| path.starts_with(root.join("plugins")))
+}
+
+pub(super) fn refresh_templates(view: &mut Gallery, cx: &mut Context<Gallery>) {
+    let Some(edit) = &mut view.media_bin else { return };
+    edit.presets.retain(|p| !is_pack_path(&p.path));
+    load_paths(view, crate::preset_pack::template_paths(), cx);
     cx.notify();
 }
 

@@ -65,7 +65,7 @@ def main():
         }
         # Released SVVM versions reject unknown fields in catalog.json.
         catalog.append(entry)
-        kinds = {cmd["kind"] for cmd in manifest["commands"]}
+        kinds = {cmd["kind"] for cmd in manifest.get("commands", [])}
         extended.append({
             **entry,
             "author": info.get("author", ""),

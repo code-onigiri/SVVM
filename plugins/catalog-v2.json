@@ -86,6 +86,21 @@
     ]
   },
   {
+    "id": "org.svvm.styles",
+    "name": "Stylish Looks",
+    "version": "1.0.0",
+    "description": "クリップの見た目に使える、厳選したスタイルプリセット集です。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.styles.svvmp",
+    "sha256": "a18c7616fbf44a675f50f74e0cfd4f97a248d1a671387c1f6a6853774766317b",
+    "author": "SVVM",
+    "api_version": 2,
+    "platforms": [
+      "any"
+    ],
+    "dependencies": [],
+    "runtimes": []
+  },
+  {
     "id": "org.svvm.wasm-title",
     "name": "WASM テキスト",
     "version": "1.0.0",

@@ -22,6 +22,7 @@ const EXAMPLES: &[&[u8]] = &[
     include_bytes!("../../plugins/dist/org.svvm.waves.svvmp"),
     include_bytes!("../../plugins/dist/org.svvm.wavgain.svvmp"),
     include_bytes!("../../plugins/dist/org.svvm.espeak.svvmp"),
+    include_bytes!("../../plugins/dist/org.svvm.styles.svvmp"),
 ];
 
 #[derive(Clone, Debug, Deserialize)]

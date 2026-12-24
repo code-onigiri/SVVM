@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "styles": [
+    {
+      "name": "バラエティ", "category": "標準", "fill": "#FFFFFFFF", "outline": "#000000", "outline_width": 5,
+      "outer_outline": {"color_argb": 4294956032, "width": 4},
+      "drop_shadow": {"color_argb": 3640655872, "x": 5, "y": 5, "blur": 3}
+    },
+    {
+      "name": "映画字幕", "category": "標準", "fill": "#FFFFFFFF", "outline": "#000000", "outline_width": 3,
+      "drop_shadow": {"color_argb": 3422552064, "x": 2, "y": 3, "blur": 2}
+    },
+    {
+      "name": "ネオン", "category": "標準", "fill": "#FFFF4DFF", "outline": "#180022", "outline_width": 2,
+      "outer_outline": {"color_argb": 4278248959, "width": 5},
+      "drop_shadow": {"color_argb": 3423731754, "x": 0, "y": 2, "blur": 8}
+    }
+  ]
+}

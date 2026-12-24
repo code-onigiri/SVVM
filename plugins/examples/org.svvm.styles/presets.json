@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "styles": [
+    {
+      "name": "Midnight Neon",
+      "category": "Neon",
+      "fill": "#FF182A52",
+      "outline": "#FF55E7FF",
+      "outline_width": 4,
+      "outer_outline": {"color_argb": 4283837183, "width": 2},
+      "drop_shadow": {"color_argb": 4279839027, "x": 5, "y": 5, "blur": 8}
+    },
+    {
+      "name": "Warm Editorial",
+      "category": "Editorial",
+      "fill": "#FFFFE8C2",
+      "outline": "#FF632D3C",
+      "outline_width": 2,
+      "outer_outline": {"color_argb": 4284689020, "width": 1},
+      "drop_shadow": {"color_argb": 2566064364, "x": 3, "y": 4, "blur": 5}
+    }
+  ]
+}

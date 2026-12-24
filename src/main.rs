@@ -80,6 +80,7 @@ mod caption_layout;
 mod caption_ranges;
 mod caption_tags;
 mod caption_style;
+mod preset_pack;
 mod timer;
 mod effect_editor;
 mod standard;

@@ -1,0 +1,8 @@
+[plugin]
+id = "org.svvm.styles"
+name = "Stylish Looks"
+version = "1.0.0"
+author = "SVVM"
+description = "クリップの見た目に使える、厳選したスタイルプリセット集です。"
+api_version = 2
+capabilities = ["presets"]

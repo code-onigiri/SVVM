@@ -146,6 +146,23 @@ mod tests {
     use crate::document::{ClipEffect, TextStyle};
 
     #[test]
+    fn plugin_template_path_loads_as_regular_insertable_preset() {
+        let mut project = Project::sample();
+        project.tracks.truncate(1);
+        project.tracks[0].clips.truncate(1);
+        let clip = &mut project.tracks[0].clips[0];
+        clip.source = None;
+        clip.shape = Some(Default::default());
+        let dir = crate::export::TemporaryAssets::create(&std::env::temp_dir().join("pack-shape.svvmt")).unwrap();
+        let path = dir.0.join("pack-shape.svvmt");
+        project.save(&path).unwrap();
+        let preset = Preset::load(path).unwrap();
+        assert!(preset.insertable);
+        assert!(!preset.effects);
+        assert!(preset.matches("テンプレート クリップ"));
+    }
+
+    #[test]
     fn saved_template_search_combines_filename_text_palette_and_effects() {
         let mut project = Project::sample();
         let clip = &mut project.tracks[3].clips[0];
