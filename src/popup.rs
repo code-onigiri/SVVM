@@ -104,7 +104,9 @@ pub(super) fn has_modal(view: &Gallery) -> bool {
 }
 
 fn dialog_title(view: &Gallery) -> &'static str {
-    if let Some(edit) = &view.video_info_edit {
+    if matches!(view.help_page, Some(crate::HelpPage::Setup)) {
+        "SVVM — セットアップの確認"
+    } else if let Some(edit) = &view.video_info_edit {
         if edit.create { "SVVM — 新規プロジェクト" } else { "SVVM — 動画設定" }
     } else {
         view.plugin_edit.as_ref().map(crate::plugin_editor::window_title).unwrap_or("SVVM — 編集")
@@ -135,6 +137,7 @@ impl Render for DialogWindow {
             return div();
         };
         let title = dialog_title(owner.read(cx));
+        if window.window_title() != title { window.set_window_title(title); }
         let palette = owner.read(cx).theme.palette();
         let close_owner = self.owner.clone();
         let close = move |_: &gpui::ClickEvent, window: &mut Window, app: &mut App| {

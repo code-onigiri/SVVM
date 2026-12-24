@@ -361,8 +361,19 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                     .children(["A", "R", "G", "B"].into_iter().enumerate().map(|(channel, label)| {
                         let input = edit.input.clone();
                         let down = input.clone();
+                        let wheel = input.clone();
+                        let component = picker_color(input.read(cx).text()).map(|color| color.to_be_bytes()[channel]);
                         div().flex().items_center().gap(px(4.))
+                            .on_scroll_wheel(crate::wheel::control(cx, ("color-channel", channel), move |_, steps, _, cx| {
+                                wheel.update(cx, |input, cx| {
+                                    if input.is_composing() || input.context_menu_open() || picker_color(input.text()).is_none() { return; }
+                                    let color = adjust_color(input.text(), channel, steps.clamp(-255, 255) as i16);
+                                    input.set_text(format!("#{color:08X}"), cx);
+                                });
+                                cx.notify();
+                            }))
                             .child(div().w(px(14.)).child(label))
+                            .child(div().w(px(28.)).child(component.map_or_else(String::new, |v| v.to_string())))
                             .child(div().id(("color-channel-down", channel)).px(px(5.)).cursor_pointer().child("−")
                                 .on_click(cx.listener(move |_, _, _, cx| down.update(cx, |input, cx| {
                                     input.set_text(format!("#{:08X}", adjust_color(input.text(), channel, -1)), cx);

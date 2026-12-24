@@ -367,7 +367,11 @@ pub(super) fn dialog(
                             choose_output,
                         )),
                 )
-                .children(edit.fields.iter().map(|(input, _, _)| input.clone()))
+                .children(edit.fields.iter().enumerate().map(|(i, (input, _, _))| {
+                    div().child(input.clone()).when(i < 4, |field| {
+                        field.on_scroll_wheel(crate::wheel::field(cx, input, if i == 3 { 1. } else { 0. }, u64::MAX as f64, 1.))
+                    })
+                }))
                 .child(file_button("プリセットを保存", "save-render-preset", palette, save_preset))
                 .children(jobs.presets.iter().enumerate().map(|(index, preset)| {
                     let preset = preset.clone();

@@ -74,12 +74,14 @@ pub(super) fn controls(edit: &Edit, view: &Gallery, length: u64, palette: Palett
         .child(div().text_color(palette.muted).child("開始欄でEnter: 終了欄へ。書き出しは「書き出し」を押してください。"))
         .child(div().flex().items_center().gap(px(8.))
             .child(div().w(px(104.)).flex_shrink_0().child("開始フレーム"))
-            .child(div().flex_1().child(edit.fields[0].0.clone()))
+            .child(div().flex_1().child(edit.fields[0].0.clone())
+                .on_scroll_wheel(crate::wheel::field(cx, &edit.fields[0].0, 0., length.saturating_sub(1) as f64, 1.)))
             .child(file_button("再生位置", "export-range-start-at-cursor", palette,
                 cx.listener(|view, _, _, cx| set_cursor(view, 0, cx)))))
         .child(div().flex().items_center().gap(px(8.))
             .child(div().w(px(104.)).flex_shrink_0().child("終了フレーム"))
-            .child(div().flex_1().child(edit.fields[1].0.clone()))
+            .child(div().flex_1().child(edit.fields[1].0.clone())
+                .on_scroll_wheel(crate::wheel::field(cx, &edit.fields[1].0, 0., length.saturating_sub(1) as f64, 1.)))
             .child(file_button("再生位置", "export-range-end-at-cursor", palette,
                 cx.listener(|view, _, _, cx| set_cursor(view, 1, cx)))))
         .child(div().flex().justify_end().gap(px(6.))

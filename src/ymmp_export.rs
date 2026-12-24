@@ -1241,7 +1241,10 @@ fn item_with_voice_profile(
         }
     }
     if let Some(group_id) = group_id { value["Group"] = json!(group_id); }
-    let effects = portable_effects(&clip.effects, output, &label)?;
+    let mut effects = portable_effects(&clip.effects, output, &label)?;
+    if let Some(style) = clip.text_style.as_ref().filter(|s| s.has_paint_layers()) {
+        effects.to_mut().splice(..0, style.paint_layers(1.));
+    }
     let (audio_effects, video_effects) = crate::ymmp_effects::encode_for_clip(
         &effects, &label, clip.start_frame, clip.duration_frames, &markers, fps,
     )?;
@@ -1814,6 +1817,27 @@ mod tests {
             let style = restored.tracks[0].clips[0].text_style.as_ref().unwrap();
             assert_eq!((style.border_join, style.outline_width), (join, 1));
         }
+    }
+
+    #[test]
+    fn caption_paint_layers_survive_ymmp_as_effects_before_user_effects() {
+        use crate::document::{ClipEffect, TextStyle, TrackKind};
+        let assets = crate::export::TemporaryAssets::create(&std::env::temp_dir().join("paint.ymmp")).unwrap();
+        let mut caption = crate::document::clip(1, "字幕", 0, 20, ClipKind::Text);
+        caption.text_style = Some(TextStyle {
+            outer_outline: Some(Default::default()), drop_shadow: Some(Default::default()), ..Default::default()
+        });
+        caption.effects = vec![ClipEffect::Invert];
+        let mut project = Project::sample();
+        project.tracks = vec![crate::document::track(1, "Caption", TrackKind::Text, vec![caption])];
+        let path = assets.0.join("paint.ymmp");
+        write(&project, &path).unwrap();
+        let restored = crate::ymmp::import(&path, &assets.0.join("native.json")).unwrap();
+        assert!(matches!(restored.tracks[0].clips[0].effects.as_slice(), [
+            ClipEffect::Outline { thickness: 3., .. },
+            ClipEffect::Shadow { x: 4., y: 4., blur: 3., color_argb: 0x9900_0000, .. },
+            ClipEffect::Invert,
+        ]));
     }
 
     #[test]

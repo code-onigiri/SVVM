@@ -33,6 +33,7 @@ mod letter_motion;
 mod document;
 mod export;
 mod recovery;
+mod setup;
 mod file_menu;
 mod native_menu;
 mod portrait;
@@ -58,6 +59,7 @@ mod speed;
 use preview_queue::{queue_preview, schedule_preview};
 mod playback_editor;
 mod waveform;
+mod wheel;
 mod ymmp;
 mod ymmp_voice;
 mod ymmp_caption;
@@ -176,8 +178,8 @@ fn button_key_handler(
 }
 
 const TIMELINE_WINDOW_X: f32 = 100.0;
-const MIN_TIMELINE_ZOOM: f32 = 0.01;
-const MAX_TIMELINE_ZOOM: f32 = 256.;
+const MIN_TIMELINE_ZOOM: f32 = 0.00001;
+const MAX_TIMELINE_ZOOM: f32 = 1024.;
 const MAX_PREVIEW_ZOOM: f32 = 64.;
 const MAX_LAYER_HEIGHT: f32 = 16_384.;
 const INSPECTOR_ROW_HEIGHT: f32 = 26.;
@@ -235,6 +237,7 @@ impl EditBranch {
 #[derive(Clone, Copy)]
 enum HelpPage {
     QuickStart,
+    Setup,
     Shortcuts,
     About,
     PluginResult,
@@ -471,8 +474,10 @@ fn run_editor_command(view: &mut Gallery, command: EditorCommand, window: &Windo
                 view.reveal_layer(layer);
                 if end <= view.timeline_origin_frame {
                     view.timeline_origin_frame = start;
+                    view.timeline_fraction = 0.;
                 } else if start >= view.timeline_origin_frame.saturating_add(viewport) {
                     view.timeline_origin_frame = end.saturating_sub(viewport).min(start);
+                    view.timeline_fraction = 0.;
                 }
                 view.status = "隣接アイテムを選択しました";
             }
@@ -691,7 +696,11 @@ fn timeline_visible_frames(view: &Gallery) -> u64 {
 
 fn reveal_playhead(view: &mut Gallery, _window: &Window) {
     let frames = timeline_visible_frames(view);
-    view.timeline_origin_frame = playback_clock::seek_origin(view.timeline_origin_frame, frames, view.project.current_frame);
+    let origin = playback_clock::seek_origin(view.timeline_origin_frame, frames, view.project.current_frame);
+    if origin != view.timeline_origin_frame || origin == view.project.current_frame {
+        view.timeline_origin_frame = origin;
+        view.timeline_fraction = 0.;
+    }
 }
 
 fn reveal_search_hit(view: &mut Gallery, clip_id: u64, window: &Window, cx: &mut Context<Gallery>) {
@@ -1379,6 +1388,8 @@ struct Gallery {
     file_menu_section: Option<file_menu::Section>,
     native_menus: native_menu::NativeMenus,
     help_page: Option<HelpPage>,
+    setup_report: Option<setup::Report>,
+    setup_running: bool,
     expression_edit: Option<expression_editor::Edit>,
     project_io_error: Option<String>,
     shortcuts: shortcuts::Shortcuts,
@@ -1456,6 +1467,8 @@ struct Gallery {
     reveal_cursor: bool,
     timeline_zoom: f32,
     timeline_origin_frame: u64,
+    timeline_fraction: f64,
+    wheel_steps: wheel::Steps,
     timeline_scroll: gpui::UniformListScrollHandle,
     is_playing: bool,
     repeat_preview: bool,
@@ -1466,7 +1479,6 @@ struct Gallery {
     property_drag: Option<(u64, u64, Option<EditCommand>)>,
     inspector_drag: Option<InspectorDragSession>,
     preview_image: Option<std::sync::Arc<gpui::RenderImage>>,
-    retired_preview_image: Option<std::sync::Arc<gpui::RenderImage>>,
     preview_zoom: Option<f32>,
     preview_zoom_input: Option<(gpui::Entity<TextInput>, gpui::Subscription, gpui::Subscription)>,
     seek_input: Option<(bool, gpui::Entity<TextInput>, gpui::Subscription, gpui::Subscription)>,
@@ -1541,7 +1553,7 @@ fn set_layer_height(view: &mut Gallery, height: f32) {
     let height = height.clamp(14., MAX_LAYER_HEIGHT);
     let scroll = view.timeline_scroll_handle();
     let offset = scroll.offset();
-    let top = (f32::from(offset.y) / view.layer_height).round();
+    let top = f32::from(offset.y) / view.layer_height;
     view.layer_height = height;
     scroll.set_offset(gpui::point(offset.x, px(top * height)));
 }
@@ -1733,7 +1745,7 @@ fn schedule_thumbnail(view: &mut Gallery, viewport_width: f32, cx: &mut Context<
                 && (view.preview_position_drag.is_some() || clip.effects.iter().any(|e| matches!(e.base(), ClipEffect::Standard(d) if d.mesh_size.is_some())))))
             .then_some(clip.source.as_deref()).flatten()
     });
-    let end = view.timeline_origin_frame.saturating_add((viewport_width / view.timeline_zoom).ceil() as u64);
+    let end = view.timeline_origin_frame.saturating_add(((viewport_width + view.timeline_inset()) / view.timeline_zoom).ceil() as u64);
     let start = view.timeline_origin_frame;
     let selected_probe = selected_source.filter(|source| !view.media_metadata.contains_key(*source)
         && view.mesh_source_size.as_ref().is_none_or(|(cached, _, _)| cached != source));
@@ -1831,7 +1843,7 @@ fn schedule_waveform(view: &mut Gallery, viewport_width: f32, cx: &mut Context<G
     if view.waveform_pending { return; }
     let pixels_per_frame = view.timeline_zoom;
     let start = view.timeline_origin_frame;
-    let end = start.saturating_add((viewport_width / pixels_per_frame).ceil() as u64);
+    let end = start.saturating_add(((viewport_width + view.timeline_inset()) / pixels_per_frame).ceil() as u64);
     let Some(key) = view.project.tracks.iter().flat_map(|track| &track.clips)
         .filter(|clip| !clip.hidden && clip.duration_frames as f32 * pixels_per_frame >= CLIP_DETAIL_WIDTH
             && clip.has_waveform_source()
@@ -1947,11 +1959,6 @@ impl Render for Gallery {
         }
         if self.editing.as_ref().is_some_and(|edit| Some(edit.clip_id) != self.selected_clip) {
             self.editing = None;
-        }
-        if let Some(old) = self.retired_preview_image.take() {
-            // The new scene must be presented before GPUI may destroy textures
-            // still referenced by the previous GPU submission.
-            window.on_next_frame(move |window, cx| cx.drop_image(old, Some(window)));
         }
         if !self.history.can_redo() && !self.dock.timeline_hidden {
             let height = self.panel_bounds[EditorPane::Timeline as usize].h;
@@ -2177,7 +2184,7 @@ impl Gallery {
                         if event.keystroke.modifiers.shift { window.focus_prev(); } else { window.focus_next(); }
                     } else if matches!(key, "escape" | "enter" | "space") {
                         this.shortcut_error = None;
-                        this.help_page = None;
+                        setup::dismiss(this);
                         this.project_io_error = None;
                         window.focus(&this.focus_handle);
                         cx.notify();
@@ -2495,7 +2502,7 @@ impl Gallery {
         }
     }
 
-    fn main_surface(&self, window: &Window, geometry: &dock::Geometry, cx: &mut Context<Self>) -> gpui::Div {
+    fn main_surface(&self, window: &mut Window, geometry: &dock::Geometry, cx: &mut Context<Self>) -> gpui::Div {
         let duration = export_range::scene_frames(&self.project);
         let palette = self.theme.palette();
         self.surface(palette, cx)
@@ -2602,9 +2609,9 @@ impl Gallery {
                     .child(format!(" / {}　", format_time(duration, self.project.frame_rate_num, self.project.frame_rate_den)))
                     .child(seek_field(self, false, palette, cx))
                     .child(format!(
-                        " / {}　×{:.2}　{}{}",
+                        " / {}　×{}　{}{}",
                         duration,
-                        self.timeline_zoom,
+                        zoom_label(self.timeline_zoom),
                         self.project.title,
                         if self.dirty { "*" } else { "" },
                     ))
@@ -2685,6 +2692,19 @@ impl Gallery {
         timeline_snap::ContentBoundaries::new(clip, duration, seconds_per_frame)
     }
 
+    fn timeline_start(&self) -> f64 {
+        self.timeline_origin_frame as f64 + self.timeline_fraction
+    }
+
+    fn set_timeline_start(&mut self, start: f64) {
+        self.timeline_origin_frame = start as u64;
+        self.timeline_fraction = start.fract();
+    }
+
+    fn timeline_inset(&self) -> f32 {
+        (self.timeline_fraction * f64::from(self.timeline_zoom)) as f32
+    }
+
     fn timeline_scroll_handle(&self) -> gpui::ScrollHandle {
         self.timeline_scroll.0.borrow().base_handle.clone()
     }
@@ -2750,7 +2770,7 @@ impl Gallery {
 
     fn editor(
         &self,
-        window: &Window,
+        window: &mut Window,
         geometry: &dock::Geometry,
         detached: bool,
         palette: Palette,
@@ -2766,7 +2786,8 @@ impl Gallery {
         let inspector = self.panel_bounds[EditorPane::Inspector as usize];
         let right_panel_width = inspector.w;
         let timeline = self.panel_bounds[EditorPane::Timeline as usize];
-        let timeline_window_x = timeline.x + TIMELINE_WINDOW_X;
+        let inset = self.timeline_inset();
+        let timeline_window_x = timeline.x + TIMELINE_WINDOW_X - inset;
         let (canvas_width, canvas_height, canvas_zoom) = preview_canvas(
             preview_panel_width, preview_height, self.project.width, self.project.height, self.preview_zoom,
         );
@@ -2792,63 +2813,30 @@ impl Gallery {
         let timeline_panel_width = timeline.w;
         let timeline_view_width = (timeline_panel_width - TIMELINE_WINDOW_X).max(1.0);
         let marks: Vec<_> = ruler_marks(self.project.frame_rate_num, self.project.frame_rate_den,
-            pixels_per_frame, self.timeline_origin_frame, timeline_view_width).collect();
-        let visible_frames = timeline_view_width / pixels_per_frame.max(0.001);
-        let project_end_frame = self
-            .project
-            .tracks
-            .iter()
-            .flat_map(|track| track.clips.iter())
-            .map(|clip| clip.start_frame.saturating_add(clip.duration_frames))
-            .max()
-            .unwrap_or(0) as f32;
-        let scroll_extent_frames = project_end_frame.max(visible_frames);
-        let max_scroll_origin = (scroll_extent_frames - visible_frames).max(0.0);
-        let timeline_thumb_width = if max_scroll_origin == 0.0 {
-            timeline_view_width
-        } else {
-            (timeline_view_width * visible_frames / scroll_extent_frames)
-                .max(24.).min(timeline_view_width)
-        };
-        let timeline_thumb_left = if max_scroll_origin == 0.0 {
-            0.0
-        } else {
-            (self.timeline_origin_frame as f32 / max_scroll_origin).clamp(0.0, 1.0)
-                * (timeline_view_width - timeline_thumb_width)
-        };
-        let scroll_timeline = cx.listener(|this, event: &gpui::DragMoveEvent<ScrollTimeline>, _, cx| {
-            let track_width = f32::from(event.bounds.size.width);
-            let scale = this.timeline_zoom;
-            let visible_frames = track_width / scale;
-            let end_frame = this
-                .project
-                .tracks
-                .iter()
-                .flat_map(|track| track.clips.iter())
-                .map(|clip| clip.start_frame.saturating_add(clip.duration_frames))
-                .max()
-                .unwrap_or(0) as f32;
-            let extent = end_frame.max(visible_frames);
-            let thumb_width = if extent <= visible_frames {
-                track_width
-            } else {
-                (track_width * visible_frames / extent).max(24.).min(track_width)
-            };
-            let max_origin = (extent - visible_frames).max(0.0);
-            let thumb_range = (track_width - thumb_width).max(0.0);
-            if thumb_range > 0.0 && max_origin > 0.0 {
-                let pointer_x = f32::from(event.event.position.x - event.bounds.left());
-                let thumb_left = (pointer_x - thumb_width / 2.0).clamp(0.0, thumb_range);
-                this.timeline_origin_frame =
-                    (thumb_left / thumb_range * max_origin).round().max(0.0) as u64;
+            pixels_per_frame, self.timeline_origin_frame, timeline_view_width + inset)
+            .map(|(frame, x, index)| (frame, x - inset, index)).collect();
+        let project_end_frame = export_range::scene_frames(&self.project);
+        let (max_origin, timeline_thumb_width) = timeline_scrollbar(timeline_view_width, project_end_frame, pixels_per_frame);
+        let timeline_thumb_left = if max_origin > 0. {
+            (self.timeline_start() / max_origin).min(1.) as f32 * (timeline_view_width - timeline_thumb_width)
+        } else { 0. };
+        let scroll_timeline = cx.listener(move |this, event: &gpui::DragMoveEvent<ScrollTimeline>, _, cx| {
+            let travel = f32::from(event.bounds.size.width) - timeline_thumb_width;
+            if travel > 0. {
+                let x = f32::from(event.event.position.x - event.bounds.left()) - timeline_thumb_width / 2.;
+                this.set_timeline_start(f64::from((x / travel).clamp(0., 1.)) * max_origin);
                 cx.notify();
             }
         });
         let selection = clip_selection::selected(self);
         let ruler = timeline_ruler(self.project.current_frame, pixels_per_frame, self.timeline_origin_frame,
-            timeline_window_x, self.project.frame_rate_num, self.project.frame_rate_den, &marks, palette, cx);
+            timeline_window_x, inset, self.project.frame_rate_num, self.project.frame_rate_den, &marks, palette, cx);
         let guides = match self.project.grid {
-            Some(grid) if grid.enabled => grid.spacing(&self.project).marks(self.timeline_origin_frame, pixels_per_frame, timeline_view_width),
+            Some(grid) if grid.enabled => {
+                let mut marks = grid.spacing(&self.project).marks(self.timeline_origin_frame, pixels_per_frame, timeline_view_width + inset);
+                for (x, _) in &mut marks { *x -= inset; }
+                marks
+            }
             None if self.timeline_guides => marks.iter()
                 .filter(|(_, _, i)| i % 10 == 0).map(|&(_, x, _)| (x, false)).collect(),
             _ => Vec::new(),
@@ -3227,7 +3215,9 @@ impl Gallery {
             .into_any_element();
 
         let mut panels = geometry.root(palette, cx);
-        if let Some(panel) = geometry.panel(EditorPane::Preview, self, detached, cx) {
+        let preview_panel = geometry.panel(EditorPane::Preview, self, detached, cx);
+        track_preview_texture(window, cx, preview_panel.as_ref().and(self.preview_image.as_ref()));
+        if let Some(panel) = preview_panel {
             panels = panels.child(panel.child(
                         div()
                             .relative()
@@ -3339,7 +3329,7 @@ impl Gallery {
                                         }
                                     }))
                                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                                        if f32::from(event.position.x) < timeline_window_x {
+                                        if f32::from(event.position.x) < timeline_window_x + inset {
                                             this.toggle_menu(EditorMenu::Track { position: event.position, track_id: None }, window, cx);
                                             return;
                                         }
@@ -3950,6 +3940,7 @@ fn editor_menu_popup(
             .child(editor_menu_command("書き出し…", None, false, true, theme, cx, export_dialog::open)
                 .menu_icon(Icon::Export, theme, true)),
         EditorMenu::Help => popup
+            .child(editor_menu_command("セットアップの確認…", None, false, true, theme, cx, setup::open))
             .child(editor_menu_command("コマンド検索…", None, false, view.packages.enabled("workspace"), theme, cx, plugin_editor::search_commands))
             .child(editor_menu_command("基本操作…", None, false, true, theme, cx, |view, _, _| {
                 view.help_page = Some(HelpPage::QuickStart);
@@ -5182,6 +5173,7 @@ fn studio_dialog(title: &'static str, width: f32, palette: Palette, body: impl I
 fn help_dialog(page: HelpPage, view: &Gallery, palette: Palette, cx: &mut Context<Gallery>) -> impl IntoElement {
     let theme = palette.theme();
     let (title, body) = match page {
+        HelpPage::Setup => ("セットアップの確認", setup::body(view, palette, cx)),
         HelpPage::QuickStart => ("基本操作", div().flex().flex_col().gap(px(8.))
             .child("1. ファイルメニューからプロジェクトを開くか、素材を追加します。")
             .child("2. タイムラインでアイテムを選択し、右側のプロパティで編集します。")
@@ -5226,7 +5218,7 @@ fn help_dialog(page: HelpPage, view: &Gallery, palette: Palette, cx: &mut Contex
             .child(div().p(px(14.)).text_size(px(12.)).child(body))
             .child(div().flex().justify_end().px(px(14.)).pb(px(12.))
                 .child(file_button("閉じる", "close-help", palette, cx.listener(|view, _, window, cx| {
-                    view.help_page = None;
+                    setup::dismiss(view);
                     view.project_io_error = None;
                     view.shortcut_recording = None;
                     view.shortcut_error = None;
@@ -5804,15 +5796,32 @@ fn caption_dialog(edit: &CaptionEdit, project: &Project, palette: Palette, cx: &
                         ("音高", &voice.pitch),
                         ("抑揚", &voice.intonation),
                         ("音量", &voice.volume),
-                    ].into_iter().map(|(label, input)| div().flex_1().min_w_0().flex().items_center().gap(px(3.))
-                        .child(label).child(div().min_w_0().flex_1().child(input.clone())))))
+                    ].into_iter().enumerate().map(|(index, (label, input))| {
+                        let (min, max, step) = match index {
+                            0 => (0.5, 2., 0.1),
+                            1 => (-0.15, 0.15, 0.01),
+                            _ => (0., 2., 0.1),
+                        };
+                        div().flex_1().min_w_0().flex().items_center().gap(px(3.))
+                            .child(label).child(div().min_w_0().flex_1().child(input.clone())
+                                .on_scroll_wheel(crate::wheel::field(cx, input, min, max, step)))
+                    })))
                 .child(div().flex().items_center().gap(px(5.)).pb(px(8.)).text_size(px(10.))
                     .children(["前の無音（秒）", "後の無音（秒）", "間の倍率", "余韻（秒）"].into_iter().zip(&voice.timing)
-                        .map(|(label, input)| div().flex_1().min_w_0().flex().items_center().gap(px(3.))
-                            .child(label).child(div().min_w_0().flex_1().child(input.clone())))))
+                        .enumerate().map(|(index, (label, input))| {
+                            let (min, max, step) = match index {
+                                0 | 1 => (0., 1.5, 0.1),
+                                2 => (0., 100., 0.1),
+                                _ => (-100_000., 100_000., 0.1),
+                            };
+                            div().flex_1().min_w_0().flex().items_center().gap(px(3.))
+                                .child(label).child(div().min_w_0().flex_1().child(input.clone())
+                                    .on_scroll_wheel(crate::wheel::field(cx, input, min, max, step)))
+                        })))
                 .child(div().flex().items_center().gap(px(5.)).pb(px(8.)).text_size(px(10.))
                     .child(format!("スタイルID（既定 {}）", voice.default_style))
-                    .child(div().w(px(75.)).child(voice.style.clone()))
+                    .child(div().w(px(75.)).child(voice.style.clone())
+                        .on_scroll_wheel(crate::wheel::field(cx, &voice.style, 0., u32::MAX as f64, 1.)))
                     .child(file_button(if voice.morph_base.is_none() && voice.loading_styles.is_some() { "取得中…" }
                         else if voice.morph_base.is_some() || voice.styles.is_empty() { "名前から選択…" } else { "一覧を閉じる" },
                         "voice-style-list", palette, cx.listener(|view, _, _, cx| dialogue::toggle_styles(view, false, cx))))
@@ -5820,13 +5829,15 @@ fn caption_dialog(edit: &CaptionEdit, project: &Project, palette: Palette, cx: &
                         cx.listener(|view, _, window, cx| dialogue::select_style(view, false, String::new(), window, cx)))))
                 .when(voice.source.is_default(), |panel| panel.child(div().flex().items_center().gap(px(5.)).pb(px(8.)).text_size(px(10.))
                     .child("モーフィング先ID")
-                    .child(div().flex_1().min_w_0().child(voice.morphing[0].clone()))
+                    .child(div().flex_1().min_w_0().child(voice.morphing[0].clone())
+                        .on_scroll_wheel(crate::wheel::field(cx, &voice.morphing[0], -1., i32::MAX as f64, 1.)))
                     .child(file_button(if voice.morph_base.is_some() && voice.loading_styles.is_some() { "取得中…" }
                         else if voice.morph_base.is_none() || voice.styles.is_empty() { "名前から選択…" } else { "一覧を閉じる" },
                         "voice-morph-list", palette, cx.listener(|view, _, _, cx| dialogue::toggle_styles(view, true, cx))))
                     .child(file_button("無効", "voice-morph-disable", palette,
                         cx.listener(|view, _, window, cx| dialogue::select_style(view, true, "-1".into(), window, cx))))
-                    .child("割合（％）").child(div().flex_1().min_w_0().child(voice.morphing[1].clone()))))
+                    .child("割合（％）").child(div().flex_1().min_w_0().child(voice.morphing[1].clone())
+                        .on_scroll_wheel(crate::wheel::field(cx, &voice.morphing[1], 0., 100., 1.)))))
                 .when(!voice.styles.is_empty(), |panel| {
                     let morphing = voice.morph_base.is_some();
                     let current = if morphing {
@@ -5927,32 +5938,64 @@ fn anchored_preview_pan(
     gpui::point(cursor.x - (cursor.x - pan.x) * ratio, cursor.y - (cursor.y - pan.y) * ratio)
 }
 
+fn scroll_preview(
+    event: &gpui::ScrollWheelEvent, bounds: gpui::Bounds<gpui::Pixels>,
+    (width, height): (u32, u32), max_zoom: f32,
+    zoom: &mut Option<f32>, pan: &mut gpui::Point<gpui::Pixels>,
+) -> bool {
+    let (width, height) = (width as f32, height as f32);
+    let fit = (f32::from(bounds.size.width) / width).min(f32::from(bounds.size.height) / height);
+    let scale = zoom.unwrap_or(fit);
+    let limit = |s| preview_pan_limit(gpui::size(px(width * s), px(height * s)), bounds.size);
+    let current = clamp_preview_pan(*pan, limit(scale));
+    if wheel::modified(event) {
+        let next = (scale * 1.2_f32.powf(wheel::zoom(event))).clamp(fit.min(scale), fit.max(max_zoom));
+        if next == scale { return false; }
+        *pan = clamp_preview_pan(anchored_preview_pan(current, event.position - bounds.center(), next / scale), limit(next));
+        *zoom = (next != fit).then_some(next);
+    } else if let Some(delta) = wheel::pixels(event.delta) {
+        let next = clamp_preview_pan(current + delta, limit(scale));
+        if next == current { return false; }
+        *pan = next;
+    } else { return false; }
+    true
+}
+
 fn preview_zoom_wheel(view: gpui::WeakEntity<Gallery>) -> impl IntoElement {
     gpui::canvas(
         |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
             window.on_mouse_event(move |event: &gpui::ScrollWheelEvent, phase, window, cx| {
-                let gpui::ScrollDelta::Lines(delta) = event.delta else { return; };
-                if phase != gpui::DispatchPhase::Bubble || !event.modifiers.control
-                    || delta.y == 0. || !hitbox.should_handle_scroll(window) { return; }
+                if phase != gpui::DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) { return; }
                 let _ = view.update(cx, |view, cx| {
-                    let viewport = hitbox.bounds.size;
-                    let (width, height) = (view.project.width as f32, view.project.height as f32);
-                    let fit = (f32::from(viewport.width) / width).min(f32::from(viewport.height) / height);
-                    let scale = view.preview_zoom.unwrap_or(fit);
-                    let next = (scale * 1.2_f32.powf(delta.y.signum())).clamp(fit.min(scale), fit.max(MAX_PREVIEW_ZOOM));
-                    if next == scale { return; }
-                    let limit = |scale| preview_pan_limit(gpui::size(px(width * scale), px(height * scale)), viewport);
-                    let pan = clamp_preview_pan(view.preview_pan, limit(scale));
-                    view.preview_pan = clamp_preview_pan(
-                        anchored_preview_pan(pan, event.position - hitbox.bounds.center(), next / scale), limit(next));
-                    view.preview_zoom = (next != fit).then_some(next);
-                    cx.notify();
+                    if view.open_menu.is_some() || popup::has_modal(view) || view.preview_position_drag.is_some() { return; }
+                    if scroll_preview(event, hitbox.bounds, (view.project.width, view.project.height),
+                        MAX_PREVIEW_ZOOM, &mut view.preview_zoom, &mut view.preview_pan) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                 });
-                cx.stop_propagation();
             });
         },
     ).absolute().inset_0()
+}
+
+#[test]
+fn preview_trackpad_moves_both_axes_only_when_enlarged() {
+    let bounds = gpui::Bounds::new(gpui::point(px(0.), px(24.)), gpui::size(px(640.), px(360.)));
+    let mut zoom = None;
+    let mut pan = gpui::Point::default();
+    let mut event = gpui::ScrollWheelEvent {
+        position: bounds.center(), delta: gpui::ScrollDelta::Pixels(gpui::point(px(3.), px(-2.))), ..Default::default()
+    };
+    assert!(!scroll_preview(&event, bounds, (640, 360), 8., &mut zoom, &mut pan));
+    zoom = Some(2.);
+    assert!(scroll_preview(&event, bounds, (640, 360), 8., &mut zoom, &mut pan));
+    assert_eq!(pan, gpui::point(px(3.), px(-2.)));
+    event.modifiers.control = true;
+    event.delta = gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(1.)));
+    assert!(scroll_preview(&event, bounds, (640, 360), 8., &mut zoom, &mut pan));
+    assert!(zoom.is_some_and(|scale| scale > 2. && scale < 2.4));
 }
 
 #[test]
@@ -6139,6 +6182,16 @@ fn preview_zoom_control(view: &Gallery, canvas_zoom: f32, palette: Palette, cx: 
             .on_click(button_click_handler(edit.clone())).on_key_down(button_key_handler(edit))
     };
     div().relative().w(px(68.)).flex_shrink_0().h(px(20.))
+        .on_scroll_wheel(crate::wheel::number(cx, "preview-zoom-number", |view, delta, _, cx| {
+            let (width, height) = view.preview_size();
+            let (_, _, fit) = preview_canvas(width, height, view.project.width, view.project.height, None);
+            let scale = view.preview_zoom.unwrap_or(fit);
+            let next = (scale * 1.1_f32.powf(delta)).clamp(fit, fit.max(MAX_PREVIEW_ZOOM));
+            if next != scale {
+                view.preview_zoom = (next != fit).then_some(next);
+                cx.notify();
+            }
+        }))
         .child(editor_combo_trigger("preview-zoom-select", "", theme, expanded, EditorMenu::PreviewZoom, cx)
             .size_full().min_w(px(0.)))
         .child(field)
@@ -6170,6 +6223,12 @@ fn playback_bar(
             cx.listener(|this, _, window, cx| run_editor_command(this, EditorCommand::StopPlayback, window, cx)),
         ))
         .child(editor_combo_trigger("preview-speed", speed_label(speed), palette.theme(), speed_menu_open, EditorMenu::PreviewSpeed, cx)
+            .on_scroll_wheel(crate::wheel::control(cx, "preview-speed-wheel", |view, delta, _, cx| {
+                let rates = playback_clock::PREVIEW_SPEEDS;
+                let index = rates.iter().position(|&(rate, _)| rate == view.preview_speed).unwrap_or(0);
+                let next = rates[index.saturating_add_signed(delta as isize).clamp(0, rates.len() - 1)].0;
+                set_preview_speed(view, next, cx);
+            }))
             .w(px(52.)).min_w(px(0.)).h(px(20.)).text_size(px(10.))
             .when(speed != 100, |button| button.text_color(gpui::rgb(if palette.is_dark { 0xff7777 } else { 0xb71c1c })).font_weight(gpui::FontWeight::BOLD)))
         .child(controls::button_with_state("preview-repeat", "", palette.theme(),
@@ -6225,7 +6284,12 @@ fn playback_bar(
                 }
                 set_playhead(view, (f64::from(*fraction) * end_frame as f64).round() as u64, cx);
             }),
-        ).max_w(px(285.)))
+        ).max_w(px(285.)).on_scroll_wheel(wheel::control(cx, "preview-seek-wheel", move |view, delta, window, cx| {
+            if view.is_playing { toggle_playback(view, cx); }
+            let frame = view.project.current_frame.saturating_add_signed(i64::from(delta)).min(end_frame);
+            set_playhead(view, frame, cx);
+            reveal_playhead(view, window);
+        })))
         .child(div().w(px(5.)))
         .child(icons::button(
             Icon::StepForward,
@@ -6261,33 +6325,34 @@ fn playback_bar(
                 }
             }),
         ))
-        .child(
-            div()
-                .w(px(55.))
-                .pl(px(6.))
-                .text_size(px(9.))
+        .child(div().flex().flex_none().items_center()
+            .on_scroll_wheel(wheel::control(cx, "preview-volume-wheel", |view, delta, _, cx| {
+                let volume = i32::from(view.preview_volume).saturating_add(delta).clamp(0, 100);
+                set_preview_volume(view, volume as u8, cx);
+            }))
+            .child(div().w(px(55.)).pl(px(6.)).text_size(px(9.))
                 .text_color(if muted { palette.muted } else { palette.foreground })
-                .child(format!("{volume}.0 %")),
-        )
-        .child(controls::seek_slider("preview-volume", f32::from(volume) / 100., 0.01, palette.theme(),
-            cx.listener(|view, fraction: &f32, _, cx| {
-                let volume = (*fraction * 100.).round() as u8;
-                if view.preview_volume == volume && !view.preview_muted {
-                    return;
-                }
-                view.preview_volume = volume;
-                view.preview_muted = false;
-                // Coalesce drag updates before relaunching the audio device.
-                view.preview_volume_update = Some(cx.spawn(async move |view, cx| {
-                    Timer::after(std::time::Duration::from_millis(120)).await;
-                    let _ = view.update(cx, apply_preview_volume);
-                }));
-                cx.notify();
-            }),
-        ).flex_basis(px(62.)).flex_none())
+                .child(format!("{volume}.0 %")))
+            .child(controls::seek_slider("preview-volume", f32::from(volume) / 100., 0.01, palette.theme(),
+                cx.listener(|view, fraction: &f32, _, cx| {
+                    set_preview_volume(view, (*fraction * 100.).round() as u8, cx);
+                }),
+            ).flex_basis(px(62.)).flex_none()))
         .child(meter_ui::render(view.audio_child.as_ref().map(|p| p.meter.levels).unwrap_or_default(), palette));
     div().id("preview-toolbar").flex().flex_shrink_0().min_w_0()
         .overflow_x_scroll().overflow_y_hidden().child(bar.flex_1())
+}
+
+fn set_preview_volume(view: &mut Gallery, volume: u8, cx: &mut Context<Gallery>) {
+    if view.preview_volume == volume && !view.preview_muted { return; }
+    view.preview_volume = volume;
+    view.preview_muted = false;
+    // Coalesce slider and wheel updates before relaunching the audio device.
+    view.preview_volume_update = Some(cx.spawn(async move |view, cx| {
+        Timer::after(std::time::Duration::from_millis(120)).await;
+        let _ = view.update(cx, apply_preview_volume);
+    }));
+    cx.notify();
 }
 
 fn apply_preview_volume(view: &mut Gallery, cx: &mut Context<Gallery>) {
@@ -6499,6 +6564,15 @@ fn inspector_frame_row(
             cx.notify();
         }));
     inspector_row()
+        .on_scroll_wheel(wheel::control(cx, "inspector-frame-wheel", move |view, delta, _, cx| {
+            if view.playback_edit.is_some() || view.inspector_drag.is_some() { return; }
+            let Some((_, clip)) = selected_clip_in_project(view).filter(|(_, clip)| clip.id == clip_id) else { return };
+            let target = clip.start_frame.saturating_add_signed(i64::from(delta));
+            if commit_inspector_frame(view, clip_id, target, cx) {
+                schedule_autosave(view, cx);
+            }
+            cx.notify();
+        }))
         .child(div().w(px(INSPECTOR_LABEL_WIDTH)).flex_shrink_0().text_right().child("フレーム"))
         .child(div().w(px(12.)))
         .child(playback_editor::timing_value(view, playback_editor::Mode::TimelineStart, frame, palette, cx))
@@ -6592,6 +6666,23 @@ fn inspector_layer_row(
         .on_mouse_down(MouseButton::Left, on_mouse_down)
         .on_key_down(keyboard_move);
     inspector_row()
+        .on_scroll_wheel(wheel::control(cx, "inspector-layer-wheel", |view, delta, window, cx| {
+            if view.playback_edit.is_some() || view.inspector_drag.is_some() { return; }
+            let Some(clip_id) = view.selected_clip else { return };
+            let Some(current) = view.project.tracks.iter().position(|track| track.clips.iter().any(|clip| clip.id == clip_id)) else { return };
+            let target = (current as i64 + i64::from(delta)).clamp(0, view.project.tracks.len().saturating_sub(1) as i64) as usize;
+            if target == current { return; }
+            let track_id = view.project.tracks[target].id;
+            if view.history.execute(&mut view.project, EditCommand::MoveClipToTrack { clip_id, track_id }).is_ok() {
+                view.status = "レイヤーを変更しました";
+                view.reveal_layer(target);
+                schedule_autosave(view, cx);
+                restart_playback_from_cursor(view, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
         .child(div().w(px(INSPECTOR_LABEL_WIDTH)).flex_shrink_0().text_right().child("レイヤー"))
         .child(div().w(px(12.)))
         .child(playback_editor::timing_value(view, playback_editor::Mode::Layer, layer, palette, cx))
@@ -6671,6 +6762,21 @@ fn inspector_length_row(
         .on_mouse_down(MouseButton::Left, on_mouse_down)
         .on_key_down(keyboard_trim);
     inspector_row()
+        .on_scroll_wheel(wheel::control(cx, "inspector-length-wheel", move |view, delta, _, cx| {
+            if view.playback_edit.is_some() || view.inspector_drag.is_some() { return; }
+            let Some(clip_id) = selected_clip.filter(|id| view.selected_clip == Some(*id)) else { return };
+            let Some((track_id, duration)) = view.project.tracks.iter().find_map(|track| {
+                track.clips.iter().find(|clip| clip.id == clip_id).map(|clip| (track.id, clip.duration_frames))
+            }) else { return };
+            let duration_frames = duration.saturating_add_signed(i64::from(delta)).max(1);
+            if duration_frames != duration && commit_trim(view, EditCommand::TrimClip { track_id, clip_id, duration_frames }).is_ok() {
+                view.status = "Clip length changed";
+                restart_playback_from_cursor(view, cx);
+                schedule_autosave(view, cx);
+                schedule_preview(view, cx);
+                cx.notify();
+            }
+        }))
         .child(div().w(px(INSPECTOR_LABEL_WIDTH)).flex_shrink_0().text_right().child("長さ"))
         .child(div().w(px(12.)))
         .child(playback_editor::timing_value(view, playback_editor::Mode::Duration, length, palette, cx))
@@ -6830,12 +6936,37 @@ impl NumberTarget {
             .map_or(saved, |(_, _, value, _, _)| value)
     }
 
+    fn current_value(self, view: &Gallery, clip: &Clip, frame: u64) -> Option<f32> {
+        match self {
+            Self::Field(field) => Some(match field {
+                NumberField::FontSize => clip.text_style.as_ref().map_or_else(|| document::TextStyle::default().font_size as f32, |style| style.font_size as f32),
+                NumberField::TimerOffset => clip.timer?.initial_value as f32,
+                NumberField::TimerRate => clip.timer?.playback_rate as f32,
+                NumberField::FadeIn => clip.fade.in_seconds,
+                NumberField::FadeOut => clip.fade.out_seconds,
+                NumberField::Speed => clip.playback.percent,
+                NumberField::AudioTrack => clip.audio_track_index as f32,
+                NumberField::GroupRange => match clip.layer_item.as_ref()? { LayerItem::Group { range, .. } => *range as f32, _ => return None },
+                NumberField::EchoInterval => clip.echo.interval,
+                NumberField::EchoAttenuation => clip.echo.attenuation,
+                NumberField::TransitionHold => match clip.transition_style { TransitionStyle::ColorFade { hold, .. } => hold, _ => return None },
+            }),
+            Self::Transform(property) => view.project.value_at(clip.id, property.model_property(), frame),
+            Self::Effect(index, parameter) => effect_editor::current_value(clip.effect_stack(view.transition_effect_side).get(index)?, parameter, frame),
+            Self::Gradient(index, stop) => {
+                let ClipEffect::Standard(data) = clip.effect_stack(view.transition_effect_side).get(index)?.base() else { return None };
+                Some(crate::standard::gradient_stops(data.stops(), data.color?, data.color2?).ok()?.get(stop)?.0 * 100.)
+            }
+        }
+    }
+
     fn slider(self, view: &Gallery, clip_id: u64, id: impl Into<gpui::ElementId>, saved: f32,
         min: f32, max: f32, decimals: usize, palette: Palette, cx: &Context<Gallery>) -> impl IntoElement {
         let span = max - min;
         let ticks = 10_f32.powi(decimals as i32);
         let value = self.display_value(view, clip_id, saved);
-        controls::edit_slider(id, ((value - min) / span).clamp(0., 1.), 1. / (span * ticks),
+        let id = id.into();
+        controls::edit_slider(id.clone(), ((value - min) / span).clamp(0., 1.), 1. / (span * ticks),
             palette.theme(), cx.listener(move |view, &(fraction, commit): &(f32, bool), _, cx| {
                 let value = ((min + fraction * span) * ticks).round() / ticks;
                 let drag = view.inspector_number_drag
@@ -6844,26 +6975,61 @@ impl NumberTarget {
                 view.inspector_number_drag = (!commit).then_some((clip_id, self, value, frame, original));
                 cx.notify();
                 if !commit || value == original { return; }
-                let Some((_, clip)) = selected_clip_in_project(view).filter(|(_, clip)| clip.id == clip_id) else { return };
-                let (command, sound) = match self {
-                    Self::Field(field) => (field.command(clip, value), field.affects_sound()),
-                    Self::Gradient(index, stop) => (effect_editor::move_stop(clip, view.transition_effect_side, index, stop, value), false),
-                    Self::Effect(index, parameter) => (effect_editor::change_value(clip, view.transition_effect_side, index, parameter, value, frame),
-                        clip.effect_stack(view.transition_effect_side)[index].active().is_some_and(ClipEffect::is_audio)),
-                    Self::Transform(_) => return,
-                };
-                match command.and_then(|cmd| playback_editor::inspector_command(view, cmd)) {
-                    Ok(command) => match view.history.execute(&mut view.project, command) {
-                        Ok(()) => {
-                            if self == Self::Field(NumberField::Speed) { view.reveal_selected_layer(); }
-                            schedule_autosave(view, cx);
-                            if sound { restart_playback_from_cursor(view, cx); }
-                        }
-                        Err(error) => report_project_error(view, "数値を変更できませんでした", error),
-                    },
-                    Err(error) => view.status = error,
-                }
+                self.apply(view, clip_id, frame, value, cx);
             }))
+            .on_scroll_wheel(self.wheel(cx, id, clip_id, decimals))
+    }
+
+    fn wheel(self, cx: &Context<Gallery>, id: gpui::ElementId, clip_id: u64, decimals: usize)
+        -> impl Fn(&gpui::ScrollWheelEvent, &mut Window, &mut App) + 'static {
+        wheel::number(cx, id, move |view, multiplier, _, cx| {
+            if view.editing.is_some() || view.property_drag.is_some() || view.inspector_number_drag.is_some() { return; }
+            let Some((_, clip)) = selected_clip_in_project(view).filter(|(_, clip)| clip.id == clip_id) else { return };
+            let frame = view.project.current_frame;
+            let Some(current) = self.current_value(view, clip, frame) else { return };
+            let value = match self {
+                Self::Transform(property) => {
+                    let step = if property == Property::SuperformulaM { multiplier.signum() * multiplier.abs().max(1.) }
+                        else { multiplier * property.step().min(1.) };
+                    property.clamp(current + step)
+                }
+                _ if decimals == 0 => current + multiplier.signum() * multiplier.abs().max(1.),
+                _ => current + multiplier / 10_f32.powi(decimals as i32),
+            };
+            if value != current {
+                self.apply(view, clip_id, frame, value, cx);
+                cx.notify();
+            }
+        })
+    }
+
+    fn apply(self, view: &mut Gallery, clip_id: u64, frame: u64, value: f32, cx: &mut Context<Gallery>) -> bool {
+        let Some((_, clip)) = selected_clip_in_project(view).filter(|(_, clip)| clip.id == clip_id) else { return false };
+        let (command, sound) = match self {
+            Self::Field(field) => (field.command(clip, value), field.affects_sound()),
+            Self::Gradient(index, stop) => (effect_editor::move_stop(clip, view.transition_effect_side, index, stop, value), false),
+            Self::Effect(index, parameter) => (effect_editor::change_value(clip, view.transition_effect_side, index, parameter, value, frame),
+                clip.effect_stack(view.transition_effect_side).get(index).and_then(ClipEffect::active).is_some_and(ClipEffect::is_audio)),
+            Self::Transform(property) if property.clamp(value) != value => (Err("入力した値は設定範囲外です"), false),
+            Self::Transform(property) => (Ok(property.command(view, value, frame)), matches!(property, Property::Volume | Property::Pan | Property::Speed)),
+        };
+        let command = match command.and_then(|cmd| playback_editor::inspector_command(view, cmd)) {
+            Ok(command) => command,
+            Err(error) => {
+                view.status = error;
+                cx.notify();
+                return false;
+            }
+        };
+        if let Err(error) = view.history.execute(&mut view.project, command) {
+            report_project_error(view, "数値を変更できませんでした", error);
+            return false;
+        }
+        if self == Self::Field(NumberField::Speed) { view.reveal_selected_layer(); }
+        schedule_autosave(view, cx);
+        if sound { restart_playback_from_cursor(view, cx); }
+        view.status = "数値を変更しました";
+        true
     }
 }
 
@@ -6892,7 +7058,7 @@ struct NumberEdit {
 
 fn finish_number_edit(view: &mut Gallery, apply: bool, window: &mut Window, cx: &mut Context<Gallery>) {
     let Some(edit) = &view.editing else { return };
-    if apply && let Some((_, clip)) = selected_clip_in_project(view).filter(|(_, clip)| clip.id == edit.clip_id) {
+    if apply && view.selected_clip == Some(edit.clip_id) {
         let Some(value) = input_number(edit.input.read(cx).text()) else {
             view.status = "数値を入力してください";
             cx.notify();
@@ -6901,35 +7067,7 @@ fn finish_number_edit(view: &mut Gallery, apply: bool, window: &mut Window, cx: 
         if value != edit.original || matches!(edit.target, NumberTarget::Transform(property)
             if property.needs_group_change(view, value, edit.frame))
         {
-            let command = match edit.target {
-                NumberTarget::Field(field) => field.command(clip, value),
-                NumberTarget::Gradient(index, stop) => effect_editor::move_stop(clip, view.transition_effect_side, index, stop, value),
-                NumberTarget::Effect(index, parameter) => effect_editor::change_value(clip, view.transition_effect_side, index, parameter, value, edit.frame),
-                NumberTarget::Transform(property) if property.clamp(value) != value => Err("入力した値は設定範囲外です"),
-                NumberTarget::Transform(property) => Ok(property.command(view, value, edit.frame)),
-            };
-            let target = edit.target;
-            let sound = match target {
-                NumberTarget::Field(field) => field.affects_sound(),
-                NumberTarget::Effect(index, _) => clip.effect_stack(view.transition_effect_side)[index].active().is_some_and(ClipEffect::is_audio),
-                NumberTarget::Transform(_) | NumberTarget::Gradient(..) => false,
-            };
-            let command = match command.and_then(|cmd| playback_editor::inspector_command(view, cmd)) {
-                Ok(command) => command,
-                Err(error) => {
-                    view.status = error;
-                    cx.notify();
-                    return;
-                }
-            };
-            if let Err(error) = view.history.execute(&mut view.project, command) {
-                report_project_error(view, "数値を変更できませんでした", error);
-                return;
-            }
-            if target == NumberTarget::Field(NumberField::Speed) { view.reveal_selected_layer(); }
-            schedule_autosave(view, cx);
-            if sound { restart_playback_from_cursor(view, cx); }
-            view.status = "数値を変更しました";
+            if !edit.target.apply(view, edit.clip_id, edit.frame, value, cx) { return; }
         }
     }
     view.editing = None;
@@ -6938,9 +7076,14 @@ fn finish_number_edit(view: &mut Gallery, apply: bool, window: &mut Window, cx: 
 }
 
 fn number_input(view: &Gallery, clip_id: u64, target: NumberTarget, id: impl Into<gpui::ElementId>, value: f32,
-    label: String, palette: Palette, cx: &Context<Gallery>) -> gpui::AnyElement {
+    label: String, decimals: usize, palette: Palette, cx: &Context<Gallery>) -> gpui::AnyElement {
     if let Some(edit) = &view.editing && edit.clip_id == clip_id && edit.target == target {
+        let step = match target {
+            NumberTarget::Transform(property) => f64::from(property.step().min(1.)),
+            _ => 10f64.powi(-(decimals as i32)),
+        };
         return div().w(px(67.)).flex_shrink_0().child(edit.input.clone())
+            .on_scroll_wheel(wheel::field(cx, &edit.input, f64::from(f32::MIN), f64::from(f32::MAX), step))
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|view, _, window, cx| {
                 if view.editing.as_ref().is_some_and(|edit| edit.input.read(cx).context_menu_open()) { return; }
@@ -6951,7 +7094,9 @@ fn number_input(view: &Gallery, clip_id: u64, target: NumberTarget, id: impl Int
     let open: Rc<ButtonAction> = Rc::new(cx.listener(move |view, _, window, cx| {
         begin_number_edit(view, clip_id, target, value, window, cx);
     }));
-    controls::button(id, label, palette.theme())
+    let id = id.into();
+    controls::button(id.clone(), label, palette.theme())
+        .on_scroll_wheel(target.wheel(cx, id, clip_id, decimals))
         .w(px(67.)).min_w_0().h(px(22.)).px(px(2.)).text_size(px(11.))
         .focusable().tab_stop(true)
         .on_click(button_click_handler(open.clone())).on_key_down(button_key_handler(open))
@@ -7072,7 +7217,7 @@ impl NumberField {
             .child(div().w(px(12.)))
             .child(number_input(view, clip_id, NumberTarget::Field(self), id, value,
                 if self == Self::AudioTrack && value == 0. { "0（自動）".into() }
-                else { format!("{value:.decimals$}{unit}") }, palette, cx))
+                else { format!("{value:.decimals$}{unit}") }, decimals, palette, cx))
             .child(div().w(px(6.)))
             .child(target.slider(view, clip_id, (id, clip_id as usize), saved, min, max, decimals, palette, cx))
     }
@@ -7219,7 +7364,7 @@ fn transform_controls(
         .child(div().w(px(INSPECTOR_LABEL_WIDTH)).flex_shrink_0().text_right().child(name))
         .child(div().w(px(12.)))
         .child(number_input(view, clip_id, NumberTarget::Transform(property), name, value,
-            if property == Property::SuperformulaM { format!("{value:.0}") } else { format!("{value:.1} {unit}") }, palette, cx))
+            if property == Property::SuperformulaM { format!("{value:.0}") } else { format!("{value:.1} {unit}") }, 1, palette, cx))
         .child(slider(name, clip_id, position, minimum, maximum, property, palette, cx))
 }
 
@@ -7309,6 +7454,7 @@ fn slider(
             }
             cx.notify();
         }))
+        .on_scroll_wheel(NumberTarget::Transform(property).wheel(cx, (id, clip_id).into(), clip_id, 1))
 }
 
 struct DragPreview;
@@ -7388,7 +7534,7 @@ fn timeline_toolbar(
     view: &Gallery,
     palette: Palette,
     width: f32,
-    end: f32,
+    end: u64,
     cx: &mut Context<Gallery>,
 ) -> impl IntoElement {
     let (timeline_snap, timeline_zoom) = (view.timeline_snap, view.timeline_zoom);
@@ -7412,16 +7558,15 @@ fn timeline_toolbar(
     let next_frame = cx.listener(|this, _, _, cx| {
         set_playhead(this, this.project.current_frame.saturating_add(1), cx);
     });
-    let pan_left = cx.listener(|this, _, _, cx| {
-        this.timeline_origin_frame = this.timeline_origin_frame.saturating_sub(300);
+    let pan = |direction: f64| cx.listener(move |view, _, _, cx| {
+        let shift = direction * 0.8 * f64::from(width) / f64::from(view.timeline_zoom);
+        view.set_timeline_start(timeline_offset(view.timeline_start(), shift, width, end, view.timeline_zoom));
         cx.notify();
     });
-    let pan_right = cx.listener(move |this, _, _, cx| {
-        this.timeline_origin_frame = timeline_offset(this.timeline_origin_frame, 300., width, end, this.timeline_zoom);
-        cx.notify();
-    });
+    let pan_left = pan(-1.);
+    let pan_right = pan(1.);
     let zoom_changed = cx.listener(move |this, position: &f32, _, cx| {
-        zoom_timeline(this, timeline_zoom_from_position(*position), width / 2., width, end);
+        zoom_timeline(this, timeline_zoom_from_position(*position), None, width, end);
         cx.notify();
     });
     let zoom_slider_position = timeline_zoom_position(timeline_zoom);
@@ -7435,19 +7580,28 @@ fn timeline_toolbar(
                 .flex()
                 .items_center()
                 .gap(px(2.))
+                .flex_none()
+                .on_scroll_wheel(wheel::number(cx, "timeline-zoom", move |view, steps, _, cx| {
+                    zoom_timeline(view, view.timeline_zoom * 1.125_f32.powf(steps), None, width, end);
+                    cx.notify();
+                }))
                 .child(Icon::Zoom.view(palette.foreground))
+                .child(file_button(format!("{}%", zoom_label(timeline_zoom * 100.)), "timeline-zoom-reset", palette,
+                    cx.listener(move |view, _, _, cx| {
+                        zoom_timeline(view, 1., None, width, end);
+                        cx.notify();
+                    })).w(px(58.)).text_size(px(10.)))
                 .child(
-                    div()
-                        .w(px(41.))
-                        .pl(px(5.))
-                        .text_size(px(10.))
-                        .text_color(palette.foreground)
-                        .child(format!("{:.1}", timeline_zoom * 100.0)),
+                    controls::seek_slider("timeline-zoom-track", zoom_slider_position, 0.0064, palette.theme(), zoom_changed)
+                        .flex_basis(px(60.)).flex_none(),
                 )
-                .child(
-                    controls::seek_slider("timeline-zoom-track", zoom_slider_position, 0.025, palette.theme(), zoom_changed)
-                        .flex_basis(px(57.)).flex_none(),
-                ),
+                .children([("全体", false), ("選択", true)].map(|(label, selection)| {
+                    file_button(label, ("timeline-fit", selection as usize), palette,
+                        cx.listener(move |view, _, _, cx| {
+                            fit_timeline(view, selection, width, end);
+                            cx.notify();
+                        })).min_w_0().w(px(32.)).px_0().text_size(px(11.))
+                })),
         )
         .child(div().w(px(6.)))
         .child(tool_button(Icon::AddVoice, "ボイスを追加", "add-voice", palette, true,
@@ -7525,10 +7679,14 @@ fn timeline_toolbar(
                 view.timeline_snap = !view.timeline_snap;
                 save_workspace(view);
                 cx.notify();
-            })))
+            })).min_w_0().px(px(3.)))
         .child(file_button(format!("距離 {:.0}px", view.snap_distance), "timeline-snap-distance", palette,
             cx.listener(|view, event: &gpui::ClickEvent, _, cx| {
                 view.snap_distance = adjust_snap_distance(view.snap_distance, event.modifiers().shift);
+                save_workspace(view);
+                cx.notify();
+            })).min_w_0().px(px(3.)).on_scroll_wheel(wheel::control(cx, "snap-distance", |view, steps, _, cx| {
+                view.snap_distance = (view.snap_distance + steps as f32).clamp(1., 4096.);
                 save_workspace(view);
                 cx.notify();
             })))
@@ -7539,6 +7697,10 @@ fn timeline_toolbar(
                 } else {
                     view.layer_distance.saturating_add(1)
                 };
+                save_workspace(view);
+                cx.notify();
+            })).min_w_0().px(px(3.)).on_scroll_wheel(wheel::control(cx, "snap-layers", |view, steps, _, cx| {
+                view.layer_distance = view.layer_distance.saturating_add_signed(steps);
                 save_workspace(view);
                 cx.notify();
             })))
@@ -7560,6 +7722,7 @@ fn timeline_ruler(
     zoom: f32,
     origin_frame: u64,
     timeline_window_x: f32,
+    inset: f32,
     frame_rate_num: u32,
     frame_rate_den: u32,
     marks: &[(u64, f32, u64)],
@@ -7598,7 +7761,7 @@ fn timeline_ruler(
         .border_color(palette.border)
         .children(marks)
         .children(playhead_frame.checked_sub(origin_frame).map(|offset|
-            div().absolute().left(px(offset as f32 * zoom)).bottom_0()
+            div().absolute().left(px(offset as f32 * zoom - inset)).bottom_0()
                 .h(px(14.)).w(px(1.)).bg(rgb(0xe94b4b))
         ))
         .on_mouse_down(MouseButton::Left, seek)
@@ -7632,53 +7795,108 @@ fn ruler_keeps_ticks_on_absolute_frames_at_different_zoom_and_rates() {
     assert_eq!(ruler_marks(30_000, 1001, 1.0, 0, 125.).last(), Some((120, 120., 8)));
 }
 
-fn zoom_timeline(view: &mut Gallery, scale: f32, cursor: f32, width: f32, end: f32) {
+fn zoom_label(value: f32) -> String {
+    let precision = if value < 0.01 { 5 } else if value < 1. { 3 } else if value < 100. { 2 } else { 1 };
+    let mut label = format!("{value:.precision$}");
+    label.truncate(label.trim_end_matches('0').trim_end_matches('.').len());
+    label
+}
+
+fn timeline_scrollbar(width: f32, end: u64, scale: f32) -> (f64, f32) {
+    let visible = f64::from(width) / f64::from(scale);
+    let max_origin = (end as f64 - visible).max(0.);
+    let thumb = width * (visible / (visible + max_origin)) as f32;
+    (max_origin, thumb.max(24.).min(width))
+}
+
+fn timeline_offset(origin: f64, shift: f64, width: f32, end: u64, scale: f32) -> f64 {
+    (origin + shift).clamp(0., timeline_scrollbar(width, end, scale).0)
+}
+
+fn fit_range(start: u64, stop: u64, width: f32, end: u64) -> (f32, f64) {
+    let span = stop.saturating_sub(start).max(1) as f64;
+    let scale = (((width - 2.).max(1.) as f64 / span) as f32).clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
+    let origin = timeline_offset(start as f64, (span - f64::from(width) / f64::from(scale)) * 0.5, width, end, scale);
+    (scale, origin)
+}
+
+fn fit_timeline(view: &mut Gallery, selection: bool, width: f32, end: u64) {
+    let (start, stop) = if selection {
+        let ids = clip_selection::selected(view);
+        let Some(range) = view.project.tracks.iter().flat_map(|t| &t.clips)
+            .filter(|clip| ids.contains(&clip.id))
+            .map(|clip| (clip.start_frame, clip.start_frame.saturating_add(clip.duration_frames)))
+            .reduce(|(a, b), (c, d)| (a.min(c), b.max(d))) else {
+                view.status = "表示するアイテムを選択してください";
+                return;
+            };
+        range
+    } else { (0, end) };
+    let (scale, origin) = if end == 0 { (1., 0.) } else { fit_range(start, stop, width, end) };
+    view.timeline_zoom = scale;
+    view.set_timeline_start(origin);
+    view.status = if selection { "選択範囲を表示しました" } else { "タイムライン全体を表示しました" };
+}
+
+fn zoom_timeline(view: &mut Gallery, scale: f32, cursor: Option<f32>, width: f32, end: u64) {
     let scale = scale.clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
-    let origin = view.timeline_origin_frame;
-    let old = view.timeline_zoom.clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
-    let playhead_x = (i128::from(view.project.current_frame) - i128::from(origin)) as f32 * old;
-    let anchor = if (0.0..=width).contains(&playhead_x) { playhead_x } else { cursor };
-    view.timeline_origin_frame = timeline_offset(origin, anchor / old - anchor / scale, width, end, scale);
+    let old = f64::from(view.timeline_zoom);
+    let origin = view.timeline_start();
+    let anchor = cursor.map(f64::from).unwrap_or_else(|| {
+        let playhead = (view.project.current_frame as f64 - origin) * old;
+        if (0.0..=f64::from(width)).contains(&playhead) { playhead } else { f64::from(width) / 2. }
+    });
+    view.set_timeline_start(timeline_offset(origin, anchor / old - anchor / f64::from(scale), width, end, scale));
     view.timeline_zoom = scale;
     view.status = "タイムラインの倍率を変更しました";
 }
 
-fn timeline_offset(origin: u64, shift: f32, width: f32, end: f32, scale: f32) -> u64 {
-    let scale = scale.clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
-    origin.saturating_add_signed(shift.round() as i64).min((end - width / scale).ceil() as u64)
+fn timeline_pan(event: &gpui::ScrollWheelEvent, header: bool, height: f32) -> gpui::Point<f32> {
+    if let Some(delta) = wheel::pixels(event.delta) {
+        let (x, y) = (f32::from(delta.x), f32::from(delta.y));
+        return if event.shift && x == 0. { gpui::point(y, 0.) } else { gpui::point(x, y) };
+    }
+    if header || event.alt {
+        gpui::point(0., wheel::zoom(event) * height)
+    } else {
+        gpui::point(wheel::zoom(event) * 120., 0.)
+    }
 }
 
-fn timeline_wheel(view: gpui::WeakEntity<Gallery>, width: f32, end: f32) -> impl IntoElement {
+fn timeline_wheel(view: gpui::WeakEntity<Gallery>, width: f32, end: u64) -> impl IntoElement {
     gpui::canvas(
         |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
             window.on_mouse_event(move |event: &gpui::ScrollWheelEvent, phase, window, cx| {
                 if phase != gpui::DispatchPhase::Capture || !hitbox.should_handle_scroll(window) { return; }
                 let x = f32::from(event.position.x - hitbox.bounds.left()) - TIMELINE_WINDOW_X;
-                let delta = match event.delta {
-                    gpui::ScrollDelta::Lines(d) => {
-                        let lines = if d.y != 0. { d.y } else { d.x };
-                        if lines == 0. { return; }
-                        lines.signum() * 120.
-                    }
-                    gpui::ScrollDelta::Pixels(d) => f32::from(if d.y != px(0.) { d.y } else { d.x }),
-                };
-                if delta == 0. { return; }
                 let _ = view.update(cx, |view, cx| {
-                    if view.clip_drag.is_some() || view.open_menu.is_some() { return; }
-                    if x < 0. && event.modifiers.control {
-                        run_editor_command(view, EditorCommand::ResizeLayer { taller: delta > 0. }, window, cx);
-                    } else if x < 0. || event.modifiers.alt {
-                        run_editor_command(view, EditorCommand::ScrollLayer { down: delta < 0. }, window, cx);
-                    } else if event.modifiers.control {
-                        let scale = (view.timeline_zoom * (1. + delta.clamp(-120., 120.) / 960.))
-                            .clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
-                        zoom_timeline(view, scale, x.min(width), width, end);
-                    } else {
-                        let scale = view.timeline_zoom;
-                        view.timeline_origin_frame = timeline_offset(view.timeline_origin_frame, -delta / scale, width, end, scale);
-                    }
+                    if view.clip_drag.is_some() || view.open_menu.is_some() || popup::has_modal(view) { return; }
                     cx.stop_propagation();
+                    if wheel::modified(event) && x < 0. {
+                        let Some(steps) = view.wheel_steps.take(event, &"layer-height".into(), window.window_handle().window_id()) else { return };
+                        let height = (view.layer_height + steps as f32).clamp(14., MAX_LAYER_HEIGHT);
+                        if height == view.layer_height { return; }
+                        set_layer_height(view, height);
+                        save_workspace(view);
+                    } else if wheel::modified(event) {
+                        let ticks = wheel::zoom(event);
+                        if ticks == 0. { return; }
+                        let scale = view.timeline_zoom * 1.125_f32.powf(ticks);
+                        zoom_timeline(view, scale, Some(x.min(width)), width, end);
+                    } else {
+                        let delta = timeline_pan(event, x < 0., view.layer_height);
+                        if delta.x != 0. {
+                            let shift = -f64::from(delta.x) / f64::from(view.timeline_zoom);
+                            view.set_timeline_start(timeline_offset(view.timeline_start(), shift, width, end, view.timeline_zoom));
+                        }
+                        if delta.y != 0. {
+                            let scroll = view.timeline_scroll_handle();
+                            let offset = scroll.offset();
+                            let y = (offset.y + px(delta.y)).clamp(-scroll.max_offset().height, px(0.));
+                            scroll.set_offset(gpui::point(offset.x, y));
+                        }
+                    }
                     cx.notify();
                 });
             });
@@ -7687,12 +7905,45 @@ fn timeline_wheel(view: gpui::WeakEntity<Gallery>, width: f32, end: f32) -> impl
 }
 
 #[test]
+fn timeline_pan_preserves_trackpad_axes_and_mouse_layer_steps() {
+    let mut event = gpui::ScrollWheelEvent {
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(-0.25), px(1.5))), ..Default::default()
+    };
+    assert_eq!(timeline_pan(&event, false, 32.), gpui::point(-0.25, 1.5));
+    assert_eq!(timeline_pan(&event, true, 32.), gpui::point(-0.25, 1.5));
+    event.delta = gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-2.)));
+    event.modifiers.shift = true;
+    assert_eq!(timeline_pan(&event, false, 32.), gpui::point(-2., 0.));
+    event.modifiers.shift = false;
+    event.delta = gpui::ScrollDelta::Lines(gpui::point(0., if cfg!(target_os = "macos") { -1. } else { -3. }));
+    assert_eq!(timeline_pan(&event, false, 32.), gpui::point(-120., 0.));
+    assert_eq!(timeline_pan(&event, true, 32.), gpui::point(0., -32.));
+    event.modifiers.alt = true;
+    assert_eq!(timeline_pan(&event, false, 24.), gpui::point(0., -24.));
+}
+
+#[test]
 fn timeline_offset_preserves_zoom_anchor_and_stops_at_both_ends() {
-    assert_eq!(timeline_offset(100, 200. / 2. - 200. / 4., 600., 900., 4.), 150);
-    assert_eq!(timeline_offset(150, -50., 600., 900., 2.), 100);
-    assert_eq!(timeline_offset(30, -120., 600., 900., 1.), 0);
-    assert_eq!(timeline_offset(290, 120., 600., 900., 1.), 300);
-    assert_eq!(timeline_offset(290, 120., 600., 900., 0.5), 0);
+    assert_eq!(timeline_offset(100., 200. / 2. - 200. / 4., 600., 900, 4.), 150.);
+    assert_eq!(timeline_offset(150., -50., 600., 900, 2.), 100.);
+    assert_eq!(timeline_offset(30., -120., 600., 900, 1.), 0.);
+    assert_eq!(timeline_offset(290., 120., 600., 900, 1.), 300.);
+    assert_eq!(timeline_offset(290., 120., 600., 900, 0.5), 0.);
+    assert_eq!(timeline_offset(100., 0.25 / 1024., 600., 900, 1024.), 100. + 0.25 / 1024.);
+}
+
+#[test]
+fn timeline_fit_spans_long_projects_and_one_frame_selections() {
+    let (scale, origin) = fit_range(0, 30_000_000, 800., 30_000_000);
+    assert_eq!(origin, 0.);
+    assert!((scale * 30_000_000. - 798.).abs() < 0.001);
+    assert_eq!(timeline_scrollbar(800., 30_000_000, scale), (0., 800.));
+    let (scale, origin) = fit_range(757, 758, 2048., 1000);
+    assert_eq!(scale, MAX_TIMELINE_ZOOM);
+    assert_eq!(origin, 756.5);
+    assert_eq!(zoom_label(MIN_TIMELINE_ZOOM * 100.), "0.001");
+    assert_eq!(zoom_label(100.), "100");
+    assert!(ruler_marks(60, 1, MIN_TIMELINE_ZOOM, 0, 1920.).count() < 220);
 }
 
 fn timeline_zoom_from_position(position: f32) -> f32 {
@@ -7739,7 +7990,10 @@ fn toggle_playback(gallery: &mut Gallery, cx: &mut Context<Gallery>) {
 
 fn finish_preview_playback(view: &mut Gallery, stopped_at: u64, cx: &mut Context<Gallery>) {
     view.project.current_frame = if view.repeat_preview { view.playback_start_frame } else { stopped_at };
-    view.timeline_origin_frame = view.timeline_origin_frame.min(view.project.current_frame);
+    if view.timeline_origin_frame >= view.project.current_frame {
+        view.timeline_origin_frame = view.project.current_frame;
+        view.timeline_fraction = 0.;
+    }
     toggle_playback(view, cx);
 }
 
@@ -8182,7 +8436,8 @@ fn timeline_track(
     cx: &mut Context<Gallery>,
 ) -> impl IntoElement + use<> {
     let project = &view.project;
-    let viewport_end = origin_frame.saturating_add((viewport_width / pixels_per_frame).ceil() as u64);
+    let inset = view.timeline_inset();
+    let viewport_end = origin_frame.saturating_add(((viewport_width + inset) / pixels_per_frame).ceil() as u64);
     let origin = origin_frame;
     let scale = pixels_per_frame;
     let track_id = track.id;
@@ -8375,8 +8630,8 @@ fn timeline_track(
                         }
                         _ => (clip.start_frame, original_end),
                     };
-                    if draw_end <= origin_frame { return None; }
-                    let left = (i128::from(draw_start) - i128::from(origin_frame)) as f32 * pixels_per_frame;
+                    if draw_end <= origin_frame || draw_start >= viewport_end { return None; }
+                    let left = (i128::from(draw_start) - i128::from(origin_frame)) as f32 * pixels_per_frame - inset;
                     let clip_id = clip.id;
                     let original_frame = clip.start_frame;
                     let original_duration = clip.duration_frames;
@@ -8447,7 +8702,7 @@ fn timeline_track(
                         .left(px(left))
                         .top_0()
                         .h(px(clip_height))
-                        .w(px(clip_width)).overflow_hidden()
+                        .w(px(clip_width.max(1.))).overflow_hidden()
                         .bg(background)
                         .when(clip.hidden, |this| this.opacity(0.45))
                         .when(is_selected && clip_width < 4., |this| this.bg(rgb(0xdddddd)))
@@ -8607,11 +8862,11 @@ fn timeline_track(
                         ))
                 }))
                 .children(playhead_frame.checked_sub(origin_frame).map(|offset|
-                    div().absolute().left(px(offset as f32 * pixels_per_frame)).top_0()
+                    div().absolute().left(px(offset as f32 * pixels_per_frame - inset)).top_0()
                         .h_full().w(px(1.)).bg(rgb(0xe94b4b))
                 ))
                 .children(drag.and_then(|drag| drag.snap_line).filter(|&frame| frame >= origin_frame).map(|frame| {
-                    div().absolute().left(px((frame - origin_frame) as f32 * pixels_per_frame))
+                    div().absolute().left(px((frame - origin_frame) as f32 * pixels_per_frame - inset))
                         .top_0().h_full().w(px(2.)).bg(rgb(0x26a86d))
                 })),
         )
@@ -8707,6 +8962,15 @@ fn seek_field(view: &Gallery, clock: bool, palette: Palette, cx: &Context<Galler
         cx.notify();
     }));
     field.child(label).cursor_text().focusable().tab_stop(true)
+        .on_scroll_wheel(wheel::control(cx, if clock { "seek-time" } else { "seek-frame" }, move |view, steps, window, cx| {
+            if view.is_playing || view.seek_input.is_some() { return; }
+            let unit = if clock {
+                (f64::from(view.project.frame_rate_num) / f64::from(view.project.frame_rate_den)).round().max(1.) as i64
+            } else { 1 };
+            let frame = view.project.current_frame.saturating_add_signed(i64::from(steps).saturating_mul(unit));
+            set_playhead(view, frame.min(i32::MAX as u64), cx);
+            reveal_playhead(view, window);
+        }))
         .hover(|s| s.bg(palette.hover)).focus(|s| s.bg(palette.hover))
         .on_click(button_click_handler(edit.clone())).on_key_down(button_key_handler(edit))
 }
@@ -8990,8 +9254,8 @@ fn retimed_zoom(zoom: f32, old_rate: [u32; 2], new_rate: [u32; 2]) -> f32 {
 #[test]
 fn retimed_zoom_preserves_frame_width_and_stays_in_safe_range() {
     assert!((retimed_zoom(2., [30, 1], [60, 1]) - 1.).abs() < f32::EPSILON);
-    assert_eq!(retimed_zoom(8., [60, 1], [1, 1]), MAX_TIMELINE_ZOOM);
-    assert_eq!(retimed_zoom(0.2, [1, 1], [60, 1]), MIN_TIMELINE_ZOOM);
+    assert_eq!(retimed_zoom(MAX_TIMELINE_ZOOM, [60, 1], [1, 1]), MAX_TIMELINE_ZOOM);
+    assert_eq!(retimed_zoom(MIN_TIMELINE_ZOOM, [1, 1], [60, 1]), MIN_TIMELINE_ZOOM);
 }
 
 fn retime_timeline_cursor(view: &mut Gallery, old_rate: [u32; 2]) {
@@ -9001,6 +9265,7 @@ fn retime_timeline_cursor(view: &mut Gallery, old_rate: [u32; 2]) {
         let retime = |frame| document::convert_timeline_frame(frame, old_rate, new_rate).unwrap_or(end).min(end);
         view.project.current_frame = retime(view.project.current_frame);
         view.timeline_origin_frame = retime(view.timeline_origin_frame);
+        view.timeline_fraction = 0.;
         view.timeline_zoom = retimed_zoom(view.timeline_zoom, old_rate, new_rate);
     }
 }
@@ -9072,11 +9337,18 @@ fn kill_audio_child(gallery: &mut Gallery) {
     gallery.audio_child = None;
 }
 
-fn replace_preview_image(gallery: &mut Gallery, image: Option<std::sync::Arc<gpui::RenderImage>>) {
-    let old = std::mem::replace(&mut gallery.preview_image, image);
-    // Only the first image could have been painted since the last render.
-    if gallery.retired_preview_image.is_none() {
-        gallery.retired_preview_image = old;
+// A cached frame can return before the next presentation (A → B → A).
+// Only retire frames actually painted in this window, never another window's atlas.
+fn track_preview_texture(window: &mut Window, cx: &mut App, image: Option<&std::sync::Arc<gpui::RenderImage>>) {
+    let painted = window.use_keyed_state("preview-texture", cx, |_, _| None::<std::sync::Arc<gpui::RenderImage>>);
+    if painted.read(cx).as_ref().map(std::sync::Arc::as_ptr) == image.map(std::sync::Arc::as_ptr) { return; }
+    let old = painted.update(cx, |last, _| std::mem::replace(last, image.cloned()));
+    if let Some(old) = old {
+        window.on_next_frame(move |window, cx| {
+            if painted.read(cx).as_ref().is_none_or(|current| !std::sync::Arc::ptr_eq(current, &old)) {
+                let _ = window.drop_image(old);
+            }
+        });
     }
 }
 
@@ -9084,7 +9356,7 @@ fn reset_scene_local_state(gallery: &mut Gallery) {
     preview_queue::invalidate_cache();
     gallery.media_bin = None;
     gallery.project.prepare_editor_layers();
-    replace_preview_image(gallery, None);
+    gallery.preview_image = None;
     gallery.preview_pan = gpui::Point::default();
     gallery.preview_pan_drag = None;
     gallery.active_layer = None;
@@ -9094,6 +9366,7 @@ fn reset_scene_local_state(gallery: &mut Gallery) {
     gallery.waveform_hover = None;
     gallery.reveal_cursor = true;
     gallery.timeline_origin_frame = 0;
+    gallery.timeline_fraction = 0.;
     gallery.timeline_scroll_handle().set_offset(gpui::point(px(0.), px(0.)));
     gallery.is_playing = false;
     gallery.playback_generation = gallery.playback_generation.wrapping_add(1);
@@ -9453,6 +9726,8 @@ fn main() {
                 file_menu_section: None,
                 native_menus: Default::default(),
                 help_page: None,
+                setup_report: None,
+                setup_running: false,
                 expression_edit: None,
                 project_io_error: None,
                 shortcuts: shortcuts::Shortcuts::load(),
@@ -9519,6 +9794,8 @@ fn main() {
                 reveal_cursor: true,
                 timeline_zoom: 1.0,
                 timeline_origin_frame: 0,
+                timeline_fraction: 0.,
+                wheel_steps: Default::default(),
                 timeline_scroll: Default::default(),
                 is_playing: false,
                 playback_generation: 0,
@@ -9529,7 +9806,6 @@ fn main() {
                 property_drag: None,
                 inspector_drag: None,
                 preview_image: None,
-                retired_preview_image: None,
                 preview_zoom: None,
                 preview_zoom_input: None,
                 seek_input: None,
@@ -9611,6 +9887,8 @@ fn main() {
             }
             if startup_is_ymmp {
                 view.update(cx, schedule_autosave);
+            } else if !live && view.read(cx).project_path.is_none() && view.read(cx).recoveries.is_empty() && setup::first_run() {
+                view.update(cx, |view, cx| setup::open(view, window, cx));
             }
             if live {
                 view.update(cx, |view, cx| cli::mcp::attach(view, window, cx));

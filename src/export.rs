@@ -4,6 +4,7 @@ mod retime;
 mod typewriter;
 mod divided;
 mod stills;
+pub(crate) use stills::caption_span;
 mod matte;
 mod windows;
 mod profile;
@@ -685,7 +686,7 @@ fn export_graph(
         // drawtext accepts a size expression, but borderw and line_spacing are fixed integers.
         // Animate the completed ink plane when decorations must grow with the glyphs.
         let animate_ink = !clip.scale_keyframes.is_empty() && (styled.is_some() || render_style.is_some_and(|s|
-            s.outline_width != 0 || s.line_spacing != 0 || s.shadow.is_some() || s.underline || s.strikethrough));
+            s.outline_width != 0 || s.line_spacing != 0 || s.shadow.is_some() || s.has_paint_layers() || s.underline || s.strikethrough));
         let animate_ink = animate_ink || bounded;
         let ink_scale = if bounded { 1.0 } else if animate_ink { projection } else { clip.scale / 100.0 * projection };
         let scale_percent = value_expression(clip, TransformProperty::Scale, project, "t");
@@ -698,7 +699,7 @@ fn export_graph(
         let separate_plane = static_ink || styled.is_some() || animate_ink || rotate || clip.flip_horizontal || !effects.is_empty()
             || clip.effects.iter().filter_map(ClipEffect::active).any(|e| matches!(e, ClipEffect::AnimatedOpacity { .. }))
             || clip.text_style.as_ref().is_some_and(|s| s.italic || s.bold || s.underline || s.strikethrough
-                || s.fill_alpha != u8::MAX || s.shadow.is_some() || sharp_outline(s))
+                || s.fill_alpha != u8::MAX || s.shadow.is_some() || s.has_paint_layers() || sharp_outline(s))
             || (preserve_alpha && clip.fade != Default::default())
             || !clip.blend.is_normal() || last_clipped.is_some_and(|last| index <= last);
         let time = if separate_plane { "T" } else { "t" };
@@ -710,7 +711,8 @@ fn export_graph(
         );
         let mut visible = visual_enable(clip, &scale_percent, origin, sparse_clock);
         let timer_caption = timer.map_or(clip.name.as_str(), |timer| timer.format.label());
-        let ink_filter = if parsed.is_some() { String::new() } else { caption_filters(clip, clip.text_style.as_ref(), &font_size, &visible, ink_scale, timer_caption) };
+        let ink_filter = caption_filters(clip, render_style, parsed.is_some(), &font_size, &visible,
+            ink_scale, timer_caption, project, assets_dir)?;
         let rotation = value_expression(clip, TransformProperty::Rotation, project, "t");
         let next_label = format!("text{index}");
         let default_font_size = format!("'{font_size}'");
@@ -1132,7 +1134,11 @@ pub(crate) fn render_preview_frame_mode(
     output: &Path,
     options: StillOptions,
 ) -> Result<(), String> {
-    render_preview_frame_mode_inner(project, frame, output, options, true)
+    render_preview_frame_mode_inner(project, frame, Some(output), options, true).map(drop)
+}
+
+pub(super) fn preview_bgra(project: &Project, frame: u64, playing: bool) -> Result<(u32, u32, Vec<u8>), String> {
+    render_preview_frame_mode_inner(project, frame, None, StillOptions::preview(playing), true)
 }
 
 pub(super) fn render_transition_preview_frame_mode(
@@ -1141,7 +1147,7 @@ pub(super) fn render_transition_preview_frame_mode(
     output: &Path,
     options: StillOptions,
 ) -> Result<(), String> {
-    render_preview_frame_mode_inner(project, frame, output, options, false)
+    render_preview_frame_mode_inner(project, frame, Some(output), options, false).map(drop)
 }
 
 fn animated_image_source(input: usize, clip: &Clip, project: &Project, frame: Option<u64>) -> String {
@@ -1155,10 +1161,10 @@ fn animated_image_source(input: usize, clip: &Clip, project: &Project, frame: Op
 fn render_preview_frame_mode_inner(
     project: &Project,
     frame: u64,
-    output: &Path,
+    output: Option<&Path>,
     StillOptions { full_size, preserve_alpha, usage }: StillOptions,
     validate_project: bool,
-) -> Result<(), String> {
+) -> Result<(u32, u32, Vec<u8>), String> {
     if validate_project { project.validate()?; }
     let resolved = crate::portrait_timeline::resolve(project)?;
     let project = resolved.as_ref();
@@ -1170,7 +1176,10 @@ fn render_preview_frame_mode_inner(
         (((f64::from(project.width) * scale).round() as u32).max(2) & !1,
          ((f64::from(project.height) * scale).round() as u32).max(2) & !1)
     };
-    let assets_path = temporary_assets_path(output);
+    let assets_path = output.map_or_else(
+        || temporary_assets_path(&std::env::temp_dir().join("preview")),
+        temporary_assets_path,
+    );
     fs::create_dir_all(&assets_path)
         .map_err(|error| format!("Could not create preview assets folder: {error}"))?;
     let _temporary_assets = TemporaryAssets(assets_path);
@@ -1488,9 +1497,8 @@ fn render_preview_frame_mode_inner(
             || (48.0 * scale).round().max(1.0).to_string(),
             |style| (f32::from(style.font_size) * scale).round().max(1.0).to_string(),
         );
-        let ink_filter = if parsed.is_some() { String::new() } else {
-            caption_filters(clip, render_style, &font_size, if scale == 0. { "0" } else { "1" }, scale, &clip.name)
-        };
+        let ink_filter = caption_filters(clip, render_style, parsed.is_some(), &font_size,
+            if scale == 0. { "0" } else { "1" }, scale, &clip.name, project, &assets_dir)?;
 
         let isolated = !clip.blend.is_normal() || last_clipped.is_some_and(|last| index <= last);
         if clip.text_style.as_ref().is_some_and(|style| style.split_by_character)
@@ -1572,20 +1580,24 @@ fn render_preview_frame_mode_inner(
         video_label = "flattened".into();
     }
     attach_video_graph(&mut command, filters, &assets_dir, &video_label)?;
-    command.args(["-frames:v", "1", "-update", "1"]);
-    if !full_size && output.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
-        command.args(["-compression_level", "1"]);
+    command.args(["-frames:v", "1"]);
+    if let Some(path) = output {
+        command.args(["-update", "1"]);
+        if !full_size && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
+            command.args(["-compression_level", "1"]);
+        }
+        command.arg(path);
+    } else {
+        // GPUI consumes packed BGRA. Don't round-trip a PNG through disk on every tick.
+        command.args(["-threads", "1", "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"]);
     }
-    let result = command
-        .arg(output)
-        .output()
-        .map_err(|error| format!("Could not start FFmpeg preview: {error}"))?;
+    let result = command.output().map_err(|error| format!("Could not start FFmpeg preview: {error}"))?;
     if !result.status.success() {
-        let _ = fs::remove_file(output);
+        if let Some(path) = output { let _ = fs::remove_file(path); }
         let detail = String::from_utf8_lossy(&result.stderr);
         return Err(format!("FFmpeg preview failed: {}", detail.trim()));
     }
-    Ok(())
+    Ok((width, height, result.stdout))
 }
 
 // The anchor sits at the centre of the transparent plane until overlay. Reserve
@@ -3625,12 +3637,25 @@ fn caption_ink_filter(style: Option<&TextStyle>, resolution_scale: f32) -> Strin
     format!("{expand},geq=r='{}':g='{}':b='{}':a='{alpha}':interpolation=nearest{slant}",
         channel(16), channel(8), channel(0))
 }
-fn caption_filters(clip: &Clip, style: Option<&crate::document::TextStyle>, font: &str, visible: &str, scale: f32, text: &str) -> String {
-    if !clip.decorations.is_empty() { return String::new(); }
-    let mut ink = caption_ink_filter(style, scale);
-    // Static captions use the font's line metrics in libass. Timers still use dynamic drawtext.
-    if clip.timer.is_some() { ink.push_str(&caption_decoration_filter(clip, font, visible, text)); }
-    ink
+fn caption_filters(clip: &Clip, style: Option<&TextStyle>, tagged: bool, font: &str, visible: &str,
+    scale: f32, text: &str, project: &Project, assets: &Path,
+) -> Result<String, String> {
+    let mut ink = String::new();
+    if !tagged && clip.decorations.is_empty() {
+        ink = caption_ink_filter(style, scale);
+        // Static captions use the font's line metrics in libass. Timers still use dynamic drawtext.
+        if clip.timer.is_some() { ink.push_str(&caption_decoration_filter(clip, font, visible, text)); }
+    }
+    // Rich text already contains the per-run colors. Decorate its combined alpha
+    // before repeating a still frame, even if the clip has animated effects.
+    if let Some(style) = style.filter(|s| s.has_paint_layers() && scale > 0.) {
+        let (layers, _, _) = effect_chain(&style.paint_layers(scale), 1., clip, project, None, assets)?;
+        if let Some(filters) = layers.strip_suffix(',') {
+            ink.push(',');
+            ink.push_str(filters);
+        }
+    }
+    Ok(ink)
 }
 
 fn caption_decoration_filter(clip: &Clip, font_size: &str, visible: &str, text: &str) -> String {
@@ -7569,6 +7594,48 @@ mod tests {
             }
             let shift = blue_right.unwrap() as isize - red_right.unwrap() as isize;
             assert!((shift - expected_shift).abs() <= 3, "{width}px preview shadow shift was {shift}px");
+        }
+    }
+
+    #[test]
+    fn caption_double_border_and_offset_shadow_follow_plain_and_rich_ink() {
+        use crate::document::{TextDecoration, TextDropShadow, TextOuterOutline};
+        let assets = TemporaryAssets::create(&std::env::temp_dir().join("caption-layers.mp4")).unwrap();
+        let mut project = Project::sample();
+        project.width = 192;
+        project.height = 128;
+        project.background_argb = 0xff00_0000;
+        let mut clip = crate::document::clip(1, "口", 0, 2, ClipKind::Text);
+        clip.text_style = Some(TextStyle {
+            font_size: 64, fill: 0xffffff, outline: 0xff0000, outline_width: 5,
+            outer_outline: Some(TextOuterOutline { color_argb: 0xff00_ff00, width: 6 }),
+            drop_shadow: Some(TextDropShadow { color_argb: 0x9900_00ff, x: -22, y: 6, blur: 2 }),
+            ..Default::default()
+        });
+        project.tracks = vec![test_track(1, TrackKind::Text, vec![clip])];
+        for rich in [false, true] {
+            if rich {
+                project.tracks[0].clips[0].decorations.push(TextDecoration {
+                    start: 0, length: 1, foreground: Some(0xffff_ff00), ..Default::default()
+                });
+            }
+            let png = assets.0.join(format!("{rich}.png"));
+            let movie = assets.0.join(format!("{rich}.mp4"));
+            render_preview_frame(&project, 0, &png, false).unwrap();
+            export_project(&project, &movie, ExportSettings { video_bitrate_kbps: 2000, audio_bitrate_kbps: 64 }).unwrap();
+            for input in [png, movie] {
+                let frame = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&input)
+                    .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]).output().unwrap();
+                assert!(frame.status.success(), "{}", String::from_utf8_lossy(&frame.stderr));
+                let mut pixels = frame.stdout.chunks_exact(3);
+                assert!(pixels.clone().any(|p| p[0] > 200 && p[1] > 200 && if rich { p[2] < 60 } else { p[2] > 200 }), "{input:?}: fill");
+                let left = |channel: usize, min, max| pixels.clone().enumerate()
+                    .filter(|(_, p)| (min..=max).contains(&p[channel]) && p[(channel + 1) % 3] < 45 && p[(channel + 2) % 3] < 45)
+                    .map(|(i, _)| i % 192).min().unwrap_or_else(|| panic!("{input:?}: missing channel {channel}"));
+                let (inner, outer, shadow) = (left(0, 190, 255), left(1, 190, 255), left(2, 120, 175));
+                assert!((3..=9).contains(&(inner - outer)) && (16..=26).contains(&(outer - shadow)), "{input:?}: {inner}, {outer}, {shadow}");
+                assert!(pixels.next().unwrap().iter().all(|v| *v < 10));
+            }
         }
     }
 

@@ -607,14 +607,24 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                         div().id(("character-row", row.key)).flex().flex_col().gap(px(4.)).flex_shrink_0()
                             .child(div().flex().items_center().gap(px(6.))
                                 .child(div().flex_1().child(row.name.0.clone()))
-                                .child(div().w(px(if row.settings.is_some() { 84. } else { 140. })).child(row.style.0.clone()))
-                                .when_some(row.layer.as_ref(), |fields, layer| fields.child(div().w(px(76.)).child(layer.0.clone())))
+                                .child(div().w(px(if row.settings.is_some() { 84. } else { 140. })).child(row.style.0.clone())
+                                    .on_scroll_wheel(crate::wheel::field(cx, &row.style.0, 0., u32::MAX as f64, 1.)))
+                                .when_some(row.layer.as_ref(), |fields, layer| fields.child(div().w(px(76.)).child(layer.0.clone())
+                                    .on_scroll_wheel(crate::wheel::field(cx, &layer.0, 0., 500., 1.))))
                                 .when(row.settings.is_some(), |fields| {
                                     let key = row.key;
                                     fields.child(file_button(if edit.picker == Some(key) { "閉じる" } else { "選択…" },
                                         "pick-character", palette, cx.listener(move |view, _, _, cx| toggle_picker(view, key, engine, cx))).w(px(60.)))
                                 })
-                                .children(row.settings.iter().flatten().take(4).map(|field| div().w(px(76.)).child(field.0.clone())))
+                                .children(row.settings.iter().flatten().take(4).enumerate().map(|(setting, field)| {
+                                    let (min, max, step) = match setting {
+                                        0 => (0.5, 2., 0.1),
+                                        1 => (-0.15, 0.15, 0.01),
+                                        _ => (0., 2., 0.1),
+                                    };
+                                    div().w(px(76.)).child(field.0.clone())
+                                        .on_scroll_wheel(crate::wheel::field(cx, &field.0, min, max, step))
+                                }))
                                 .when(edit.kind == Kind::Character, |buttons| buttons.child(action_button(
                                     "複製", "character-duplicate", palette, cx, RowAction::Duplicate(index)).w(px(60.))))
                                 .child(action_button("削除", "character-remove", palette, cx, RowAction::Remove(index)).w(px(60.))))
@@ -657,10 +667,18 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                                     .child(div().w(px(180.)).child(field.0.clone()))
                                     .child(div().text_color(palette.muted).child("例: Ctrl+1 / 空欄で解除"))))
                                 .child(div().flex().items_center().gap(px(6.))
-                                    .children(["前の無音（秒）", "後の無音（秒）", "間の倍率", "モーフィングスタイルID", "モーフィング率（%）"].into_iter().zip(&fields[4..9]).map(|(label, field)| {
+                                    .children(["前の無音（秒）", "後の無音（秒）", "間の倍率", "モーフィングスタイルID", "モーフィング率（%）"].into_iter().zip(&fields[4..9]).enumerate().map(|(setting, (label, field))| {
+                                        let setting = setting + 4;
+                                        let (min, max, step) = match setting {
+                                            4 | 5 => (0., 1.5, 0.1),
+                                            6 => (0., 100., 0.1),
+                                            7 => (-1., i32::MAX as f64, 1.),
+                                            _ => (0., 100., 1.),
+                                        };
                                         div().flex().flex_1().min_w_0().items_center().gap(px(4.))
                                             .child(div().w(px(92.)).flex_shrink_0().child(label))
-                                            .child(div().flex_1().min_w_0().child(field.0.clone()))
+                                            .child(div().flex_1().min_w_0().child(field.0.clone())
+                                                .on_scroll_wheel(crate::wheel::field(cx, &field.0, min, max, step)))
                                     })))
                                 .child({
                                     let folder = &fields.last().unwrap().0;
@@ -668,7 +686,8 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                                     let clear = folder.clone();
                                     div().flex().items_center().gap(px(6.))
                                         .child("余韻（秒）")
-                                        .child(div().w(px(74.)).child(fields[9].0.clone()))
+                                        .child(div().w(px(74.)).child(fields[9].0.clone())
+                                            .on_scroll_wheel(crate::wheel::field(cx, &fields[9].0, -100_000., 100_000., 0.1)))
                                         .child("立ち絵フォルダー（任意）")
                                         .child(div().flex_1().min_w_0().child(folder.clone()))
                                         .child(file_button("参照…", "portrait-browse", palette,

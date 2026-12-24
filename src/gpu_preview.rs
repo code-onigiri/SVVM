@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, LazyLock, Mutex},
+    time::SystemTime,
 };
 use wgpu::util::DeviceExt;
 
@@ -13,18 +14,8 @@ struct Pixels {
     height: u32,
     rgba: Vec<u8>,
 }
-struct DecodedCache {
-    entries: HashMap<PathBuf, (std::time::SystemTime, Arc<Pixels>, u64)>,
-    bytes: usize,
-    clock: u64,
-}
-static DECODED: LazyLock<Mutex<DecodedCache>> = LazyLock::new(|| {
-    Mutex::new(DecodedCache {
-        entries: HashMap::new(),
-        bytes: 0,
-        clock: 0,
-    })
-});
+const TEXTURE_LIMIT: usize = 64 * 1024 * 1024;
+
 static GPU: LazyLock<Option<Gpu>> = LazyLock::new(|| {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -99,7 +90,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    format: wgpu::TextureFormat::Bgra8Unorm,
                     blend: Some(wgpu::BlendState {
                         color: wgpu::BlendComponent {
                             src_factor: wgpu::BlendFactor::One,
@@ -129,6 +120,11 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>,
             queue,
             layout,
             pipeline,
+            textures: Mutex::new(TextureCache {
+                entries: HashMap::new(),
+                bytes: 0,
+                clock: 0,
+            }),
         })
     })
 });
@@ -138,6 +134,17 @@ struct Gpu {
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
+    textures: Mutex<TextureCache>,
+}
+struct ResidentTexture {
+    texture: wgpu::Texture,
+    bind: wgpu::BindGroup,
+    bytes: usize,
+}
+struct TextureCache {
+    entries: HashMap<PathBuf, ((SystemTime, u64), Arc<ResidentTexture>, u64)>,
+    bytes: usize,
+    clock: u64,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -151,22 +158,7 @@ fn gpu() -> Option<&'static Gpu> {
     GPU.as_ref()
 }
 
-fn decode(path: &Path, max_dimension: u32) -> Option<Arc<Pixels>> {
-    let modified = path.metadata().ok()?.modified().ok()?;
-    {
-        let mut cache = DECODED.lock().ok()?;
-        cache.clock += 1;
-        let tick = cache.clock;
-        if let Some((_, pixels, used)) = cache
-            .entries
-            .get_mut(path)
-            .filter(|(time, _, _)| *time == modified)
-        {
-            *used = tick;
-            return (pixels.width <= max_dimension && pixels.height <= max_dimension)
-                .then(|| pixels.clone());
-        }
-    }
+fn decode(path: &Path, max_dimension: u32) -> Option<Pixels> {
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
@@ -218,7 +210,12 @@ fn decode(path: &Path, max_dimension: u32) -> Option<Arc<Pixels>> {
     let bytes = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)?;
-    if width == 0 || height == 0 || width > max_dimension || height > max_dimension {
+    if width == 0
+        || height == 0
+        || width > max_dimension
+        || height > max_dimension
+        || bytes > TEXTURE_LIMIT
+    {
         return None;
     }
 
@@ -239,53 +236,117 @@ fn decode(path: &Path, max_dimension: u32) -> Option<Arc<Pixels>> {
     if !output.status.success() || output.stdout.len() != bytes {
         return None;
     }
-    let pixels = Arc::new(Pixels {
+    Some(Pixels {
         width,
         height,
         rgba: output.stdout,
-    });
-    if bytes <= 64 * 1024 * 1024 {
-        let mut cache = DECODED.lock().ok()?;
-        cache.clock += 1;
-        let tick = cache.clock;
-
-        cache
-            .entries
-            .insert(path.to_path_buf(), (modified, pixels.clone(), tick));
-        cache.bytes = cache
-            .entries
-            .values()
-            .map(|(_, pixels, _)| pixels.rgba.len())
-            .sum();
-        while cache.bytes > 64 * 1024 * 1024 {
-            let Some(path) = cache
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.2)
-                .map(|(path, _)| path.clone())
-            else {
-                break;
-            };
-            if let Some((_, pixels, _)) = cache.entries.remove(&path) {
-                cache.bytes -= pixels.rgba.len();
-            }
-        }
-    }
-    Some(pixels)
+    })
 }
 
-struct Layer {
-    pixels: Arc<Pixels>,
-    vertices: [Vertex; 4],
+fn resident_texture(gpu: &Gpu, path: &Path, limit: u32) -> Option<Arc<ResidentTexture>> {
+    let metadata = path.metadata().ok()?;
+    let stamp = (metadata.modified().ok()?, metadata.len());
+    {
+        let mut cache = gpu.textures.lock().ok()?;
+        cache.clock += 1;
+        let tick = cache.clock;
+        if let Some((_, texture, used)) =
+            cache.entries.get_mut(path).filter(|(s, _, _)| *s == stamp)
+        {
+            *used = tick;
+            return Some(texture.clone());
+        }
+    }
+    // Decode only on a miss, without blocking other previews on FFmpeg.
+    let pixels = decode(path, limit)?;
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: pixels.width,
+            height: pixels.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    gpu.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &pixels.rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(pixels.width * 4),
+            rows_per_image: Some(pixels.height),
+        },
+        wgpu::Extent3d {
+            width: pixels.width,
+            height: pixels.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = texture.create_view(&Default::default());
+    let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &gpu.layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+        ],
+    });
+    let bytes = pixels.rgba.len();
+    let resident = Arc::new(ResidentTexture {
+        texture,
+        bind,
+        bytes,
+    });
+    let mut cache = gpu.textures.lock().ok()?;
+    cache.clock += 1;
+    let tick = cache.clock;
+    if let Some((_, old, _)) = cache
+        .entries
+        .insert(path.to_owned(), (stamp, resident.clone(), tick))
+    {
+        cache.bytes -= old.bytes;
+    }
+    cache.bytes += bytes;
+    while cache.bytes > TEXTURE_LIMIT {
+        let oldest = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.2)?
+            .0
+            .clone();
+        cache.bytes -= cache.entries.remove(&oldest)?.1.bytes;
+    }
+    Some(resident)
 }
 
 /// Fast path for plain image layers; anything whose effects need a different renderer falls back.
-pub(super) fn render(
+pub(super) fn render_bgra(
     project: &Project,
     scene: usize,
     frame: u64,
     _playing: bool,
-) -> Option<Vec<u8>> {
+) -> Option<(u32, u32, Vec<u8>)> {
     let project = project.scene(scene)?;
     if project.camera.is_some()
         || project.width == 0
@@ -344,10 +405,20 @@ pub(super) fn render(
     if project.width > limit || project.height > limit {
         return None;
     }
-    let mut layers = Vec::with_capacity(active.len());
+    let mut textures = Vec::with_capacity(active.len());
+    let mut vertices = Vec::<[Vertex; 4]>::with_capacity(active.len());
+    let mut resident_bytes = 0usize;
     for clip in active {
         let path = Path::new(clip.source.as_deref()?);
-        let pixels = decode(path, limit)?;
+        let texture = resident_texture(gpu, path, limit)?;
+        if !textures.iter().any(|t| Arc::ptr_eq(t, &texture)) {
+            resident_bytes = resident_bytes.checked_add(texture.bytes)?;
+            if resident_bytes > TEXTURE_LIMIT {
+                return None;
+            }
+        }
+        let pixels = texture.texture.size();
+        textures.push(texture);
         let zoom = clip.value_at(TransformProperty::Scale, frame) / 100.;
         if !zoom.is_finite() || zoom < 0. {
             return None;
@@ -377,7 +448,9 @@ pub(super) fn render(
             [w * 0.5, h * 0.5],
         ];
         let uv = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]];
-        let vertices = std::array::from_fn(|i| {
+        let opacity = (clip.value_at(TransformProperty::Opacity, frame) * project.opacity / 10000.)
+            .clamp(0., 1.);
+        vertices.push(std::array::from_fn(|i| {
             let (cx, cy) = (corners[i][0], corners[i][1]);
             let (px, py) = (
                 center[0] + cos * cx - sin * cy,
@@ -396,12 +469,9 @@ pub(super) fn render(
                     },
                     uv[i][1],
                 ],
-                alpha: (clip.value_at(TransformProperty::Opacity, frame) * project.opacity
-                    / 10000.)
-                    .clamp(0., 1.),
+                alpha: opacity,
             }
-        });
-        layers.push(Layer { pixels, vertices });
+        }));
     }
     let preview_scale = (1280. / project.width as f64)
         .min(720. / project.height as f64)
@@ -419,74 +489,17 @@ pub(super) fn render(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: wgpu::TextureFormat::Bgra8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    let mut draw = Vec::new();
-    for layer in &layers {
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let vertex = gpu
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
-            size: wgpu::Extent3d {
-                width: layer.pixels.width,
-                height: layer.pixels.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
         });
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &layer.pixels.rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(layer.pixels.width * 4),
-                rows_per_image: Some(layer.pixels.height),
-            },
-            wgpu::Extent3d {
-                width: layer.pixels.width,
-                height: layer.pixels.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        let view = texture.create_view(&Default::default());
-        let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &gpu.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-        let vertex = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::cast_slice(&layer.vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-        draw.push((texture, view, sampler, bind, vertex));
-    }
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     let padded = (output_width * 4).div_ceil(256) * 256;
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -523,11 +536,11 @@ pub(super) fn render(
             occlusion_query_set: None,
         });
         pass.set_pipeline(&gpu.pipeline);
-        for (i, _) in layers.iter().enumerate() {
-            let (_, _, _, bind, vertex) = &draw[i];
-            pass.set_bind_group(0, bind, &[]);
-            pass.set_vertex_buffer(0, vertex.slice(..));
-            pass.draw(0..4, 0..1);
+        pass.set_vertex_buffer(0, vertex.slice(..));
+        for (i, texture) in textures.iter().enumerate() {
+            pass.set_bind_group(0, &texture.bind, &[]);
+            let start = i as u32 * 4;
+            pass.draw(start..start + 4, 0..1);
         }
     }
     encoder.copy_texture_to_buffer(
@@ -565,12 +578,7 @@ pub(super) fn render(
     }
     drop(mapped);
     buffer.unmap();
-    tiny_skia::Pixmap::from_vec(
-        rgba,
-        tiny_skia::IntSize::from_wh(output_width, output_height)?,
-    )?
-    .encode_png()
-    .ok()
+    Some((output_width, output_height, rgba))
 }
 
 #[cfg(test)]
@@ -606,18 +614,24 @@ mod tests {
             crate::document::track(1, "a", crate::document::TrackKind::Mixed, vec![a]),
             crate::document::track(2, "b", crate::document::TrackKind::Mixed, vec![b]),
         ];
-        let png = render(&project, 0, 0, false).expect("Vulkan or Metal and ffmpeg");
-        let path = dir.join("out.png");
-        std::fs::write(&path, png).unwrap();
-        let pixels = Command::new("ffmpeg")
-            .args(["-v", "error", "-i"])
-            .arg(path)
-            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
-            .output()
-            .unwrap()
-            .stdout;
+        let (_, _, pixels) =
+            render_bgra(&project, 0, 0, false).expect("Vulkan or Metal and ffmpeg");
         let p = &pixels[(8 * 16 + 8) * 4..][..4];
         assert!(p[0] > 100 && p[2] > 100 && p[1] < 10 && p[3] > 245, "{p:?}");
+        let (_, _, repeated_pixels) = render_bgra(&project, 0, 1, true).unwrap();
+        assert_eq!(pixels, repeated_pixels);
+        let modified = blue.metadata().unwrap().modified().unwrap();
+        write("blue.ppm", [0, 255, 0, 255]);
+        std::fs::File::open(&blue)
+            .unwrap()
+            .set_modified(modified + std::time::Duration::from_secs(2))
+            .unwrap();
+        let (_, _, changed_pixels) = render_bgra(&project, 0, 0, false).unwrap();
+        let p = &changed_pixels[(8 * 16 + 8) * 4..][..4];
+        assert!(
+            p[0] < 10 && p[1] > 100 && p[2] > 100,
+            "expected BGRA yellow, got {p:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

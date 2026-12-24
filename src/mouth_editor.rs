@@ -195,6 +195,11 @@ fn selected_path(path: Option<&PathBuf>) -> String {
 
 pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -> impl IntoElement {
     let theme = palette.theme();
+    let field = |input: &Entity<TextInput>, min, max, step| {
+        div().w(px(140.)).child(input.clone()).when(!edit.busy, |cell| {
+            cell.on_scroll_wheel(crate::wheel::field(cx, input, min, max, step))
+        })
+    };
     div().absolute().inset_0().occlude().bg(rgba(0x00000050)).flex().items_center().justify_center().p(px(12.))
         .child(crate::popup::movable(div().id("mouth-editor").track_focus(&edit.focus).tab_index(-1).tab_stop(false).tab_group()
             .w(px(560.)).max_w_full().border_1().border_color(palette.border).bg(palette.surface).shadow_sm()
@@ -207,9 +212,9 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                     cx.listener(|view, _, window, cx| choose_image(view, 1, window, cx))))
                     .child(div().flex_1().min_w_0().truncate().child(selected_path(edit.open.as_ref()))))
                 .child(div().flex().items_center().gap(px(8.)).child(div().w(px(150.)).child("X位置"))
-                    .child(div().w(px(140.)).child(edit.x.0.clone())).child("-100000 〜 100000"))
+                    .child(field(&edit.x.0, -100000., 100000., 1.)).child("-100000 〜 100000"))
                 .child(div().flex().items_center().gap(px(8.)).child(div().w(px(150.)).child("振幅しきい値"))
-                    .child(div().w(px(140.)).child(edit.threshold.0.clone())).child("0 〜 1"))
+                    .child(field(&edit.threshold.0, 0., 1., 0.01)).child("0 〜 1"))
                 .child(div().flex().items_center().gap(px(8.)).child(file_button("目閉じ・口閉じ画像…", "blink-closed-image", palette,
                     cx.listener(|view, _, window, cx| choose_image(view, 2, window, cx))))
                     .child(div().flex_1().min_w_0().truncate().child(selected_path(edit.blink_closed.as_ref()))))
@@ -217,9 +222,9 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                     cx.listener(|view, _, window, cx| choose_image(view, 3, window, cx))))
                     .child(div().flex_1().min_w_0().truncate().child(selected_path(edit.blink_open.as_ref()))))
                 .child(div().flex().items_center().gap(px(8.)).child(div().w(px(150.)).child("まばたき間隔（秒）"))
-                    .child(div().w(px(140.)).child(edit.blink_interval.0.clone())).child("正数"))
+                    .child(field(&edit.blink_interval.0, 0.001, f64::MAX, 0.1)).child("正数"))
                 .child(div().flex().items_center().gap(px(8.)).child(div().w(px(150.)).child("まばたき時間（秒）"))
-                    .child(div().w(px(140.)).child(edit.blink_duration.0.clone())).child("間隔未満"))
+                    .child(field(&edit.blink_duration.0, 0.001, f64::MAX, 0.01)).child("間隔未満"))
                 .when(edit.blink_closed.is_some() || edit.blink_open.is_some(), |body| body.child(
                     file_button("まばたき画像を解除", "clear-blink", palette, cx.listener(|view, _, _, cx| {
                         if let Some(edit) = view.mouth_edit.as_mut().filter(|edit| !edit.busy) {

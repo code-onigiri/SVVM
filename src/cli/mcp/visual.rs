@@ -44,7 +44,7 @@ pub(super) fn register(list: &mut Vec<Value>) {
     add(
         list,
         "svvm_set_text_style",
-        "Replace a caption style. Example settings: {\"font_size\":48,\"fill\":16777215,\"outline_width\":2}. Omitted fields reset to defaults.",
+        "Replace a caption style. Example settings: {\"font_size\":48,\"fill\":16777215,\"outline_width\":2,\"outer_outline\":{\"width\":3,\"color_argb\":4294967295},\"drop_shadow\":{\"x\":4,\"y\":4,\"blur\":3,\"color_argb\":2566914048}}. Omitted fields reset to defaults.",
         &["project", "output", "scene?", "clip_id", "settings"],
     );
     add(

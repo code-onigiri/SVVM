@@ -19,6 +19,51 @@ fn static_plane(clip: &Clip) -> bool {
         && clip.opacity_keyframes.is_empty()
 }
 
+// A caption-only interval can reuse its first display frame. File-backed layers
+// and generated poses keep their normal per-frame source and animation checks.
+pub(crate) fn caption_span(project: &Project, scene: usize, frame: u64) -> std::ops::Range<u64> {
+    let single = frame..frame.saturating_add(1);
+    if scene != 0 || project.camera.is_some() || !project.additional_scenes.is_empty() {
+        return single;
+    }
+    let mut span = 0..u64::MAX;
+    for clip in project.tracks.iter().filter(|t| t.visible).flat_map(|t| &t.clips) {
+        if clip.hidden || matches!(clip.kind, ClipKind::Audio) { continue; }
+        let end = clip.start_frame.saturating_add(clip.duration_frames);
+        if end <= frame {
+            span.start = span.start.max(end);
+        } else if clip.start_frame > frame {
+            span.end = span.end.min(clip.start_frame);
+        } else if clip.is_caption() && static_plane(clip) && !clip.has_text_animation()
+            && !clip.text_style.as_ref().is_some_and(TextStyle::typewriter)
+            && crate::caption_tags::for_render(clip).is_none()
+        {
+            span.start = span.start.max(clip.start_frame);
+            span.end = span.end.min(end);
+        } else {
+            return single;
+        }
+    }
+    span
+}
+
+#[test]
+fn caption_reuse_stops_at_overlaps_gaps_and_animated_text() {
+    use crate::document::{clip, track, TrackKind};
+    let mut p = Project::sample();
+    let mut timed = clip(3, "timed", 12, 9, ClipKind::Text);
+    timed.text_style = Some(TextStyle { display_interval_ms: 100., ..Default::default() });
+    p.tracks = vec![
+        track(1, "A", TrackKind::Text, vec![clip(1, "A", 0, 10, ClipKind::Text), timed]),
+        track(2, "B", TrackKind::Text, vec![clip(2, "B", 4, 3, ClipKind::Text)]),
+    ];
+    assert_eq!(caption_span(&p, 0, 3), 0..4);
+    assert_eq!(caption_span(&p, 0, 6), 4..7);
+    assert_eq!(caption_span(&p, 0, 7), 7..10);
+    assert_eq!(caption_span(&p, 0, 10), 10..12);
+    assert_eq!(caption_span(&p, 0, 14), 14..15);
+}
+
 fn same_plane(a: &Clip, b: &Clip) -> bool {
     a.always_on_top == b.always_on_top && a.depth == b.depth
         && a.native_image_size == b.native_image_size && a.scale == b.scale

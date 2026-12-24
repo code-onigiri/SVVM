@@ -267,7 +267,12 @@ pub(super) fn render(view: &Gallery, palette: Palette, cx: &mut Context<Gallery>
                 .child(div().text_size(px(11.)).child(format!(
                     "Video size: {} × {}",
                     view.export_width, view.export_height
-                )))
+                )).on_scroll_wheel(crate::wheel::control(cx, "export-size-wheel", |view, steps, _, cx| {
+                    let delta = steps.saturating_mul(16);
+                    view.export_width = view.export_width.saturating_add_signed(delta).max(16);
+                    view.export_height = view.export_height.saturating_add_signed(delta).max(16);
+                    cx.notify();
+                })))
                 .child(
                     div()
                         .flex()
@@ -291,7 +296,10 @@ pub(super) fn render(view: &Gallery, palette: Palette, cx: &mut Context<Gallery>
                 .child(div().text_size(px(11.)).child(format!(
                     "Video bitrate: {} kbps",
                     view.export_video_bitrate_kbps
-                )))
+                )).on_scroll_wheel(crate::wheel::control(cx, "export-video-bitrate-wheel", |view, steps, _, cx| {
+                    view.export_video_bitrate_kbps = view.export_video_bitrate_kbps.saturating_add_signed(steps.saturating_mul(1000)).clamp(1000, 100_000);
+                    cx.notify();
+                })))
                 .child(
                     div()
                         .flex()
@@ -312,7 +320,10 @@ pub(super) fn render(view: &Gallery, palette: Palette, cx: &mut Context<Gallery>
                 .child(div().text_size(px(11.)).child(format!(
                     "Audio bitrate: {} kbps",
                     view.export_audio_bitrate_kbps
-                )))
+                )).on_scroll_wheel(crate::wheel::control(cx, "export-audio-bitrate-wheel", |view, steps, _, cx| {
+                    view.export_audio_bitrate_kbps = view.export_audio_bitrate_kbps.saturating_add_signed(steps.saturating_mul(32)).clamp(32, 512);
+                    cx.notify();
+                })))
                 .child(
                     div()
                         .flex()

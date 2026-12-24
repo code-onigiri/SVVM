@@ -269,7 +269,7 @@ pub(super) fn curve_graph(curve: &CurveEdit, cx: &mut Context<Gallery>) -> impl 
         .child(div().flex().gap(px(6.)).children(curve.inputs.iter().enumerate().map(|(i, input)| {
             div().flex_1().flex().flex_col().gap(px(2.))
                 .child(div().child(["X1", "Y1", "X2", "Y2"][i]))
-                .child(input.clone())
+                .child(div().on_scroll_wheel(crate::wheel::field(cx, input, if i % 2 == 0 { 0. } else { -10. }, if i % 2 == 0 { 1. } else { 10. }, 0.01)).child(input.clone()))
         })))
 }
 
@@ -295,7 +295,13 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                     .child("間隔　開始フレーム　グループ数")
                     .child("例：120bpm 0 4 ／ 15f 0 2 ／ 00:00:00.5 0 4")
                     .child("空欄で目盛りに合わせる"))
-                .when(edit.curve.is_none(), |content| content.child(edit.input.clone()))
+                .when(edit.curve.is_none(), |content| content.child(
+                    div().when(matches!(edit.target, Target::Motion { motion: Motion::Velocity, .. } | Target::EffectMotion { motion: Motion::Velocity, .. }),
+                        |input| input.on_scroll_wheel(crate::wheel::field(cx, &edit.input, -100000., 100000., 1.)))
+                        .when(matches!(edit.target, Target::Motion { motion: Motion::Repeat | Motion::Random, .. } | Target::EffectMotion { motion: Motion::Repeat | Motion::Random, .. }),
+                        |input| input.on_scroll_wheel(crate::wheel::field(cx, &edit.input, 0., 100000., 1.)))
+                        .child(edit.input.clone())
+                ))
                 .children(edit.error.as_ref().map(|error| div().child(error.clone())))
                 .child(div().flex().justify_end().gap(px(6.))
                     .child(file_button("キャンセル", "cancel-field", palette, cx.listener(|view, _, window, cx| cancel(view, window, cx))))

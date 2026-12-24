@@ -227,6 +227,11 @@ pub(super) fn set_parameter(effect: &mut ClipEffect, parameter: usize, value: f3
     Ok(())
 }
 
+pub(super) fn current_value(effect: &ClipEffect, parameter: usize, frame: u64) -> Option<f32> {
+    let values = values_at(effect, frame);
+    values.get(parameter).copied()
+}
+
 fn values_at(effect: &ClipEffect, frame: u64) -> Vec<f32> {
     let mut values = match effect.base() {
         ClipEffect::AnimatedOpacity { .. } | ClipEffect::AnimatedGaussianBlur { .. } => vec![effect.channel(0)[0].value],
@@ -862,7 +867,7 @@ fn gradient_controls(view: &Gallery, clip_id: u64, index: usize, data: &crate::s
             .border_color(palette.border).bg(rgba(color.rotate_left(8))).cursor_pointer()
             .on_click(cx.listener(move |view, _, window, cx| super::item_color_editor::open_color(view,
                 super::item_color_editor::Target::Effect(index, slot), color, window, cx))))
-            .child(super::number_input(view,clip_id,target,("stop-position",i),value,format!("{value:.1}%"),palette,cx))
+            .child(super::number_input(view,clip_id,target,("stop-position",i),value,format!("{value:.1}%"),1,palette,cx))
             .child(target.slider(view,clip_id,("stop-slider",i),offset*100.,0.,100.,1,palette,cx))
             .children([false,true].into_iter().filter(|add| if *add { !last && stops.len()<128 } else { i>0 && !last }).map(|add| {
                 super::action_button_sized(if add { "＋" } else { "−" },format!("stop-{i}-{add}"),palette,24.,cx.listener(move |view,_,_,cx| {
@@ -1787,7 +1792,8 @@ pub(super) fn property(view: &Gallery, clip: &Clip, audio: bool, palette: Palett
                         let row = super::inspector_row()
                             .child(div().w(px(super::INSPECTOR_LABEL_WIDTH)).flex_shrink_0().text_right().child(name))
                             .child(div().w(px(12.)))
-                            .child(super::number_input(view, clip_id, target, ("effect-parameter", parameter), value, text, palette, cx))
+                            .child(super::number_input(view, clip_id, target, ("effect-parameter", parameter), value, text,
+                                slider.map_or(0, |(_, _, decimals, _)| decimals), palette, cx))
                             .child(div().w(px(6.)))
                             .child(match slider {
                                 Some((min, max, decimals, _)) => target.slider(view, clip_id, ("effect-slider", parameter),
@@ -2018,7 +2024,14 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                             let (name, bounds) = if i > 0 && matches!(row.effect.base(), ClipEffect::Standard(d) if d.mesh_size.is_some()) {
                                 (format!("点 {} {}", (i+1)/2, if i%2==1 {"X"} else {"Y"}), "px")
                             } else { (field_labels[i].0.to_owned(), field_labels[i].1) };
+                            let parameter = i.checked_sub(usize::from(color(&row.effect).is_some()))
+                                .filter(|&n| n < row.initial_values.len());
                             div().w(px(if field_labels.len() == 1 { 215. } else { 106. }))
+                                .when_some(parameter, |cell, n| {
+                                    let decimals = slider_range(row.effect.base(), n).map_or(0, |(_, _, d, _)| d);
+                                    let (min, max) = row.effect.channel_range(n).unwrap_or((f32::MIN, f32::MAX));
+                                    cell.on_scroll_wheel(crate::wheel::field(cx, field, min.into(), max.into(), 10f64.powi(-(decimals as i32))))
+                                })
                                 .child(div().text_size(px(10.)).child(format!("{name} ({bounds})"))).child(field.clone())
                         })
                     )))

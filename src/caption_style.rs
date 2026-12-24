@@ -1,5 +1,5 @@
 use super::{ButtonAction, Gallery, button_click_handler, button_key_handler, file_button, inspector_row, selected_clip_in_project, schedule_autosave, INSPECTOR_LABEL_WIDTH};
-use crate::document::{ClipKind, EditCommand, TextAlign, TextBorderJoin, TextShadow, TextStyle, TextVerticalAlign, TypewriterDirection};
+use crate::document::{ClipKind, EditCommand, TextAlign, TextBorderJoin, TextDropShadow, TextOuterOutline, TextShadow, TextStyle, TextVerticalAlign, TypewriterDirection};
 use dynamic_aero2_for_gpui::{Palette, controls, text_input::{TextInput, TextInputEvent}};
 use gpui::{Context, Entity, FocusHandle, Focusable, IntoElement, Subscription, Window, div, prelude::*, px, rgba};
 use std::rc::Rc;
@@ -10,8 +10,11 @@ pub(super) struct Edit {
     clip_id: u64,
     original: Option<TextStyle>,
     fields: [(Entity<TextInput>, Subscription); FIELDS.len()],
-    pickers: [super::item_color_editor::Picker; 2],
-    color_picker_open: [bool; 2],
+    effects: [(Entity<TextInput>, Subscription); 6],
+    pickers: [super::item_color_editor::Picker; 4],
+    color_picker_open: Option<usize>,
+    outer_outline: bool,
+    drop_shadow: bool,
     alignment: TextAlign,
     vertical_alignment: TextVerticalAlign,
     vertical: bool,
@@ -34,7 +37,7 @@ pub(super) struct Edit {
 
 impl Edit {
     pub(super) fn is_composing(&self, cx: &gpui::App) -> bool {
-        self.fields.iter().any(|(field, _)| field.read(cx).is_composing())
+        self.fields.iter().chain(&self.effects).any(|(field, _)| field.read(cx).is_composing())
     }
 }
 
@@ -51,21 +54,30 @@ fn open(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
     let default = TextStyle::default();
     let style = original.as_ref().unwrap_or(&default);
     let theme = view.theme;
-    let fields = [style.font_size.to_string(), if style.fill_alpha == 255 { format!("#{:06X}", style.fill) } else { format!("#{:02X}{:06X}", style.fill_alpha, style.fill) }, format!("#{:06X}", style.outline),
-        style.outline_width.to_string(), style.line_spacing.to_string(), style.wrap_width.to_string(), style.font_family.clone(),
-        style.display_interval_ms.to_string(), style.hide_interval_ms.to_string(), style.letter_spacing.to_string()].map(|text| {
+    let mut field = |text| {
         let input = cx.new(|cx| TextInput::new(text, theme, cx));
         let subscription = cx.subscribe_in(&input, window, |view, _, event, window, cx| match event {
             TextInputEvent::Submit => finish(view, Finish::Apply, window, cx),
             TextInputEvent::Cancel => cancel(view, window, cx),
         });
         (input, subscription)
-    });
+    };
+    let fields = [style.font_size.to_string(), if style.fill_alpha == 255 { format!("#{:06X}", style.fill) } else { format!("#{:02X}{:06X}", style.fill_alpha, style.fill) }, format!("#{:06X}", style.outline),
+        style.outline_width.to_string(), style.line_spacing.to_string(), style.wrap_width.to_string(), style.font_family.clone(),
+        style.display_interval_ms.to_string(), style.hide_interval_ms.to_string(), style.letter_spacing.to_string()].map(&mut field);
+    let edge = style.outer_outline.unwrap_or_default();
+    let shadow = style.drop_shadow.unwrap_or_default();
+    let effects = [
+        format!("#{:08X}", edge.color_argb), edge.width.to_string(), format!("#{:08X}", shadow.color_argb),
+        shadow.x.to_string(), shadow.y.to_string(), shadow.blur.to_string(),
+    ].map(field);
     window.focus(&fields[0].0.read(cx).focus_handle(cx));
     view.caption_style = Some(Edit {
-        pickers: [1, 2].map(|i| super::item_color_editor::Picker::new(&fields[i].0, cx)),
-        color_picker_open: [false; 2],
-        clip_id: clip.id, fields, alignment: style.alignment, vertical_alignment: style.vertical_alignment,
+        pickers: [fields[1].0.clone(), fields[2].0.clone(), effects[0].0.clone(), effects[2].0.clone()]
+            .map(|input| super::item_color_editor::Picker::new(&input, cx)),
+        color_picker_open: None,
+        outer_outline: style.outer_outline.is_some(), drop_shadow: style.drop_shadow.is_some(),
+        clip_id: clip.id, fields, effects, alignment: style.alignment, vertical_alignment: style.vertical_alignment,
         vertical: style.vertical, whole_word: style.whole_word,
         trim_end_space: style.trim_end_space,
         split_by_character: style.split_by_character,
@@ -87,7 +99,8 @@ fn finish(view: &mut Gallery, action: Finish, window: &mut Window, cx: &mut Cont
             if edit.is_composing(cx) { return; }
             let mut values = std::array::from_fn(|index| edit.fields[index].0.read(cx).text().trim());
             if edit.shadow.is_some() { values[3] = "0"; }
-            match parse_style(values, edit.alignment, edit.vertical_alignment, edit.display_direction, edit.hide_direction, edit.bold, edit.italic, edit.underline, edit.strikethrough) {
+            let effects = std::array::from_fn(|index| edit.effects[index].0.read(cx).text().trim());
+            match parse_style(values, edit.alignment, edit.vertical_alignment, edit.display_direction, edit.hide_direction, edit.bold, edit.italic, edit.underline, edit.strikethrough, effects, edit.outer_outline, edit.drop_shadow) {
                 Ok(mut style) => {
                     style.shadow = edit.shadow;
                     style.vertical = edit.vertical;
@@ -127,12 +140,35 @@ fn parse_style(
     italic: bool,
     underline: bool,
     strikethrough: bool,
+    [outer_color, outer_width, shadow_color, shadow_x, shadow_y, shadow_blur]: [&str; 6],
+    outer_enabled: bool,
+    drop_enabled: bool,
 ) -> Result<TextStyle, &'static str> {
     let fill = crate::ymmp::parse_argb_hex(fill)
         .ok_or("文字色は #RRGGBB または #AARRGGBB 形式で入力してください。")?;
     let outline = crate::ymmp::parse_argb_hex(outline)
         .filter(|_| outline.len() == 7)
         .ok_or("縁取り・影の色は #RRGGBB 形式で入力してください。")?;
+    let outer_outline = if outer_enabled {
+        Some(TextOuterOutline {
+            color_argb: crate::ymmp::parse_argb_hex(outer_color)
+                .ok_or("外縁取り色は #RRGGBB または #AARRGGBB 形式で入力してください。")?,
+            width: crate::normalize_number(outer_width).parse().ok().filter(|n| (1..=500).contains(n))
+                .ok_or("外縁取り幅は 1–500 の整数で入力してください。")?,
+        })
+    } else { None };
+    let drop_shadow = if drop_enabled {
+        Some(TextDropShadow {
+            color_argb: crate::ymmp::parse_argb_hex(shadow_color)
+                .ok_or("影色は #RRGGBB または #AARRGGBB 形式で入力してください。")?,
+            x: crate::normalize_number(shadow_x).parse().ok().filter(|n| (-4096..=4096).contains(n))
+                .ok_or("影の X 位置は −4096–4096 の整数で入力してください。")?,
+            y: crate::normalize_number(shadow_y).parse().ok().filter(|n| (-4096..=4096).contains(n))
+                .ok_or("影の Y 位置は −4096–4096 の整数で入力してください。")?,
+            blur: crate::normalize_number(shadow_blur).parse().ok().filter(|n| *n <= 250)
+                .ok_or("影のぼかしは 0–250 の整数で入力してください。")?,
+        })
+    } else { None };
     if !crate::document::valid_font_family(family) {
         return Err("フォント名は改行を含めず、256バイト以内で入力してください。");
     }
@@ -144,6 +180,8 @@ fn parse_style(
         fill_alpha: (fill >> 24) as u8,
         outline: outline & 0x00ff_ffff,
         shadow: None,
+        outer_outline,
+        drop_shadow,
         border_join: TextBorderJoin::Round,
         outline_width: crate::normalize_number(border).parse().ok().filter(|n| *n <= TextStyle::MAX_OUTLINE)
             .ok_or("縁取り幅は 0–1024 の整数で入力してください。")?,
@@ -245,6 +283,14 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
         controls::check_box(id, label, checked, theme).focusable().tab_stop(true)
             .on_click(button_click_handler(action.clone())).on_key_down(button_key_handler(action))
     };
+    let picker_button = |index: usize| {
+        file_button("色", ("caption-picker", index), palette, cx.listener(move |view, _, _, cx| {
+            if let Some(edit) = &mut view.caption_style {
+                edit.color_picker_open = (edit.color_picker_open != Some(index)).then_some(index);
+                cx.notify();
+            }
+        }))
+    };
     div().absolute().inset_0().occlude().bg(rgba(0x00000050))
         .flex().items_center().justify_center().p(px(12.))
         .child(crate::popup::movable(div().id("caption-style").track_focus(&edit.focus).tab_index(-1).tab_stop(false).tab_group()
@@ -281,6 +327,46 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                             controls::radio_button(("caption-shadow", index), label, edit.shadow == shadow && edit.border_join == join, true, theme)
                                 .on_click(button_click_handler(select.clone())).on_key_down(button_key_handler(select))
                         })))
+                .child(div().flex().items_center().gap(px(8.)).child(div().w(px(163.)).child("追加装飾"))
+                    .child(toggle("caption-outer-outline", "外縁取り", edit.outer_outline, |e| &mut e.outer_outline))
+                    .child(toggle("caption-drop-shadow", "ドロップシャドウ", edit.drop_shadow, |e| &mut e.drop_shadow)))
+                .child(div().flex().items_center().gap(px(6.)).child(div().w(px(163.)).child("かんたんスタイル"))
+                    .children([
+                        ("バラエティ", ["#FFFFFFFF", "#000000", "5"], true, ["#FFFFD400", "4", "#D9000000", "5", "5", "3"]),
+                        ("映画字幕", ["#FFFFFFFF", "#000000", "3"], false, ["#FF000000", "3", "#CC000000", "2", "3", "2"]),
+                        ("ネオン", ["#FFFF4DFF", "#180022", "2"], true, ["#FF00E5FF", "5", "#CC12002A", "0", "2", "8"]),
+                    ].into_iter().enumerate().map(|(index, (label, colors, outer, effects))| {
+                        let action = cx.listener(move |view, _, _, cx| {
+                            if let Some(edit) = &mut view.caption_style {
+                                for ((input, _), value) in edit.fields[1..4].iter().zip(colors).chain(edit.effects.iter().zip(effects)) {
+                                    input.update(cx, |field, cx| field.set_text(value.to_owned(), cx));
+                                }
+                                edit.outer_outline = outer;
+                                edit.drop_shadow = true;
+                                edit.shadow = None;
+                                edit.border_join = TextBorderJoin::Round;
+                                edit.error = None;
+                                cx.notify();
+                            }
+                        });
+                        file_button(label, ("caption-look", index), palette, action)
+                    })))
+                .children([
+                    (edit.outer_outline, "外縁取り色 (RGB / ARGB)", Some(2), 0., 0.),
+                    (edit.outer_outline, "外縁取り幅 (1–500 px)", None, 1., 500.),
+                    (edit.drop_shadow, "影色 (RGB / ARGB)", Some(3), 0., 0.),
+                    (edit.drop_shadow, "影 X (px)", None, -4096., 4096.),
+                    (edit.drop_shadow, "影 Y (px)", None, -4096., 4096.),
+                    (edit.drop_shadow, "影のぼかし (px)", None, 0., 250.),
+                ].into_iter().zip(&edit.effects).filter(|((enabled, ..), _)| *enabled).map(|((_, label, picker, min, max), (field, _))| {
+                    div().id(("style-field", field.entity_id())).flex().flex_col().flex_shrink_0().gap(px(4.))
+                        .when(picker.is_none(), |row| row.on_scroll_wheel(crate::wheel::field(cx, field, min, max, 1.)))
+                        .child(div().flex().items_center().gap(px(8.)).child(div().w(px(163.)).flex_shrink_0().child(label)).child(field.clone())
+                            .when_some(picker, |row, index| row.child(picker_button(index))))
+                        .when_some(picker.filter(|i| Some(*i) == edit.color_picker_open), |row, i| {
+                            row.child(edit.pickers[i].panel(true, palette, cx))
+                        })
+                }))
                 .children(FIELDS.into_iter().zip(&edit.fields).enumerate()
                     .filter(|(index, _)| *index != 3 || edit.shadow.is_none())
                     .map(|(index, (label, (field, _)))| {
@@ -290,7 +376,17 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                         5 if edit.vertical => "折り返し高さ (0=無効, px)",
                         _ => label,
                     };
+                    let bounds = match index {
+                        0 => Some((1., f64::from(TextStyle::MAX_FONT_SIZE), 1.)),
+                        3 => Some((0., f64::from(TextStyle::MAX_OUTLINE), 1.)),
+                        4 => Some((0., 65535., 1.)),
+                        5 => Some((0., 100000., 1.)),
+                        7 | 8 => Some((0., 100000., 0.1)),
+                        9 => Some((-100000., 100000., 0.1)),
+                        _ => None,
+                    };
                     div().id(("style-field", field.entity_id())).flex().flex_col().flex_shrink_0().gap(px(4.))
+                        .when_some(bounds, |row, (min, max, step)| row.on_scroll_wheel(crate::wheel::field(cx, field, min, max, step)))
                         .child(div().flex().items_center().gap(px(8.))
                             .child(div().w(px(163.)).flex_shrink_0().child(label)).child(field.clone())
                             .when(index == 1 || index == 2, |row| {
@@ -304,18 +400,12 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                                                 .border_color(palette.border).bg(rgba(color.rotate_left(8))).cursor_pointer()
                                                 .on_click(cx.listener(move |_, _, _, cx| field.update(cx, |input, cx| input.set_text(value.clone(), cx))))
                                         })
-                                )).child(file_button("色", if index == 1 { "caption-fill-picker" } else { "caption-outline-picker" }, palette, cx.listener(move |view, _, _, cx| {
-                                    if let Some(edit) = &mut view.caption_style {
-                                        let picker = &mut edit.color_picker_open[index - 1];
-                                        *picker = !*picker;
-                                        edit.color_picker_open[2 - index] = false;
-                                        cx.notify();
-                                    }
-                                })))
+                                )).child(picker_button(index - 1))
                             }))
                         .when(index == 1 || index == 2, |row| {
-                            if edit.color_picker_open[index - 1] {
-                                row.child(edit.pickers[index-1].panel(index == 1, palette, cx))
+                            let picker_index = index - 1;
+                            if edit.color_picker_open == Some(picker_index) {
+                                row.child(edit.pickers[picker_index].panel(index == 1, palette, cx))
                             } else {
                                 row
                             }
@@ -370,8 +460,8 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                     .child(toggle("caption-bold", "太字", edit.bold, |e| &mut e.bold))
                     .child(toggle("caption-italic", "斜体", edit.italic, |e| &mut e.italic))
                     .child(toggle("caption-underline", "下線", edit.underline, |e| &mut e.underline))
-                    .child(toggle("caption-strikethrough", "取り消し線", edit.strikethrough, |e| &mut e.strikethrough)))
-                .children(edit.error.map(|error| div().text_color(palette.foreground).child(error))))
+                    .child(toggle("caption-strikethrough", "取り消し線", edit.strikethrough, |e| &mut e.strikethrough))))
+            .children(edit.error.map(|error| div().flex_shrink_0().px(px(12.)).pb(px(6.)).text_size(px(12.)).text_color(palette.foreground).child(error)))
             .child(div().flex().flex_shrink_0().gap(px(6.)).px(px(12.)).pb(px(12.))
                 .children([(Finish::Reset, "既定に戻す"), (Finish::Cancel, "キャンセル"), (Finish::Apply, "適用")]
                     .into_iter().map(|(action, label)| {
@@ -387,7 +477,7 @@ mod tests {
     #[test]
     fn color_fields_accept_rgb_and_argb_but_keep_outline_rgb() {
         let settings = ["36", "#00aA1b", "#000000", "2", "4", "0", "源ノ明朝 JP", "0", "0", "-1.25"];
-        let style = parse_style(settings, TextAlign::Right, TextVerticalAlign::Bottom, TypewriterDirection::FromFirst, TypewriterDirection::FromLast, true, true, true, true).unwrap();
+        let style = parse_style(settings, TextAlign::Right, TextVerticalAlign::Bottom, TypewriterDirection::FromFirst, TypewriterDirection::FromLast, true, true, true, true, ["#FF000000", "3", "#99000000", "4", "4", "3"], false, false).unwrap();
         assert!(style.italic && style.underline && style.strikethrough);
         assert_eq!(style.font_family, "源ノ明朝 JP");
         assert_eq!((style.display_interval_ms, style.hide_interval_ms, style.display_direction, style.hide_direction),
@@ -399,31 +489,47 @@ mod tests {
         let mut values = settings;
         values[1] = "#8000AA1B";
         values[9] = "0.375";
-        let style = parse_style(values, TextAlign::Left, TextVerticalAlign::Top, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false).unwrap();
+        let style = parse_style(values, TextAlign::Left, TextVerticalAlign::Top, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false, ["#FF000000", "3", "#99000000", "4", "4", "3"], false, false).unwrap();
         assert_eq!(style.letter_spacing, 0.375);
 
-        let style = parse_style(values, TextAlign::Right, TextVerticalAlign::Top, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false).unwrap();
+        let style = parse_style(values, TextAlign::Right, TextVerticalAlign::Top, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false, ["#FF000000", "3", "#99000000", "4", "4", "3"], false, false).unwrap();
         assert_eq!((style.fill, style.fill_alpha), (0x00AA1B, 128));
 
         for bad in ["#-0AA1B", "#GGAA1B", "00AA1B", "#1234567"] {
             values[1] = bad;
-            assert!(parse_style(values, TextAlign::Right, TextVerticalAlign::Center, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false).is_err(), "accepted {bad}");
+            assert!(parse_style(values, TextAlign::Right, TextVerticalAlign::Center, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false, ["#FF000000", "3", "#99000000", "4", "4", "3"], false, false).is_err(), "accepted {bad}");
         }
         values[1] = "#00AA1B";
         values[2] = "#80000000";
-        assert!(parse_style(values, TextAlign::Right, TextVerticalAlign::Center, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false).is_err());
+        assert!(parse_style(values, TextAlign::Right, TextVerticalAlign::Center, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false, ["#FF000000", "3", "#99000000", "4", "4", "3"], false, false).is_err());
         values[2] = "#000000";
         values[5] = "100001";
-        assert!(parse_style(values, TextAlign::Left, TextVerticalAlign::Top, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false).is_err());
+        assert!(parse_style(values, TextAlign::Left, TextVerticalAlign::Top, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false, ["#FF000000", "3", "#99000000", "4", "4", "3"], false, false).is_err());
         values[5] = "0";
         for invalid in ["-1", "100000.01", "NaN", "inf"] {
             values[7] = invalid;
-            assert!(parse_style(values, TextAlign::Left, TextVerticalAlign::Top, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false).is_err(), "accepted {invalid}");
+            assert!(parse_style(values, TextAlign::Left, TextVerticalAlign::Top, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false, ["#FF000000", "3", "#99000000", "4", "4", "3"], false, false).is_err(), "accepted {invalid}");
         }
         values[9] = "100000.01";
-        assert!(parse_style(values, TextAlign::Left, TextVerticalAlign::Top, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false).is_err());
+        assert!(parse_style(values, TextAlign::Left, TextVerticalAlign::Top, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false, ["#FF000000", "3", "#99000000", "4", "4", "3"], false, false).is_err());
         values[9] = "NaN";
-        assert!(parse_style(values, TextAlign::Left, TextVerticalAlign::Top, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false).is_err());
+        assert!(parse_style(values, TextAlign::Left, TextVerticalAlign::Top, TypewriterDirection::FromFirst, TypewriterDirection::FromFirst, false, false, false, false, ["#FF000000", "3", "#99000000", "4", "4", "3"], false, false).is_err());
+    }
+
+    #[test]
+    fn additional_paint_controls_validate_only_when_enabled() {
+        let fields = ["36", "#FFFFFF", "#000000", "0", "4", "0", "", "0", "0", "0"];
+        let defaults = ["#FF000000", "3", "#99000000", "4", "4", "3"];
+        let parse = |effects, outer, drop| parse_style(
+            fields, TextAlign::Center, TextVerticalAlign::Bottom, TypewriterDirection::FromFirst,
+            TypewriterDirection::FromLast, false, false, false, false, effects, outer, drop,
+        );
+        assert!(parse(["bad", "0", "bad", "99999", "-99999", "999"], false, false).is_ok());
+        assert!(parse(["bad", "0", "bad", "99999", "-99999", "999"], true, false).is_err());
+        assert!(parse(defaults, false, true).is_ok());
+        let style = parse(["#8000FFFF", "3", "#99000000", "-12", "24", "8"], true, true).unwrap();
+        assert_eq!(style.outer_outline.unwrap().color_argb, 0x8000ffff);
+        assert_eq!(style.drop_shadow.unwrap().x, -12);
     }
 
     #[test]

@@ -5400,6 +5400,7 @@ dependencies = [
  "dynamic-aero2-for-gpui",
  "encoding_rs",
  "gpui",
+ "image",
  "libc",
  "mlua",
  "objc2",

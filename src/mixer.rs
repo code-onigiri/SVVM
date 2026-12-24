@@ -151,6 +151,9 @@ pub(super) fn dialog(
                 .flex()
                 .items_center()
                 .gap(px(8.))
+                .on_scroll_wheel(crate::wheel::control(cx, ("mixer-wheel", field), move |view, steps, _, cx| {
+                    adjust(view, field, steps as f32 * step, cx);
+                }))
                 .child(div().w(px(145.)).child(label))
                 .child(file_button("−", "mixer-down", palette, down).w(px(34.)))
                 .child(div().w(px(70.)).text_center().child(format!("{value:.1}")))

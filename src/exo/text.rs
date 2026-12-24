@@ -68,7 +68,7 @@ pub(super) fn write(clip: &Clip, text: &mut String) -> Result<(), String> {
     let Some(style) = &clip.text_style else { return Ok(()) };
     if style.fill_alpha != u8::MAX || style.outline != 0 || style.outline_width != 0 || style.vertical
         || style.whole_word || style.trim_end_space || style.split_by_character || style.underline
-        || style.strikethrough
+        || style.strikethrough || style.has_paint_layers()
         || style.wrap_width != 0 || style.shadow.is_some() || style.display_interval_ms != 0.
         || style.hide_interval_ms != 0. || style.display_direction != crate::document::TypewriterDirection::FromFirst
         || style.hide_direction != crate::document::TypewriterDirection::FromFirst {

@@ -647,6 +647,8 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
                 outline_width,
                 border_join,
                 shadow,
+                outer_outline: None,
+                drop_shadow: None,
                 line_spacing: spacing.round() as u16,
                 bold: optional_bool(item, "Bold", &label)?,
                 italic: optional_bool(item, "Italic", &label)?,

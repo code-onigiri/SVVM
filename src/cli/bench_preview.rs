@@ -31,13 +31,14 @@ pub(super) fn run(path: &Path, samples: u64) -> Result<(), String> {
     // Warm up the renderer, not the measured frame cache.
     crate::preview_queue::render_frame(&project, 0, 0, true)?;
     crate::preview_queue::invalidate_cache();
+    let snapshot = std::sync::Arc::new(project.clone());
     let start = Instant::now();
     for frame in 0..count {
-        benchmark_frame(&project, frame, true)?;
+        benchmark_frame(&snapshot, frame, true, count)?;
     }
     let fps = count as f64 / start.elapsed().as_secs_f64();
     // Do not charge speculative playback work to the first random seek.
-    crate::preview_queue::finish_read_ahead()?;
+    crate::preview_queue::finish_read_ahead();
     let mut seek = Vec::with_capacity(count as usize);
     let mut hits = Vec::with_capacity(count as usize);
     let mut edits = Vec::with_capacity(count as usize);
@@ -47,7 +48,8 @@ pub(super) fn run(path: &Path, samples: u64) -> Result<(), String> {
         let frame = ((2 * i + 1) as u128 * length as u128 / (2 * count) as u128) as u64;
         for timings in [&mut seek, &mut hits] {
             let start = Instant::now();
-            benchmark_frame(&project, frame, false)?;
+            // Paused seeks, unlike uninterrupted playback, snapshot the current edits.
+            benchmark_frame(&std::sync::Arc::new(project.clone()), frame, false, length)?;
             timings.push(start.elapsed().as_secs_f64() * 1000.);
         }
         let start = Instant::now();
@@ -66,7 +68,11 @@ pub(super) fn run(path: &Path, samples: u64) -> Result<(), String> {
     // SAFETY: getrusage initializes the whole output structure on success.
     let peak_kib = if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
         let rss = unsafe { usage.assume_init() }.ru_maxrss;
-        Some(if cfg!(target_os = "macos") { rss / 1024 } else { rss })
+        Some(if cfg!(target_os = "macos") {
+            rss / 1024
+        } else {
+            rss
+        })
     } else {
         None
     };

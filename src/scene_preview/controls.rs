@@ -90,12 +90,32 @@ pub(super) fn bar(view: &Preview, palette: Palette, cx: &mut Context<Preview>) -
                 cx.listener(move |view, fraction: &f32, _, cx| {
                     view.run(Action::Seek((f64::from(*fraction) * end as f64).round() as u64), cx);
                 }),
-            ).w(px(120.)).flex_shrink_0())
+            ).on_scroll_wheel(cx.listener(move |view, event: &gpui::ScrollWheelEvent, window, cx| {
+                let id = gpui::ElementId::Name("scene-preview-seek".into());
+                let Some(steps) = view.steps.take(event, &id, window.window_handle().window_id()) else { return; };
+                cx.stop_propagation();
+                if steps != 0 {
+                    view.run(Action::Seek(view.frame.saturating_add_signed(steps as i64).min(view.end)), cx);
+                }
+            })).w(px(120.)).flex_shrink_0())
             .child(button("scene-preview-zoom-out", Icon::ZoomOut, "プレビューを縮小", Action::Zoom(-1)))
+            .child(div().min_w(px(42.)).text_size(px(11.)).child(format!("{:.0}%", view.zoom.unwrap_or(view.fit) * 100.))
+                .on_scroll_wheel(cx.listener(|view, event: &gpui::ScrollWheelEvent, window, cx| {
+                    let id = gpui::ElementId::Name("scene-preview-zoom".into());
+                    let Some(steps) = view.steps.take(event, &id, window.window_handle().window_id()) else { return; };
+                    cx.stop_propagation();
+                    if steps != 0 { view.run(Action::Zoom(steps.clamp(-1, 1) as i8), cx); }
+                })))
             .child(button("scene-preview-fit", Icon::Fit, "プレビューを画面に合わせる", Action::Zoom(0)))
             .child(button("scene-preview-zoom-in", Icon::ZoomIn, "プレビューを拡大", Action::Zoom(1)))
             .child(button("scene-preview-slower", Icon::Slower, "再生速度を下げる", Action::Speed(-1)))
-            .child(div().min_w(px(42.)).text_size(px(11.)).child(format!("{}%", view.speed)))
+            .child(div().min_w(px(42.)).text_size(px(11.)).child(format!("{}%", view.speed))
+                .on_scroll_wheel(cx.listener(|view, event: &gpui::ScrollWheelEvent, window, cx| {
+                    let id = gpui::ElementId::Name("scene-preview-speed".into());
+                    let Some(steps) = view.steps.take(event, &id, window.window_handle().window_id()) else { return; };
+                    cx.stop_propagation();
+                    if steps != 0 { view.run(Action::Speed(steps.clamp(-1, 1) as i8), cx); }
+                })))
             .child(button("scene-preview-faster", Icon::Faster, "再生速度を上げる", Action::Speed(1)))
             .child(button("scene-preview-reload", Icon::Reload, "プレビューを再読み込み (F5)", Action::Reload)))
 }

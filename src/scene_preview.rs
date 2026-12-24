@@ -21,13 +21,14 @@ struct Preview {
     playing: bool,
     speed: u16,
     zoom: Option<f32>,
+    pan: gpui::Point<gpui::Pixels>,
+    steps: crate::wheel::Steps,
     fit: f32,
     audio: Option<audio::Playback>,
     clock: Option<gpui::Task<()>>,
     audio_task: Option<gpui::Task<()>>,
     queue: preview_queue::PreviewQueue,
     image: Option<Arc<gpui::RenderImage>>,
-    retired: Option<Arc<gpui::RenderImage>>,
     error: Option<String>,
     menu_position: Option<gpui::Point<gpui::Pixels>>,
     repeat: bool,
@@ -55,8 +56,9 @@ pub(super) fn open(view: &mut Gallery, index: usize, cx: &mut Context<Gallery>) 
                 cx.observe_release(&editor, |this: &mut Preview, _, cx| { this.anchor.set(None); cx.notify(); }).detach();
                 Preview {
                     owner, anchor, focus, revision: (0, 0), frame: 0, owner_frame: 0, end: 0,
-                    fps: [30, 1], playing: false, speed, zoom: None, fit: 1., audio: None,
-                    clock: None, audio_task: None, queue: Default::default(), image: None, retired: None, error: None,
+                    fps: [30, 1], playing: false, speed, zoom: None, pan: gpui::Point::default(),
+                    steps: Default::default(), fit: 1., audio: None,
+                    clock: None, audio_task: None, queue: Default::default(), image: None, error: None,
                     menu_position: None, repeat: false,
                     menu_focus: cx.focus_handle(), first_action: cx.focus_handle().tab_stop(true),
                 }
@@ -127,18 +129,16 @@ impl Preview {
         cx.notify();
         if !self.queue.request(invalidate) { return; }
         cx.spawn(async move |this, cx| {
-            while let Ok(Some((job, project, scene, frame, playing, svg))) = this.update(cx, |view, cx| {
+            while let Ok(Some((job, project, scene, frame, playing))) = this.update(cx, |view, cx| {
                 let job = view.queue.next()?;
                 let (project, scene) = view.snapshot(cx)?;
-                Some((job, project, scene, view.frame, view.playing, cx.svg_renderer()))
+                Some((job, project, scene, view.frame, view.playing))
             }) {
                 let result = cx.background_executor().spawn(async move {
-                    let bytes = preview_queue::render_frame(&project, scene, frame, playing)?;
-                    gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes).to_image_data(svg).map_err(|e| e.to_string())
+                    preview_queue::render_frame(&project, scene, frame, playing)
                 }).await;
                 if this.update(cx, |view, cx| {
                     if !view.queue.accepts(job) { return; }
-                    if view.retired.is_none() { view.retired = view.image.take(); }
                     match result {
                         Ok(image) => { view.image = Some(image); view.error = None; }
                         Err(error) => { view.image = None; view.error = Some(error); }
@@ -221,7 +221,8 @@ impl Preview {
                 self.speed = if step == 0 { 100 } else { rates[index.saturating_add_signed(step as isize).min(rates.len()-1)].0 };
             }
             Action::Zoom(step) => {
-                self.zoom = (step != 0).then(|| (self.zoom.unwrap_or(self.fit) * 1.25f32.powi(step.into())).clamp(0.01, 8.));
+                self.zoom = (step != 0).then(|| (self.zoom.unwrap_or(self.fit) * 1.25f32.powi(step.into())).clamp(self.fit, self.fit.max(8.)));
+                if self.zoom.is_none() { self.pan = gpui::Point::default(); }
                 cx.notify();
                 return;
             }
@@ -240,9 +241,7 @@ impl Render for Preview {
             window.remove_window();
             return div();
         };
-        if let Some(old) = self.retired.take() {
-            window.on_next_frame(move |window, cx| cx.drop_image(old, Some(window)));
-        }
+        crate::track_preview_texture(window, cx, self.image.as_ref());
         if !self.queue.has_requested() { self.sync(cx); }
         let editor = owner.read(cx);
         let palette = editor.theme.palette();
@@ -257,6 +256,10 @@ impl Render for Preview {
         let (_, _, fit) = crate::preview_canvas(size.width.into(), f32::from(size.height) - 58., scene.width, scene.height, None);
         self.fit = fit;
         let scale = self.zoom.unwrap_or(fit);
+        let viewport = gpui::Bounds::new(gpui::point(px(0.), px(24.)), gpui::size(size.width, (size.height - px(58.)).max(px(1.))));
+        let dimensions = (scene.width, scene.height);
+        let canvas = gpui::size(px(dimensions.0 as f32 * scale), px(dimensions.1 as f32 * scale));
+        let pan = crate::clamp_preview_pan(self.pan, crate::preview_pan_limit(canvas, viewport.size));
         div().relative().size_full().flex().flex_col().track_focus(&self.focus).bg(palette.window).text_color(palette.foreground)
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
                 if view.menu_position.is_some() {
@@ -295,6 +298,13 @@ impl Render for Preview {
                 .child(crate::titlebar_button(crate::Icon::Maximize, "最大化 / 元に戻す", "preview-maximize", 28., palette, |_, window, _| window.zoom_window()))
                 .child(crate::titlebar_button(crate::Icon::ClosePane, "閉じる", "preview-close", 32., palette, |_, window, _| window.remove_window())))
             .child(div().flex_1().min_h_0().flex().items_center().justify_center().overflow_hidden().bg(gpui::rgb(0x171717))
+                .on_scroll_wheel(cx.listener(move |view, event: &gpui::ScrollWheelEvent, _, cx| {
+                    if view.menu_position.is_none()
+                        && crate::scroll_preview(event, viewport, dimensions, 8., &mut view.zoom, &mut view.pan) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(gpui::MouseButton::Right, cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
                     view.menu_position = Some(event.position);
                     let first = view.first_action.clone();
@@ -302,7 +312,8 @@ impl Render for Preview {
                     cx.notify();
                     cx.stop_propagation();
                 }))
-                .when_some(self.image.clone(), |d, image| d.child(img(image).flex_none().w(px(scene.width as f32 * scale)).h(px(scene.height as f32 * scale))))
+                .when_some(self.image.clone(), |d, image| d.child(div().relative().flex_none().left(pan.x).top(pan.y)
+                    .child(img(image).flex_none().w(canvas.width).h(canvas.height))))
                 .when_some(self.error.clone(), |d, message| d.child(div().text_color(gpui::white()).child(message))))
             .child(controls::bar(self, palette, cx))
             .when_some(self.menu_position, |root, position| root.child(controls::context_menu(self, position, size.height, palette, cx)))

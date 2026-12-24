@@ -468,7 +468,14 @@ pub(super) fn dialog(
                 div().flex().gap(px(4.)).children(
                     inputs
                         .into_iter()
-                        .map(|input| div().w(px(70.)).child(input)),
+                        .enumerate().map(|(i, input)| {
+                            let (min, max, step) = match i {
+                                0 | 1 => (0., 3200., 1.),
+                                2 | 3 => (2., 3200., 1.),
+                                _ => (0., f64::MAX, 0.1),
+                            };
+                            div().w(px(70.)).on_scroll_wheel(crate::wheel::field(cx, &input, min, max, step)).child(input)
+                        }),
                 ),
             )
             .child(div().child(edit.result.clone()))

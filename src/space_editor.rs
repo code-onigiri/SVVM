@@ -90,7 +90,7 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                 .child(div().text_color(palette.muted).child(format!("再生位置（{}フレーム）から開始し、その位置以降に開始するクリップだけを移動します。", edit.at)))
                 .child(div().flex().items_center().gap(px(8.))
                     .child(div().flex_shrink_0().child("長さ"))
-                    .child(div().flex_1().child(edit.input.clone())))
+                    .child(div().flex_1().on_scroll_wheel(crate::wheel::field(cx, &edit.input, 1., 1000000000., 1.)).child(edit.input.clone())))
                 .child(div().text_color(palette.muted).child("例：30（フレーム）、1.5s（秒）、00:00:02.5（時刻）"))
                 .children(edit.error.as_ref().map(|error| div().text_color(palette.foreground).child(error.clone())))
                 .child(div().flex().justify_end().gap(px(6.))

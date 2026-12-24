@@ -280,7 +280,9 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                     let inputs = edit.inputs.as_ref().unwrap();
                     this.child(div().flex().items_center().gap(px(8.)).child(div().w(px(132.)).flex_shrink_0().child("レイヤー名")).child(div().flex_1().child(inputs[0].0.clone())))
                         .child(div().flex().items_center().gap(px(8.)).child(div().w(px(132.)).flex_shrink_0().child("色（#AARRGGBB）")).child(div().flex_1().child(inputs[1].0.clone())))
-                        .child(div().flex().items_center().gap(px(8.)).child(div().w(px(132.)).flex_shrink_0().child("音量（%）")).child(div().flex_1().child(inputs[2].0.clone())))
+                        .child(div().flex().items_center().gap(px(8.))
+                            .child(div().w(px(132.)).flex_shrink_0().child("音量（%）"))
+                        .child(div().flex_1().on_scroll_wheel(crate::wheel::field(cx, &inputs[2].0, 0., 10000., 1.)).child(inputs[2].0.clone())))
                 })
                 .children(edit.error.map(|error| div().text_color(palette.foreground).child(error)))
                 .child(div().flex().justify_end().gap(px(6.))

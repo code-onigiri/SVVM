@@ -695,8 +695,29 @@ pub(super) fn property(view: &Gallery, palette: Palette, cx: &mut Context<Galler
 
 pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -> impl IntoElement {
     let theme = palette.theme();
-    let input = |index: usize| edit.inputs[index].0.clone();
     let kind = edit.shape.kind;
+    let input = |index: usize| {
+        let bounds = match (kind, index) {
+            (_, 3 | 9) | (ShapeKind::Line, 5) => None,
+            (ShapeKind::ConcentrationLine, 0) => Some((0., f64::from(ConcentrationLineStyle::MAX_SIZE), 1.)),
+            (ShapeKind::ConcentrationLine, _) => Some((0., 100., 1.)),
+            (_, 0 | 1) | (ShapeKind::Line, 2) => Some((0., 8192., 1.)),
+            (ShapeKind::Arrow, 2) => Some((0., 30., 1.)),
+            (ShapeKind::Wedge, 2) | (ShapeKind::Arrow, 5) | (ShapeKind::Star, 4)
+            | (ShapeKind::AudioSpectrum, 13..=16) => Some((0., 100., 1.)),
+            (ShapeKind::Superformula, 4 | 5) => Some((0., 100., 0.1)),
+            (ShapeKind::Fan, 7) => Some((0., 360., 1.)),
+            (ShapeKind::Fan, 8) => Some((-100., 100., 1.)),
+            (ShapeKind::Line, 8) => Some((-100000., 100000., 1.)),
+            (ShapeKind::AudioSpectrum, 4) => Some((0., 1000., 1.)),
+            (ShapeKind::AudioSpectrum, 7) => Some((1., 100000., 1.)),
+            (ShapeKind::AudioSpectrum, 10) => Some((0., 10000., 1.)),
+            (ShapeKind::AudioSpectrum, 11) => Some((f64::from(f32::MIN), f64::from(f32::MAX), 0.1)),
+            (ShapeKind::AudioSpectrum, 12) => Some((0., 10., 0.1)),
+            _ => Some((0., 100000., 1.)),
+        };
+        (&edit.inputs[index].0, bounds)
+    };
     let round_label = match kind {
         ShapeKind::Arrow => "へこみ（0～30%）",
         ShapeKind::Wedge => "へこみ（0～100%）",
@@ -720,16 +741,16 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                             .on_click(cx.listener(move |view, _, _, cx| change_kind(view, choice, cx)))
                     }))))
                 .when(kind == ShapeKind::ConcentrationLine, |form| form
-                    .child(shape_input_row("サイズ（px）", input(0)))
-                    .child(shape_input_row("密度（%）", input(4)))
-                    .child(shape_input_row("太さ（%）", input(5)))
-                    .child(shape_input_row("長さ（%）", input(7)))
-                    .child(shape_input_row("中心幅（%）", input(8)))
-                    .child(shape_input_row("速さ（0～100）", input(1))))
+                    .child(shape_input_row(cx, "サイズ（px）", input(0)))
+                    .child(shape_input_row(cx, "密度（%）", input(4)))
+                    .child(shape_input_row(cx, "太さ（%）", input(5)))
+                    .child(shape_input_row(cx, "長さ（%）", input(7)))
+                    .child(shape_input_row(cx, "中心幅（%）", input(8)))
+                    .child(shape_input_row(cx, "速さ（0～100）", input(1))))
                 .when(kind == ShapeKind::AudioSpectrum, |form| form
-                    .child(shape_input_row("音源ファイルのパス", input(9)))
-                    .child(shape_input_row("音量（%）", input(10)))
-                    .child(shape_input_row("開始位置（秒）", input(11)))
+                    .child(shape_input_row(cx, "音源ファイルのパス", input(9)))
+                    .child(shape_input_row(cx, "音量（%）", input(10)))
+                    .child(shape_input_row(cx, "開始位置（秒）", input(11)))
                     .child(shape_choices("データ", edit.shape.audio_spectrum_data_type, [
                         (AudioSpectrumDataType::Spectrum, "スペクトラム"), (AudioSpectrumDataType::Waveform, "波形"),
                     ], |s, v| s.audio_spectrum_data_type = v, palette, cx))
@@ -737,14 +758,14 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                         (AudioSpectrumChannel::Both, "両方"), (AudioSpectrumChannel::Left, "左"), (AudioSpectrumChannel::Right, "右"),
                     ], |s, v| s.audio_spectrum_channel = v, palette, cx))
                     .when_else(edit.shape.audio_spectrum_data_type == AudioSpectrumDataType::Waveform,
-                        |form| form.child(shape_input_row("表示時間（秒）", input(12)))
-                            .child(shape_input_row("波形分解能（%）", input(13)))
+                        |form| form.child(shape_input_row(cx, "表示時間（秒）", input(12)))
+                            .child(shape_input_row(cx, "波形分解能（%）", input(13)))
                             .child(shape_choices("絶対値", edit.shape.audio_spectrum_absolute, [(false, "オフ"), (true, "オン")],
                                 |s, v| s.audio_spectrum_absolute = v, palette, cx)),
-                        |form| form.child(shape_input_row("周波数分解能", input(4)))
-                            .child(shape_input_row("周波数範囲（%）", input(14)))
-                            .child(shape_input_row("周波数位置（%）", input(15)))
-                            .child(shape_input_row("滑らかさ", input(16))))
+                        |form| form.child(shape_input_row(cx, "周波数分解能", input(4)))
+                            .child(shape_input_row(cx, "周波数範囲（%）", input(14)))
+                            .child(shape_input_row(cx, "周波数位置（%）", input(15)))
+                            .child(shape_input_row(cx, "滑らかさ", input(16))))
                     .child(shape_choices("種類", edit.shape.audio_spectrum_type, [
                         (AudioSpectrumType::Bar, "棒"), (AudioSpectrumType::Blocks, "箱"), (AudioSpectrumType::Bezier, "曲線"),
                     ], |s, v| s.audio_spectrum_type = v, palette, cx))
@@ -759,21 +780,21 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                             |s, v| s.audio_spectrum_line_only = v, palette, cx)))
                     .when(edit.shape.audio_spectrum_type == AudioSpectrumType::Bar ||
                         (edit.shape.audio_spectrum_type == AudioSpectrumType::Bezier && edit.shape.audio_spectrum_line_only),
-                        |form| form.child(shape_input_row("太さ（px）", input(5))))
+                        |form| form.child(shape_input_row(cx, "太さ（px）", input(5))))
                     .when(edit.shape.audio_spectrum_type == AudioSpectrumType::Blocks, |form| form
-                        .child(shape_input_row("ブロック数", input(7)))
-                        .child(shape_input_row("ブロック幅（px）", input(8)))
-                        .child(shape_input_row("ブロック高さ（px）", input(17)))
+                        .child(shape_input_row(cx, "ブロック数", input(7)))
+                        .child(shape_input_row(cx, "ブロック幅（px）", input(8)))
+                        .child(shape_input_row(cx, "ブロック高さ（px）", input(17)))
                         .child(shape_choices("先端のみ", edit.shape.audio_spectrum_edge_only, [(false, "オフ"), (true, "オン")],
                             |s, v| s.audio_spectrum_edge_only = v, palette, cx))))
                 .when(kind == ShapeKind::Line, |form| form.child(line_controls(edit, palette, cx)))
                 .when(!matches!(kind, ShapeKind::Background | ShapeKind::ConcentrationLine) && !(kind == ShapeKind::Line && edit.custom_line_path) && !edit.animated_width, |form| form
-                    .child(shape_input_row("幅", input(0))))
+                    .child(shape_input_row(cx, "幅", input(0))))
                 .when(!matches!(kind, ShapeKind::Background | ShapeKind::ConcentrationLine | ShapeKind::Line) && !edit.animated_height, |form| form
-                    .child(shape_input_row("高さ", input(1))))
+                    .child(shape_input_row(cx, "高さ", input(1))))
                 .when(!matches!(kind, ShapeKind::Background | ShapeKind::ConcentrationLine | ShapeKind::Ellipse | ShapeKind::Fan | ShapeKind::Superformula | ShapeKind::Line | ShapeKind::AudioSpectrum)
                     && !edit.animated_round && !edit.animated_dent, |form| form
-                    .child(shape_input_row(round_label, input(2))))
+                    .child(shape_input_row(cx, round_label, input(2))))
                 .when(edit.animated_round || edit.animated_dent, |form| form
                     .child(div().text_color(palette.muted).child(if edit.animated_round {
                         "角丸は「描画」欄でキーフレームを編集できます。"
@@ -781,8 +802,8 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                 .when(kind == ShapeKind::Background, |form| form
                     .child(div().text_color(palette.muted).child("背景図形は包含するシーンの寸法に合わせて表示されます。")))
                 .when(kind == ShapeKind::Arrow, |form| form
-                    .child(shape_input_row("棒線の長さ（%）", input(4)))
-                    .child(shape_input_row("棒線の太さ（%）", input(5)))
+                    .child(shape_input_row(cx, "棒線の長さ（%）", input(4)))
+                    .child(shape_input_row(cx, "棒線の太さ（%）", input(5)))
                     .child(div().flex().items_center().gap(px(4.)).child("棒線の形")
                         .children([
                             (crate::document::ArrowBarShape::Triangle, "三角形", "arrow-triangle"),
@@ -802,21 +823,21 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                                 cx.notify();
                             }
                         }))))
-                .when(kind == ShapeKind::Fan && !edit.animated_center_angle, |form| form.child(shape_input_row("中心角（°）", input(7))))
-                .when(kind == ShapeKind::Fan && !edit.animated_center_angle_base, |form| form.child(shape_input_row("中心角基準（%）", input(8))))
+                .when(kind == ShapeKind::Fan && !edit.animated_center_angle, |form| form.child(shape_input_row(cx, "中心角（°）", input(7))))
+                .when(kind == ShapeKind::Fan && !edit.animated_center_angle_base, |form| form.child(shape_input_row(cx, "中心角基準（%）", input(8))))
                 .when(kind == ShapeKind::Fan && (edit.animated_center_angle || edit.animated_center_angle_base), |form|
                     form.child("中心角は「描画」欄でキーフレームを編集できます。"))
                 .when(kind == ShapeKind::Superformula && !edit.animated_superformula_m, |form|
-                    form.child(shape_input_row("頂点数", input(4))))
+                    form.child(shape_input_row(cx, "頂点数", input(4))))
                 .when(kind == ShapeKind::Superformula && !edit.animated_superformula_n, |form|
-                    form.child(shape_input_row("丸み", input(5))))
+                    form.child(shape_input_row(cx, "丸み", input(5))))
                 .when(kind == ShapeKind::Superformula && (edit.animated_superformula_m || edit.animated_superformula_n), |form|
                     form.child("頂点数と丸みは「描画」欄でキーフレームを編集できます。"))
                 .when(kind == ShapeKind::Line, |form| {
                     let style = edit.shape.line_style;
                     let caps = [(LineCap::Flat, "平端"), (LineCap::Square, "四角"),
                         (LineCap::Round, "丸"), (LineCap::Triangle, "三角")];
-                    form.when(!edit.animated_line_thickness, |form| form.child(shape_input_row("線の太さ（px）", input(4))))
+                    form.when(!edit.animated_line_thickness, |form| form.child(shape_input_row(cx, "線の太さ（px）", input(4))))
                         .when(edit.animated_line_thickness || edit.animated_line_offset || edit.animated_line_length,
                             |form| form.child("アニメーション中の項目は「描画」欄で編集できます。"))
                         .child(shape_choices("線種", style.dash_style, [
@@ -825,10 +846,10 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                             (LineDashStyle::DashDotDot, "二点鎖線"), (LineDashStyle::Custom, "カスタム"),
                         ], |s, value| s.line_style.dash_style = value, palette, cx))
                         .when(style.dash_style == LineDashStyle::Custom, |form| form
-                            .child(shape_input_row("破線パターン", input(5)))
+                            .child(shape_input_row(cx, "破線パターン", input(5)))
                             .child(div().text_color(palette.muted).child("線と空白の長さを線幅の倍数で指定します。例：10,2,1,2")))
-                        .when(!edit.animated_line_length, |form| form.child(shape_input_row("長さ（%）", input(7))))
-                        .when(!edit.animated_line_offset, |form| form.child(shape_input_row("オフセット（%）", input(8))))
+                        .when(!edit.animated_line_length, |form| form.child(shape_input_row(cx, "長さ（%）", input(7))))
+                        .when(!edit.animated_line_offset, |form| form.child(shape_input_row(cx, "オフセット（%）", input(8))))
                         .child(shape_choices("始点", style.start_cap, caps, |s, value| s.line_style.start_cap = value, palette, cx))
                         .child(shape_choices("終点", style.end_cap, caps, |s, value| s.line_style.end_cap = value, palette, cx))
                         .child(shape_choices("破線の端", style.dash_cap, caps, |s, value| s.line_style.dash_cap = value, palette, cx))
@@ -836,10 +857,10 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                 .when(edit.animated_width || edit.animated_height, |form| form.child("幅と高さは「描画」欄でキーフレームを編集できます。"))
                 .when(edit.animated_stroke, |form| form.child("輪郭線の太さは「描画」欄でキーフレームを編集できます。"))
                 .when(kind.supports_stroke() && !edit.animated_stroke, |form| form
-                    .child(shape_input_row("輪郭線の太さ（px）", input(6)))
+                    .child(shape_input_row(cx, "輪郭線の太さ（px）", input(6)))
                     .child(div().text_color(palette.muted).child("空欄で塗りつぶし、0 で非表示。内側に線を描きます。")))
                 .when(kind == ShapeKind::Star, |form| form
-                    .child(shape_input_row("星形の膨張（%）", input(4)))
+                    .child(shape_input_row(cx, "星形の膨張（%）", input(4)))
                     .child(div().flex().items_center().gap(px(4.))
                         .child(div().w(px(134.)).flex_shrink_0().child("角丸対象"))
                         .child(controls::button("star-round-both", if edit.shape.star_round_target == StarRoundTarget::Both { "✓ 両方" } else { "両方" }, theme).flex_1()
@@ -848,7 +869,7 @@ pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -
                             .on_click(cx.listener(|view, _, _, cx| { if let Some(edit) = &mut view.shape_edit { edit.shape.star_round_target = StarRoundTarget::OuterOnly; cx.notify(); } })))
                         .child(controls::button("star-round-inner", if edit.shape.star_round_target == StarRoundTarget::InnerOnly { "✓ 内側のみ" } else { "内側のみ" }, theme).flex_1()
                             .on_click(cx.listener(|view, _, _, cx| { if let Some(edit) = &mut view.shape_edit { edit.shape.star_round_target = StarRoundTarget::InnerOnly; cx.notify(); } })))))
-                .child(shape_input_row("図形の色", input(3)))
+                .child(shape_input_row(cx, "図形の色", input(3)))
                 .child(edit.picker.panel(true, palette, cx))
                 .child(div().text_color(palette.muted).child("色は #RRGGBB または #AARRGGBB（先頭のAAは不透明度）"))
                 .children(edit.error.as_ref().map(|error| div().text_color(palette.foreground).child(error.clone())))
@@ -886,7 +907,10 @@ fn line_controls(edit: &Edit, palette: Palette, cx: &Context<Gallery>) -> gpui::
             })))))
     .children(["X（px）", "Y（px）", "接線の角度（°）", "入る側の長さ", "出る側の長さ"].into_iter()
         .zip(&edit.point_fields).take(if path.kind == LineKind::CubicBezier { 5 } else { 2 })
-        .map(|(label, (input, _))| shape_input_row(label, input.clone())))
+        .enumerate().map(|(i, (label, (input, _)))| {
+            let min = if i < 3 { -100000. } else { 0. };
+            shape_input_row(cx, label, (input, Some((min, 100000., 1.))))
+        }))
     .child(controls::button("close-line", if path.closed { "✓ 線を閉じる" } else { "線を閉じる" }, theme)
         .on_click(cx.listener(|view, _, _, cx| {
             if let Some(edit) = &mut view.shape_edit { edit.line_path.closed = !edit.line_path.closed; cx.notify(); }
@@ -900,8 +924,8 @@ fn line_controls(edit: &Edit, palette: Palette, cx: &Context<Gallery>) -> gpui::
             }))
     })))
     .when(matches!(path.join, LineJoin::Miter | LineJoin::MiterOrBevel), |form|
-        form.child(shape_input_row("マイター制限（%）", edit.path_miter.0.clone())))
-    .child(shape_input_row("塗り色（AARRGGBB）", edit.path_fill.0.clone()))
+        form.child(shape_input_row(cx, "マイター制限（%）", (&edit.path_miter.0, Some((0., 100000., 1.))))))
+    .child(shape_input_row(cx, "塗り色（AARRGGBB）", (&edit.path_fill.0, None)))
 }
 
 fn shape_choices<T: Copy + PartialEq + 'static, const N: usize>(
@@ -949,7 +973,10 @@ fn parse_stroke_thickness(text: &str) -> Option<Option<f32>> {
     crate::input_number(text).filter(|value| (0.0..=100_000.0).contains(value)).map(Some)
 }
 
-fn shape_input_row(label: &'static str, input: Entity<TextInput>) -> impl IntoElement {
+fn shape_input_row(cx: &Context<Gallery>, label: &'static str,
+    (input, bounds): (&Entity<TextInput>, Option<(f64, f64, f64)>)) -> gpui::Div {
     div().flex().items_center().gap(px(8.)).child(div().w(px(134.)).flex_shrink_0().child(label))
-        .child(div().flex_1().child(input))
+        .child(div().flex_1().child(input.clone()).when_some(bounds, |cell, (min, max, step)| {
+            cell.on_scroll_wheel(crate::wheel::field(cx, input, min, max, step))
+        }))
 }

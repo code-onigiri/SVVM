@@ -547,6 +547,7 @@ fn register_window_menu() {}
 
 fn help_menu(view: &Gallery) -> Builder {
     Builder::default()
+        .item("セットアップの確認…", true, setup::open)
         .item("コマンド検索…", view.packages.enabled("workspace"), plugin_editor::search_commands)
         .item("基本操作…", true, |view, _, _| view.help_page = Some(HelpPage::QuickStart))
         .item("キーボードショートカット…", true, |view, _, _| view.help_page = Some(HelpPage::Shortcuts))

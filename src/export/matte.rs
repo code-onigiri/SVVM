@@ -42,7 +42,7 @@ pub(super) fn prepare<'a>(
                             t.visible = false;
                         }
                     }
-                    render_preview_frame_mode_inner(
+                    render_transition_preview_frame_mode(
                         &layer,
                         frame.saturating_add_signed(offset),
                         &path,
@@ -50,7 +50,6 @@ pub(super) fn prepare<'a>(
                             preserve_alpha: true,
                             ..options
                         },
-                        false,
                     )?;
                     path
                 }

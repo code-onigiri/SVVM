@@ -2039,6 +2039,30 @@ pub enum TextBorderJoin { #[default] Round, MiterOrBevel }
 #[serde(rename_all = "snake_case")]
 pub enum TextShadow { Normal, Light }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TextOuterOutline {
+    pub color_argb: u32,
+    pub width: u16,
+}
+
+impl Default for TextOuterOutline {
+    fn default() -> Self { Self { color_argb: 0xff00_0000, width: 3 } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TextDropShadow {
+    pub color_argb: u32,
+    pub x: i16,
+    pub y: i16,
+    pub blur: u16,
+}
+
+impl Default for TextDropShadow {
+    fn default() -> Self { Self { color_argb: 0x9900_0000, x: 4, y: 4, blur: 3 } }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TypewriterDirection {
@@ -2076,6 +2100,10 @@ pub struct TextStyle {
     pub border_join: TextBorderJoin,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shadow: Option<TextShadow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outer_outline: Option<TextOuterOutline>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drop_shadow: Option<TextDropShadow>,
     pub line_spacing: u16,
     pub alignment: TextAlign,
     pub vertical_alignment: TextVerticalAlign,
@@ -2109,6 +2137,8 @@ impl Default for TextStyle {
             outline_width: 0,
             border_join: TextBorderJoin::Round,
             shadow: None,
+            outer_outline: None,
+            drop_shadow: None,
             line_spacing: 0,
             alignment: TextAlign::Center,
             vertical_alignment: TextVerticalAlign::Center,
@@ -2155,6 +2185,28 @@ impl TextStyle {
     pub(crate) const MAX_FONT_SIZE: u16 = 4096;
     pub(crate) const MAX_OUTLINE: u16 = 1024;
 
+    pub(crate) fn has_paint_layers(&self) -> bool {
+        self.outer_outline.is_some() || self.drop_shadow.is_some()
+    }
+
+    // Layers belong to the glyphs, not the user's independently editable effect stack.
+    pub(crate) fn paint_layers(&self, scale: f32) -> Vec<ClipEffect> {
+        let mut layers = Vec::with_capacity(usize::from(self.outer_outline.is_some()) + usize::from(self.drop_shadow.is_some()));
+        if let Some(edge) = self.outer_outline {
+            layers.push(ClipEffect::Outline {
+                thickness: f32::from(edge.width) * scale, color_argb: edge.color_argb,
+                opacity: 100., x: 0., y: 0., outline_only: false,
+            });
+        }
+        if let Some(shadow) = self.drop_shadow {
+            layers.push(ClipEffect::Shadow {
+                x: (f32::from(shadow.x) * scale).round(), y: (f32::from(shadow.y) * scale).round(),
+                blur: f32::from(shadow.blur) * scale, color_argb: shadow.color_argb, opacity: 100.,
+            });
+        }
+        layers
+    }
+
     pub(crate) fn typewriter(&self) -> bool {
         self.display_interval_ms > 0. || self.hide_interval_ms > 0.
     }
@@ -2169,6 +2221,8 @@ impl TextStyle {
             && self.outline <= 0x00ff_ffff
             && self.outline_width <= Self::MAX_OUTLINE
             && (self.shadow.is_none() || self.outline_width == 0)
+            && self.outer_outline.is_none_or(|edge| (1..=500).contains(&edge.width))
+            && self.drop_shadow.is_none_or(|s| s.x.unsigned_abs() <= 4096 && s.y.unsigned_abs() <= 4096 && s.blur <= 250)
             && self.wrap_width <= 100_000
     }
 }
@@ -8067,13 +8121,20 @@ mod tests {
         assert_eq!(legacy.text_style, None);
         assert!(!serde_json::to_value(&legacy).unwrap().as_object().unwrap().contains_key("text_style"));
         let style = TextStyle { font_family: "源ノ角ゴシック JP".into(), font_size: 512,
-            outline_width: 300, line_spacing: 400, ..Default::default() };
+            outline_width: 300, line_spacing: 400,
+            outer_outline: Some(TextOuterOutline { width: 500, color_argb: 0x80ab_cdef }),
+            drop_shadow: Some(TextDropShadow { x: -4096, y: 4096, blur: 250, color_argb: 0x9900_0000 }),
+            ..Default::default() };
         assert_eq!(serde_json::from_value::<TextStyle>(serde_json::to_value(&style).unwrap()).unwrap(), style);
         let old: TextStyle = serde_json::from_str(r#"{"fill":65280}"#).unwrap();
         assert!(old.font_family.is_empty());
         assert!(serde_json::to_value(&old).unwrap().get("font_family").is_none());
         assert_eq!(old.fill, 0x00ff00);
         assert_eq!(old.fill_alpha, u8::MAX);
+        assert!(!old.has_paint_layers());
+        for field in ["outer_outline", "drop_shadow"] {
+            assert!(serde_json::to_value(&old).unwrap().get(field).is_none());
+        }
         assert!(serde_json::to_value(&old).unwrap().get("fill_alpha").is_none());
         assert!(!old.underline && !old.strikethrough);
         let styled = TextStyle { underline: true, strikethrough: true, ..Default::default() };
@@ -8100,6 +8161,11 @@ mod tests {
             TextStyle { outline: 0x0100_0000, ..Default::default() },
             TextStyle { outline_width: TextStyle::MAX_OUTLINE + 1, ..Default::default() },
             TextStyle { outline_width: 1, shadow: Some(TextShadow::Normal), ..Default::default() },
+            TextStyle { outer_outline: Some(TextOuterOutline { width: 0, ..Default::default() }), ..Default::default() },
+            TextStyle { outer_outline: Some(TextOuterOutline { width: 501, ..Default::default() }), ..Default::default() },
+            TextStyle { drop_shadow: Some(TextDropShadow { x: i16::MIN, ..Default::default() }), ..Default::default() },
+            TextStyle { drop_shadow: Some(TextDropShadow { y: 4097, ..Default::default() }), ..Default::default() },
+            TextStyle { drop_shadow: Some(TextDropShadow { blur: 251, ..Default::default() }), ..Default::default() },
             TextStyle { wrap_width: 100_001, ..Default::default() },
         ] {
             assert!(validate_clip(&Clip {

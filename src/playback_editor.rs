@@ -814,7 +814,13 @@ fn toggle_looped(view: &mut Gallery, clip_id: u64, cx: &mut Context<Gallery>) {
 
 fn field(view: &Gallery, mode: Mode, width: f32, cx: &mut Context<Gallery>) -> Option<gpui::Div> {
     let edit = view.playback_edit.as_ref().filter(|edit| edit.mode == mode && Some(edit.clip_id) == view.selected_clip)?;
+    let (min, max, step) = match mode {
+        Mode::Layer => (0., 999., 1.),
+        Mode::Duration => (1., u64::MAX as f64, 1.),
+        Mode::SourceStart | Mode::TimelineStart => (0., u64::MAX as f64, 1.),
+    };
     Some(div().w(px(width)).flex_shrink_0().child(edit.field.clone())
+        .on_scroll_wheel(crate::wheel::field(cx, &edit.field, min, max, step))
         .on_mouse_down_out(cx.listener(|view, _, window, cx| {
             if view.playback_edit.as_ref().is_some_and(|edit| edit.field.read(cx).context_menu_open()) { return; }
             commit(view, window, cx);
@@ -834,6 +840,17 @@ pub(super) fn timing_value(view: &Gallery, mode: Mode, value: u64, palette: Pale
     controls::button(id, value.to_string(), palette.theme())
         .w(px(67.)).min_w_0().h(px(22.)).px(px(2.)).text_size(px(11.)).focusable().tab_stop(true)
         .on_click(button_click_handler(action.clone())).on_key_down(button_key_handler(action)).into_any_element()
+}
+
+fn shift_source_start(view: &mut Gallery, clip_id: u64, delta: i64, cx: &mut Context<Gallery>) {
+    let Some((_, clip)) = selected_clip_in_project(view).filter(|(_, clip)| clip.id == clip_id) else { return };
+    let source_start_frame = clip.source_start_frame.saturating_add_signed(delta);
+    if source_start_frame != clip.source_start_frame {
+        if let Err(error) = apply(view, EditCommand::SetClipSourceStart { clip_id, source_start_frame }, "素材開始位置を変更しました", cx) {
+            super::report_project_error(view, "素材開始位置を変更できませんでした", error);
+        }
+        cx.notify();
+    }
 }
 
 pub(super) fn property(view: &Gallery, palette: Palette, cx: &mut Context<Gallery>) -> impl IntoElement {
@@ -856,6 +873,9 @@ pub(super) fn property(view: &Gallery, palette: Palette, cx: &mut Context<Galler
                 .focusable().tab_stop(true)
                 .focus(|style| style.border_dashed().border_color(palette.foreground))
                 .on_click(button_click_handler(open_editor))
+                .on_scroll_wheel(crate::wheel::control(cx, "source-start", move |view, steps, _, cx| {
+                    shift_source_start(view, clip_id, i64::from(steps), cx);
+                }))
                 .on_key_down(cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
                     let delta = match event.keystroke.key.as_str() {
                         "up" => 1,
@@ -869,14 +889,7 @@ pub(super) fn property(view: &Gallery, palette: Palette, cx: &mut Context<Galler
                         open(view, Mode::SourceStart, window, cx);
                         return;
                     }
-                    let Some((_, clip)) = selected_clip_in_project(view).filter(|(_, clip)| clip.id == clip_id) else { return };
-                    let old = clip.source_start_frame;
-                    let source_start_frame = old.saturating_add_signed(delta);
-                    if old != source_start_frame {
-                        let _ = apply(view, EditCommand::SetClipSourceStart { clip_id, source_start_frame },
-                            "素材開始位置を変更しました", cx);
-                        cx.notify();
-                    }
+                    shift_source_start(view, clip_id, delta, cx);
                 })).into_any_element() })
             .child(div().flex_1().pl(px(8.)).child(format!("{source_start_frame} フレーム"))));
     }

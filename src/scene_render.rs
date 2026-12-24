@@ -180,6 +180,11 @@ fn export_frames(original: &Project, project: &Project, scene: usize, output: &P
     fs::rename(movie, output).map_err(|e| format!("Could not finalize output file: {e}"))
 }
 
+pub(super) fn flat_preview(project: &Project, scene: usize) -> bool {
+    scene == 0 && project.camera.is_none() && project.additional_scenes.is_empty()
+        && !has_references(project) && !group::has_composites(project)
+}
+
 /// Render a selected scene frame. Frame indices use that scene's rational FPS; referenced
 /// timelines are sampled by elapsed time. Invisible tracks contribute nothing; references
 /// beyond the referenced timeline's clip extent are transparent unless looped.

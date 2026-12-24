@@ -365,13 +365,35 @@ pub(crate) struct Style {
     r#type: Option<String>,
 }
 
+fn local_api(base: &str) -> bool {
+    let Some((_, rest)) = base.split_once("://") else { return false };
+    let authority = rest.split('/').next().unwrap_or_default();
+    matches!(authority, "127.0.0.1" | "localhost" | "[::1]")
+        || authority.rsplit_once(':').is_some_and(|(host, port)| {
+            matches!(host, "127.0.0.1" | "localhost" | "[::1]") && port.parse::<u16>().is_ok()
+        })
+}
+
+pub(crate) fn local_speaker_status(engine: Engine) -> &'static str {
+    let Ok(base) = engine.base_url() else { return "接続先の設定エラー" };
+    if !local_api(&base) { return "外部接続先（確認対象外）"; }
+    match speakers_at(engine, &base) {
+        Ok(list) if !list.is_empty() => "話者を取得済み",
+        Ok(_) => "話者なし",
+        Err(_) => "話者を取得できません",
+    }
+}
+
 pub(crate) fn speakers(engine: Engine) -> Result<Vec<Speaker>, String> {
     if engine == Engine::Plugin { return plugin_speakers(); }
-    let base = engine.base_url()?;
+    speakers_at(engine, &engine.base_url()?)
+}
+
+fn speakers_at(engine: Engine, base: &str) -> Result<Vec<Speaker>, String> {
     let result = (|| match engine {
-        Engine::Coeiroink => coeiroink::speakers(&base),
-        Engine::StyleBertVits2 => style_bert_vits2::speakers(&base),
-        Engine::Irodori => irodori::speakers(&base),
+        Engine::Coeiroink => coeiroink::speakers(base),
+        Engine::StyleBertVits2 => style_bert_vits2::speakers(base),
+        Engine::Irodori => irodori::speakers(base),
         Engine::Plugin => unreachable!(),
         _ => {
             let response = curl("GET", &format!("{base}/speakers"), None, None)?;
@@ -746,6 +768,16 @@ mod tests {
         assert_eq!(permitted_styles(targets, speakers()).unwrap(), [(3, "B / 低音（3）".to_owned())]);
         assert!(permitted_styles("[{}]", speakers()).is_err());
         assert!(permitted_styles("[]", speakers()).is_err());
+    }
+
+    #[test]
+    fn setup_only_queries_local_engine_endpoints() {
+        for url in ["http://localhost:50021", "http://127.0.0.1/path", "http://[::1]:8088/api"] {
+            assert!(local_api(url));
+        }
+        for url in ["https://localhost.example:50021", "http://example.org/127.0.0.1", "http://127.0.0.1.example", "http://[::10]"] {
+            assert!(!local_api(url));
+        }
     }
 
     #[test]

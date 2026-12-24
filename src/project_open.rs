@@ -204,13 +204,19 @@ pub(super) fn dialog(edit: &VideoInfoEdit, dirty: bool, palette: Palette, cx: &m
             .child(div().flex().flex_col().gap(px(8.)).p(px(12.)).text_size(px(12.))
                 .child(div().flex().gap(px(6.)).children(presets))
                 .children(["幅 (px)", "高さ (px)", "フレームレート (fps)"].into_iter().zip(&edit.fields[..3]).map(|(label, (field, _))| {
+                    let bounds = match label {
+                        "幅 (px)" | "高さ (px)" => Some((2., 8192.)),
+                        "フレームレート (fps)" => Some((1., 240.)),
+                        _ => None,
+                    };
                     div().flex().items_center().gap(px(8.)).child(div().w(px(138.)).child(label))
-                        .child(div().flex_1().child(field.clone()))
+                        .child(div().flex_1().when_some(bounds, |row, (min, max)| row.on_scroll_wheel(crate::wheel::field(cx, field, min, max, if max == 8192. { 2. } else { 1. }))).child(field.clone()))
                 }))
                 .child(div().flex().items_center().gap(px(8.)).child(div().w(px(138.)).child("背景色"))
                     .child(div().flex_1().child(edit.fields[3].0.clone())).child(transparent))
-                .child(div().flex().items_center().gap(px(8.)).child(div().w(px(138.)).child("音声 (Hz)"))
-                    .child(div().flex_1().child(edit.fields[4].0.clone()))
+                .child(div().flex().items_center().gap(px(8.))
+                    .child(div().w(px(138.)).child("音声 (Hz)"))
+                    .child(div().flex_1().on_scroll_wheel(crate::wheel::field(cx, &edit.fields[4].0, 8000., 192000., 100.)).child(edit.fields[4].0.clone()))
                     .children(["44100", "48000"].map(|rate| file_button(rate, rate, palette,
                         cx.listener(move |view, _, _, cx| {
                             if let Some(edit) = &mut view.video_info_edit {

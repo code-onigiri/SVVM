@@ -935,6 +935,15 @@ fn configure_body(
                 row = row.child(choices);
             }
             _ => {
+                if matches!(p.kind.as_str(), "int" | "float") {
+                    let focus = edit_focus.clone();
+                    let (min, max) = (p.min.unwrap_or(f64::MIN), p.max.unwrap_or(f64::MAX));
+                    let step = if p.kind == "int" { 1. } else { ((max - min) / 100.).min(0.1) };
+                    if max > min {
+                        row = row.on_scroll_wheel(crate::wheel::field_changed(cx, field, min, max, step,
+                            move |view, cx| preview_attached(view, &focus, cx)));
+                    }
+                }
                 if let (Some(min), Some(max), Ok(n)) = (p.min, p.max, text.parse::<f64>())
                     && max > min
                 {

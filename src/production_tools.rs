@@ -164,8 +164,19 @@ pub(super) fn dialog(edit: &Edit, packages: &packages::Packages, palette: Palett
         .child(controls::pane_header(title, palette.theme()))
         .children(tool.fields().iter().zip(&edit.fields).enumerate().map(|(i, (&(name, kind, _), field))| {
             let input = field.clone();
+            let numeric = match (tool, i) {
+                (Letters, 2) | (Shapes, 5) | (Watch, 2) => Some((0., u64::MAX as f64, 1.)),
+                (Letters, 3) => Some((1., u64::MAX as f64, 1.)),
+                (Shapes, 1) => Some((1., 4096., 1.)),
+                (Shapes, 3 | 4 | 8) => Some((0.01, f64::from(f32::MAX), 0.1)),
+                (Letters, 4 | 5) | (Shapes, 2 | 9 | 10) | (Matte, 1) => Some((f64::from(f32::MIN), f64::from(f32::MAX), 1.)),
+                _ => None,
+            };
             div().flex().items_center().mt(px(5.)).gap(px(5.)).child(div().w(px(184.)).flex_none().child(name))
-                .child(div().flex_1().min_w_0().child(field.clone()))
+                .child(div().flex_1().min_w_0().child(field.clone())
+                    .when_some(numeric.filter(|_| !edit.busy), |cell, (min, max, step)| {
+                        cell.on_scroll_wheel(crate::wheel::field(cx, field, min, max, step))
+                    }))
                 .when(!matches!(kind, Text), |row| row.child(file_button("参照…", ("production-browse", i), palette,
                     cx.listener(move |_, _, _, cx| browse(input.clone(), kind, cx)))))
         }))
