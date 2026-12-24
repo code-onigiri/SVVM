@@ -1,6 +1,6 @@
 # SVVM
 
-SVVM は Linux 向けのデスクトップ動画編集ソフトです。ゆっくりMovieMaker4（YMM4）のプロジェクト（`.ymmp`）の一部を読み込み、編集・書き出しできます。
+SVVM は Linux・macOS 向けのデスクトップ動画編集ソフトです。ゆっくりMovieMaker4（YMM4）のプロジェクト（`.ymmp`）の一部を読み込み、編集・書き出しできます。
 
 > [!NOTE]
 > SVVM は、ゆっくりMovieMaker4（YMM4）との互換性を目指す**非公式のプロジェクト**です。YMM4 の開発者とは関係ありません。人間の指示のもと、生成 AI が開発しました。
@@ -28,7 +28,7 @@ SVVM は Linux 向けのデスクトップ動画編集ソフトです。ゆっ�
 
 </details>
 
-[公開済みの Linux x86-64 版](https://github.com/code-onigiri/SVVM/releases) · [不具合を報告](https://github.com/code-onigiri/SVVM/issues/new/choose)
+[Linux x86-64 版・macOS Apple Silicon 版のダウンロード](https://github.com/code-onigiri/SVVM/releases) · [不具合を報告](https://github.com/code-onigiri/SVVM/issues/new/choose)
 
 ## 主な機能
 
@@ -52,6 +52,14 @@ nix develop --command cargo run --locked -p svvm
 すでにクローン済みの場合は、`git pull` の後に `git submodule update --init --recursive` を実行してください。
 
 初回は依存関係の取得とビルドに時間がかかります。ルート flake は Rust、GPUI の Linux 実行依存（XCB / Wayland / Vulkan など）、FFmpeg / FFplay / ffprobe、DejaVu / Noto CJK フォントを提供します。
+
+### macOS プレビュー版（Apple Silicon、macOS 15 以降）
+
+1. [Homebrew](https://brew.sh/ja/) で `brew install ffmpeg-full fontconfig` を実行します。FFmpeg は同梱していません。
+2. [Releases](https://github.com/code-onigiri/SVVM/releases) から `SVVM-バージョン-macos-arm64.dmg` と `SHA256SUMS` をダウンロードし、`shasum -a 256 SVVM-*-macos-arm64.dmg` の結果を照合してください。
+3. DMG を開き、`SVVM.app` を「アプリケーション」にドラッグします。アドホック署名のみで Apple の公証は受けていません。初回起動をブロックされた場合は、配布元とハッシュを確認した上で「システム設定 → プライバシーとセキュリティ」から該当アプリの起動を許可してください。
+
+Intel Mac は対象外です。Mac の仮想環境での自動検証は実機での GUI、Metal、VideoToolbox の動作を保証しません。
 
 ### macOS（開発用）
 

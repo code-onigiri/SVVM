@@ -2,164 +2,135 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ['v*']
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the tested main commit as a prerelease
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release-linux-x86_64:
-    runs-on: ubuntu-22.04
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           submodules: true
-
       - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config build-essential \
             libasound2-dev libfontconfig1-dev libfreetype-dev libglib2.0-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcursor-dev \
-            libxi-dev libxrandr-dev libxrender-dev libxfixes-dev libxcb1-dev \
+            libxi-dev libxrandr-dev libxrender-dev libxfixes-dev libx11-xcb-dev libxcb1-dev \
             libwayland-dev libgl1-mesa-dev libvulkan-dev libssl-dev
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-
+      - name: Prepare Apple Silicon toolchain
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          xcrun -sdk macosx -find metal
+          xcrun -sdk macosx -find metallib
+          echo 'MACOSX_DEPLOYMENT_TARGET=15.0' >> "$GITHUB_ENV"
+          brew install ffmpeg-full fontconfig
+          echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Build release binary
-        run: cargo build --release --locked -p svvm
-
-      - name: Verify binary
         run: |
-          ./target/release/svvm --help | head -n 20
-          readelf -l ./target/release/svvm | grep -A1 INTERP
-          readelf -d ./target/release/svvm | grep -E 'NEEDED|RPATH|RUNPATH' || true
-          readelf --version-info ./target/release/svvm | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
-
-      - name: Package release assets
-        env:
-          TAG: ${{ github.ref_name }}
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ $GITHUB_REF_TYPE == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          cargo build --release --locked -p svvm
+      - name: Test release and round-trip a caption project
         run: |
-          set -euo pipefail
-          if [[ "$TAG" == v* ]]; then
-            VERSION="${TAG#v}"
-          else
-            VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-          fi
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-
+          cargo test --release --locked -p svvm --bin svvm -- \
+            exo:: plugins::catalog:: native_menu:: shortcuts:: hardware::tests encoder_option_tests \
+            voice::tests::style_choices_use_engine_identity_and_only_spoken_styles project_open::tests::
+          svvm=target/release/svvm
+          "$svvm" --help
+          cat > "$RUNNER_TEMP/input.json" <<'EOF'
+          {"schema_version":1,"title":"SVVM","width":640,"height":360,"frame_rate_num":30,"frame_rate_den":1,"tracks":[{"id":1,"name":"Caption","kind":"text","visible":true,"muted":false,"clips":[{"id":1,"name":"字幕テスト","kind":"text","start_frame":0,"duration_frames":10}]}]}
+          EOF
+          "$svvm" --export-aup2 "$RUNNER_TEMP/input.json" "$RUNNER_TEMP/test.aup2"
+          "$svvm" --import-aup2 "$RUNNER_TEMP/test.aup2" "$RUNNER_TEMP/roundtrip.json"
+          jq -e '.tracks[0].clips[0] | .duration_frames == 10 and .name == "字幕テスト"' "$RUNNER_TEMP/roundtrip.json"
+      - name: Package Linux and source archives
+        if: runner.os == 'Linux'
+        run: |
           bash tools/package-source.sh "SVVM-${VERSION}"
+          stage="dist/SVVM-${VERSION}-linux-x86_64"
+          mkdir -p "$stage/licenses"
+          install -s target/release/svvm "$stage/svvm"
+          "$stage/svvm" --help > /dev/null
+          cp LICENSE DynamicAero2_for_GPUI/upstream/LICENSE.* DynamicAero2_for_GPUI/vendor/xattr/LICENSE-* "$stage/licenses/"
+          tar --owner=0 --group=0 --numeric-owner --mtime=@0 -C dist -czf "$stage.tar.gz" "${stage##*/}"
+      - name: Package and verify Apple Silicon DMG
+        if: runner.os == 'macOS'
+        run: bash tools/package-macos.sh "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ runner.os }}
+          path: |
+            dist/*.tar.gz
+            dist/*.dmg
+          if-no-files-found: error
+          compression-level: 0
 
-          STAGE="dist/SVVM-${VERSION}-linux-x86_64"
-          rm -rf "$STAGE"
-          mkdir -p "$STAGE/licenses"
-          cp -f target/release/svvm "$STAGE/svvm"
-          strip "$STAGE/svvm"
-          cp -f LICENSE "$STAGE/licenses/LICENSE"
-          cp -f DynamicAero2_for_GPUI/upstream/LICENSE.DynamicAero2 "$STAGE/licenses/"
-          cp -f DynamicAero2_for_GPUI/upstream/LICENSE.GPUI "$STAGE/licenses/"
-          cp -f DynamicAero2_for_GPUI/vendor/xattr/LICENSE-APACHE "$STAGE/licenses/"
-          cp -f DynamicAero2_for_GPUI/vendor/xattr/LICENSE-MIT "$STAGE/licenses/"
-
-          tar --owner=0 --group=0 --numeric-owner --mtime=@0 \
-            -C dist -cf - "SVVM-${VERSION}-linux-x86_64" \
-            | gzip -n > "dist/SVVM-${VERSION}-linux-x86_64.tar.gz"
-          rm -rf "$STAGE"
-
-          (
-            cd dist
-            sha256sum "SVVM-${VERSION}-linux-x86_64.tar.gz" "SVVM-${VERSION}.tar.gz" > SHA256SUMS
-            cat SHA256SUMS
-          )
-
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.publish)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub prerelease
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
-          set -euo pipefail
-          REPO="${{ github.repository }}"
-          SHA="${{ github.sha }}"
-          cat > dist/RELEASE_NOTES.md <<EOF
-          Linux 向けのプレリリースです。**ビルド済みの Linux x86-64 版**とソース版を配布しています。
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          tag="v$version"
+          cd dist
+          files=("SVVM-$version-linux-x86_64.tar.gz" "SVVM-$version-macos-arm64.dmg" "SVVM-$version.tar.gz")
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat > notes.md <<EOF
+          Linux x86-64 と macOS Apple Silicon 向けのプレビュー版です。元のプロジェクトと素材はバックアップし、コピーでお試しください。SVVM は YMM4 非公式の動画編集ソフトです。
 
-          > SVVM は、ゆっくりMovieMaker4（YMM4）との互換性を目指す非公式プロジェクトです。YMM4 の開発者とは関係ありません。元の \`.ymmp\` と素材は別に保管し、コピーで作業してください。
+          ### v0.6.0 の主な変更
+          - macOS 版を追加。ネイティブメニュー、Dock アイコン、ショートカットに対応。Linux と macOS でシステムの外観に追従できます。
+          - AviUtl の EXO・.object・AUP・AUP2 の一部を取り込み、字幕を別名保存できます。すべての効果を変換できるわけではありません。
+          - VOICEVOX の streaming_talk 話者に対応し、外部ツール用のプラグインカタログを追加しました。
 
-          ### v0.5.3
-          - 動画設定などのダイアログで二重枠を解消し、タイトルバーにテーマを反映しました。
-          - パネル間の仕切りはドラッグ範囲を保ったまま1pxに変更し、タイムラインのスクロールバーもテーマに合わせました。
+          ### macOS 15 以降（Apple Silicon）
+          1. Homebrew で \`brew install ffmpeg-full fontconfig\` を実行します。FFmpeg は同梱していません。
+          2. \`SVVM-$version-macos-arm64.dmg\` を開き、SVVM.app を「アプリケーション」にドラッグします。
+          3. アドホック署名のみで Apple 未公証です。初回起動がブロックされた場合、配布元と \`shasum -a 256 SVVM-$version-macos-arm64.dmg\` の結果を SHA256SUMS と照合した上で「システム設定 → プライバシーとセキュリティ」から起動を許可してください。
 
-          ### v0.5.2
-          メニューバーに「プラグイン管理」を追加。ウィンドウを広げると一覧も広がり、内側の二重枠をなくしました。
+          GitHub Actions で DMG の署名検証と CPU 書き出しを確認しています。実機の GUI・Metal・VideoToolbox は未検証です。Intel Mac は対象外です。
 
-          ### v0.5.0 の主な変更
-          - パネル配置、独立ウィンドウ、キーボード操作、プレビューと書き出しを改善。
-          - 制作ツールに文字別アニメーション、図形生成、PSD 表情、録画取り込み、EXO 診断などを追加。
-          - SDK Studio で複数入力 WGSL、トランジション、独自パネル、音声解析を試せます。
-          - Spine のリージョンモデルの透過 MOV 変換、台本の WebDAV 同期、OBS ホットキーに対応。
+          ### Linux x86-64
+          \`SVVM-$version-linux-x86_64.tar.gz\` を展開し、中の \`svvm\` を起動してください。glibc 2.35 以上、FreeType、Fontconfig、XCB、xkbcommon、Vulkan ドライバーと FFmpeg（ffprobe・ffplay・drawtext・ass 対応）が必要です。
 
-          ### プラグイン
-          「ツール → プラグイン管理」からサンプルを導入できます。Lua・WebAssembly・外部コマンド・WGSL、移動できるパネル、非破壊映像エフェクトに対応しました。[開発ガイド](https://github.com/${REPO}/blob/${TAG}/plugins/SDK.md)
-          外部コマンドはユーザー権限で動作します。信頼できるものだけ有効にしてください。
-
-          ### Linux x86-64 バイナリ
-          [SVVM-${VERSION}-linux-x86_64.tar.gz](https://github.com/${REPO}/releases/download/${TAG}/SVVM-${VERSION}-linux-x86_64.tar.gz) と [SHA256SUMS](https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS) を同じ場所に保存してください。Rust や Nix によるビルドは不要です。
-
-          \`\`\`sh
-          sha256sum --ignore-missing -c SHA256SUMS
-          tar -xzf SVVM-${VERSION}-linux-x86_64.tar.gz
-          ./SVVM-${VERSION}-linux-x86_64/svvm
-          \`\`\`
-
-          - glibc 2.35 以上、FreeType、Fontconfig、XCB、xkbcommon（X11 連携を含む）、Vulkan ドライバーが必要です。日本語フォントは Noto Sans CJK JP を推奨します。
-          - 動画の編集・再生には FFmpeg（\`ffmpeg\` / \`ffprobe\` / \`ffplay\`、\`drawtext\`・\`ass\` フィルター対応）、音声合成には \`curl\` と利用する音声合成エンジンが別途必要です。
-          - NixOS など標準の ELF ローダーがない環境では下の Nix 手順を利用してください。
-
-          ### ソース版の起動方法
-          Nix（flakes 有効）が必要です。下の \`SVVM-${VERSION}.tar.gz\` と \`SHA256SUMS\` を同じ場所に保存してください（GitHub 自動生成の Source code ではなく添付の tar.gz が検証対象です）。
-
-          \`\`\`sh
-          sha256sum --ignore-missing -c SHA256SUMS
-          tar -xzf SVVM-${VERSION}.tar.gz
-          cd SVVM-${VERSION}
-          nix develop --command cargo run --locked -p svvm
-          \`\`\`
-
-          VOICEVOX を使う場合は別端末で \`nix run .#voicevox\` を実行してください。ほかのエンジンを使う場合は対応する API サーバーを起動してください。立ち絵や音声モデルは同梱しません。
-
-          ### 主な機能・ドキュメント
-          詳しい機能一覧と使い方は [README.md](https://github.com/${REPO}/blob/${TAG}/README.md) をご覧ください。
-
-          ### 編集画面
-
-          ![タイムラインとプレビュー](https://raw.githubusercontent.com/${REPO}/${SHA}/screenshots/timeline.png)
-
-          ![字幕の書式設定](https://raw.githubusercontent.com/${REPO}/${SHA}/screenshots/captions.png)
-
-          ![動画の書き出し](https://raw.githubusercontent.com/${REPO}/${SHA}/screenshots/export.png)
+          ### 共通
+          音声合成エンジンと立ち絵は別途用意してください。プラグインやスクリプトは信頼できるものだけ実行してください。
+          サブモジュールを含むソース版は \`SVVM-$version.tar.gz\` です。[導入・操作方法](https://github.com/$GITHUB_REPOSITORY/blob/$tag/README.md) / [プラグイン SDK](https://github.com/$GITHUB_REPOSITORY/blob/$tag/plugins/SDK.md)
           EOF
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              "dist/SVVM-${VERSION}-linux-x86_64.tar.gz" \
-              "dist/SVVM-${VERSION}.tar.gz" \
-              "dist/SHA256SUMS" --clobber
-            gh release edit "$TAG" --notes-file dist/RELEASE_NOTES.md
-          else
-            gh release create "$TAG" \
-              "dist/SVVM-${VERSION}-linux-x86_64.tar.gz" \
-              "dist/SVVM-${VERSION}.tar.gz" \
-              "dist/SHA256SUMS" \
-              --title "SVVM ${TAG} — Linux プレビュー版" \
-              --notes-file dist/RELEASE_NOTES.md \
-              --prerelease
-          fi
+          gh release create "$tag" "${files[@]}" SHA256SUMS --target "$GITHUB_SHA" \
+            --title "SVVM $tag — Linux / macOS プレビュー版" --notes-file notes.md --prerelease

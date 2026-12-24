@@ -31,6 +31,7 @@
 !/tools/
 /tools/*
 !/tools/package-source.sh
+!/tools/package-macos.sh
 !/tools/aviutl/
 /tools/aviutl/*
 !/tools/aviutl/*.c
