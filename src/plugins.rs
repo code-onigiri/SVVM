@@ -130,9 +130,9 @@ pub(crate) struct Parameter {
 }
 
 pub(crate) fn assets() -> Result<PathBuf, String> {
+    if cfg!(test) { return Ok(PathBuf::from(env!("SVVM_TEST_ASSETS"))); }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut dir = exe.parent().ok_or("実行ファイルの場所が不明です。")?.to_owned();
-    if cfg!(test) && dir.ends_with("deps") { dir.pop(); }
     if cfg!(target_os = "macos") && dir.ends_with("MacOS") { dir.pop(); dir.push("Resources"); }
     Ok(dir.join("svvm-plugins"))
 }

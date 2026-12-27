@@ -175,6 +175,7 @@ fn main() -> std::io::Result<()> {
     let profile = out.ancestors().find(|dir| dir.ends_with("build"))
         .and_then(Path::parent).expect("Cargo build directory missing from OUT_DIR");
     let assets = profile.join("svvm-plugins");
+    println!("cargo:rustc-env=SVVM_TEST_ASSETS={}", assets.display());
     profiles(&assets)?;
     let mut kernels = String::from("&[\n");
     for (id, _) in &providers {
