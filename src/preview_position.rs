@@ -1,7 +1,15 @@
 use super::{Gallery, schedule_preview};
+mod graphs;
+mod mesh;
 mod motion;
+mod nav;
 mod parts;
-mod rotation;
+mod properties;
+mod transform;
+mod workspace;
+pub(crate) use workspace::Workspace;
+use workspace::*;
+pub(super) mod rotation;
 use crate::document::{
     Clip, ClipKind, EditCommand, ItemReplacement, PositionValue, Project, TransformProperty,
 };
@@ -637,6 +645,12 @@ pub(super) fn handle(
     }
     let (track_id, clip) = super::selected_clip_in_project(view)?;
     let viewport = view.mesh_viewport && is_native_model(clip);
+    if viewport
+        && (Workspace::navigating(view)
+            || matches!(view.mesh_ui.tab, Tab::Mesh | Tab::Geometry | Tab::Shading))
+    {
+        return None;
+    }
     if !viewport
         && !view
             .control_points
@@ -1320,7 +1334,7 @@ fn action_button(
     palette: Palette,
     enabled: bool,
     selected: bool,
-    cx: &mut Context<Gallery>,
+    cx: &Context<Gallery>,
     action: impl Fn(&mut Gallery, &mut Window, &mut Context<Gallery>) + 'static,
 ) -> Stateful<gpui::Div> {
     let callback: Rc<super::ButtonAction> =
@@ -1385,20 +1399,17 @@ pub(super) fn viewport_toggle(
     palette: Palette,
     cx: &mut Context<Gallery>,
 ) -> Option<impl IntoElement> {
-    if !supports_viewport(view) {
+    if view.mesh_viewport
+        || !view.packages.enabled("composite")
+        || !super::selected_clip_in_project(view).is_some_and(|(_, c)| {
+            is_native_model(c)
+                || c.ymmp_opaque
+                    .as_ref()
+                    .is_some_and(|o| !o.effects.is_empty())
+        })
+    {
         return None;
     }
-    let enabled = view.mesh_viewport;
-    let label = if enabled {
-        "3Dビューを閉じる"
-    } else {
-        "3Dビューで編集"
-    };
-    let hint = if enabled {
-        "3D編集ビューポートを閉じる"
-    } else {
-        "選択中の3Dモデルを3D編集ビューポートで編集"
-    };
     Some(
         div()
             .id("mesh-viewport-toggle-host")
@@ -1407,18 +1418,15 @@ pub(super) fn viewport_toggle(
             .right(px(6.))
             .child(action_button(
                 "mesh-viewport-toggle",
-                label,
-                hint,
+                "3Dビューで編集",
+                "3Dワークスペースを開く",
                 palette,
                 true,
-                enabled,
+                false,
                 cx,
-                |view, _, cx| {
-                    view.mesh_viewport = !view.mesh_viewport;
-                    if !view.mesh_viewport {
-                        cancel(view, cx);
-                    }
-                    cx.notify();
+                |view, window, cx| {
+                    Workspace::toggle(view, cx);
+                    window.focus(&view.focus_handle);
                 },
             )),
     )
@@ -1716,7 +1724,12 @@ pub(super) fn viewport(
     palette: Palette,
     cx: &mut Context<Gallery>,
 ) -> Option<impl IntoElement> {
-    if !view.mesh_viewport || view.is_playing || view.preview_image.is_none() {
+    if !Workspace::visible(view)
+        || view.is_playing
+        || view.preview_image.is_none()
+        || matches!(view.mesh_ui.tab, Tab::Mesh | Tab::Geometry | Tab::Shading)
+        || Workspace::navigating(view)
+    {
         return None;
     }
     let (track_id, clip) = super::selected_clip_in_project(view)?;
@@ -1883,6 +1896,9 @@ pub(super) fn viewport(
             handle,
         ));
     }
+    if !view.mesh_ui.transforms() {
+        return Some(layer);
+    }
     let mut panel = div()
         .id("mesh-viewport-panel")
         .absolute()
@@ -1922,33 +1938,76 @@ pub(super) fn viewport(
                     .child(clip.name.clone()),
             ),
     );
-    let row = |label: &'static str, value: String| {
-        div()
+    use super::{NumberTarget, Property};
+    let mut rows = div().flex().flex_col().flex_shrink_0().gap(px(2.));
+    for (index, label, unit, target) in [
+        (
+            0,
+            "位置 X",
+            "px",
+            NumberTarget::Transform(Property::PositionX),
+        ),
+        (
+            1,
+            "位置 Y",
+            "px",
+            NumberTarget::Transform(Property::PositionY),
+        ),
+        (
+            4,
+            "奥行 Z",
+            "px",
+            NumberTarget::Transform(Property::PositionZ),
+        ),
+        (2, "拡大率", "%", NumberTarget::Transform(Property::Scale)),
+        (5, "モデル回転 X", "°", NumberTarget::Mesh("LocalRotX")),
+        (6, "モデル回転 Y", "°", NumberTarget::Mesh("LocalRotY")),
+        (
+            3,
+            "描画回転 Z",
+            "°",
+            NumberTarget::Transform(Property::Rotation),
+        ),
+    ] {
+        let editable = match target {
+            NumberTarget::Transform(p) => {
+                view.packages.enabled("motion") || clip.keyframes(p.model_property()).is_empty()
+            }
+            _ => {
+                if index == 5 {
+                    local_x.is_some()
+                } else {
+                    local_y.is_some()
+                }
+            }
+        };
+        let value = target.display_value(view, clip_id, values[index]);
+        let displayed = value + target.origin(view);
+        let row = div()
             .flex()
+            .items_center()
             .justify_between()
-            .gap(px(8.))
-            .child(div().text_color(palette.muted).child(label))
-            .child(div().child(value))
-    };
-    panel = panel.child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .child(row("位置 X", format!("{:.1}", values[0])))
-            .child(row("位置 Y", format!("{:.1}", values[1])))
-            .child(row("奥行 Z", format!("{:.1}", values[4])))
-            .child(row("拡大率", format!("{:.1}%", values[2])))
-            .child(row("回転 Z", format!("{:.1}°", values[3])))
-            .child(row(
-                "回転 X",
-                local_x.map_or_else(|| "—".to_owned(), |_| format!("{:.1}°", values[5])),
+            .h(px(22.))
+            .child(label);
+        rows = rows.child(if editable {
+            row.child(super::number_input(
+                view,
+                clip_id,
+                target,
+                ("mesh-field", index),
+                value,
+                format!("{displayed:.2}{unit}"),
+                2,
+                palette,
+                cx,
             ))
-            .child(row(
-                "回転 Y",
-                local_y.map_or_else(|| "—".to_owned(), |_| format!("{:.1}°", values[6])),
-            )),
-    );
+        } else if matches!(target, NumberTarget::Mesh(_)) {
+            row.child("—")
+        } else {
+            row.child(format!("{displayed:.2}{unit}"))
+        });
+    }
+    panel = panel.child(rows);
     let reset_enabled = !clip.preview_locked && needs_reset(clip, frame);
     let undo_enabled = view.history.can_undo();
     panel = panel.child(
@@ -2104,7 +2163,12 @@ pub(super) fn update(view: &mut Gallery, event: &MouseMoveEvent, cx: &mut Contex
         cancel(view, cx);
         return;
     }
-    let changed = drag.update_target(event.position, view.preview_snap && !event.modifiers.shift);
+    let old = drag.target;
+    drag.update_target(event.position, view.preview_snap && !event.modifiers.shift);
+    if view.mesh_viewport && !event.modifiers.shift {
+        view.mesh_ui.quantize(drag);
+    }
+    let changed = old != drag.target;
     if let Some((recorder, started, last_frame)) = &mut drag.motion {
         let frame = motion::frame_at(
             drag.frame,
@@ -2134,6 +2198,9 @@ pub(super) fn finish(view: &mut Gallery, event: &MouseUpEvent, cx: &mut Context<
         return;
     };
     drag.update_target(event.position, view.preview_snap && !event.modifiers.shift);
+    if view.mesh_viewport && !event.modifiers.shift {
+        view.mesh_ui.quantize(&mut drag);
+    }
     let allowed = view
         .project
         .tracks

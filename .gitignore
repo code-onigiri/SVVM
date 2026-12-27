@@ -52,6 +52,7 @@
 !/src/**/
 !/src/**/*.rs
 !/src/presets.json
+!/src/preview_position/catalog.json
 
 !/.gitmodules
 !/DynamicAero2_for_GPUI

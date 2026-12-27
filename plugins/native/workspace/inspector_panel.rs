@@ -21,6 +21,10 @@ impl Gallery {
         let (selected_track_id, selected_layer_index) =
             selected_metrics.map_or((0, 0), |(track, index, _)| (track, index));
         let selected_item = selected_metrics.map(|(_, _, clip)| clip);
+        if selected_item.is_none() && preview_position::Workspace::visible(self) {
+            return panel.child(div().id("empty-3d-inspector").flex_1().min_h_0().overflow_y_scroll()
+                .child(preview_position::Workspace::create(self,palette,cx)));
+        }
         let displayed_layer = selected_layer_index as u64;
         let displayed_length = if let Some(InspectorDragSession::Length { clip_id, current_duration, .. }) = self.inspector_drag
             && selected == Some(clip_id) {
@@ -133,7 +137,43 @@ impl Gallery {
                         });
                         panel.child(div().id("inspector-properties").flex_1().min_h(px(0.))
                             .flex().flex_col().overflow_y_scroll().pb(px(8.))
+                            .when(preview_position::Workspace::visible(self), |items| items.child(preview_position::Workspace::sidebar(self,clip,palette,cx)))
                             .child(general)
+                            .when(composite && preview_position::supports_viewport(self), |items| {
+                                items.child(inspector_section(self, "3Dモデル", palette, cx, |cx| {
+                                    let mut rows = div().flex().flex_col();
+                                    let shape = clip.ymmp_opaque.as_ref().and_then(|data| data.shape.as_ref());
+                                    let material = shape.is_some_and(|s| s.shape_type2.contains("D3DPrimitive")
+                                        || s.shape_parameter["OverrideMaterial"] == true);
+                                    for (key, label, min, max, unit) in [
+                                        ("LocalRotX", "回転 X", -180., 180., "°"),
+                                        ("LocalRotY", "回転 Y", -180., 180., "°"),
+                                        ("LocalRotZ", "回転 Z", -180., 180., "°"),
+                                        ("ModelScale", "モデル倍率", 0., 300., "%"),
+                                        ("ScaleX", "倍率 X", 0., 200., "%"),
+                                        ("ScaleY", "倍率 Y", 0., 200., "%"),
+                                        ("ScaleZ", "倍率 Z", 0., 200., "%"),
+                                        ("Metallic", "金属度", 0., 1., ""),
+                                        ("Roughness", "粗さ", 0.04, 1., ""),
+                                    ] {
+                                        if !material && matches!(key, "Metallic" | "Roughness") { continue; }
+                                        let target = NumberTarget::Mesh(key);
+                                        let row = inspector_row()
+                                            .child(div().w(px(INSPECTOR_LABEL_WIDTH)).text_right().child(label))
+                                            .child(div().w(px(12.)));
+                                        let Some(saved) = target.current_value(self, clip, self.project.current_frame) else {
+                                            rows = rows.child(row.child("移動方法が未対応"));
+                                            continue;
+                                        };
+                                        let value = target.display_value(self, clip.id, saved);
+                                        rows = rows.child(row
+                                            .child(number_input(self, clip.id, target, key, value, format!("{value:.2}{unit}"), 2, palette, cx))
+                                            .child(div().w(px(6.)))
+                                            .child(target.slider(self, clip.id, (key, clip.id as usize), saved, min, max, 2, palette, cx)));
+                                    }
+                                    rows
+                                }))
+                            })
                             .when(portraits && matches!(clip.kind, ClipKind::Image) && clip.source.is_some()
                                 && !regenerate::generated_pose(clip), |items| {
                                 items.child(inspector_section(self, "立ち絵", palette, cx, |cx| {

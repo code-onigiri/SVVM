@@ -510,6 +510,12 @@ fn parse_physics(
 }
 
 impl Rig {
+    pub(super) fn controls(&self) -> [Vec<String>; 2] {
+        [
+            self.bones.iter().map(|b| b.name.clone()).collect(),
+            self.morphs.iter().map(|m| m.name.clone()).collect(),
+        ]
+    }
     pub(super) fn load(bytes: &[u8], path: &Path, motion: Option<&[u8]>) -> Result<Self, String> {
         let mut rd = Rd::new(bytes);
         if rd.take(4)? != b"PMX " {

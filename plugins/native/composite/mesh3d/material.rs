@@ -28,7 +28,7 @@ fn srgb_to_linear(x: f32) -> f32 {
     }
 }
 
-fn linear(v: &Value) -> [f32; 4] {
+pub(super) fn linear(v: &Value) -> [f32; 4] {
     let mut c = tint(v);
     for x in &mut c[..3] {
         *x = srgb_to_linear(*x);

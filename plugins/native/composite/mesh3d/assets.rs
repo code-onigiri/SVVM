@@ -166,6 +166,7 @@ impl Fit {
 
 pub(super) struct Asset {
     pub names: Vec<String>,
+    pub controls: Arc<[Vec<String>; 2]>,
     pub surfaces: Vec<Draw>,
     rig: Option<pmx::Rig>,
     pub(super) animation: Option<gltf::Animation>,
@@ -180,6 +181,7 @@ impl Asset {
         duration: u64,
     ) -> Result<Self, String> {
         let mut rig = None;
+        let mut controls = Default::default();
         let mut animation = None;
         let single = |mesh| {
             vec![Part {
@@ -225,6 +227,7 @@ impl Asset {
                         })
                         .transpose()?;
                     let mut r = pmx::Rig::load(&bytes, path, motion.as_deref())?;
+                    controls = r.controls();
                     r.configure(
                         shape["EnableIK"] != false,
                         shape["EnableSpringBone"] == true,
@@ -275,6 +278,7 @@ impl Asset {
         };
         Ok(Self {
             names,
+            controls: Arc::new(controls),
             surfaces,
             rig,
             animation,

@@ -7,7 +7,7 @@ files=(
     .gitignore .github/ISSUE_TEMPLATE/bug_report.yml .github/workflows/release.yml LICENSE README.md
     Cargo.toml Cargo.lock build.rs flake.nix flake.lock zundamon.py bench_export.py bench_regression.py tools/package-source.sh tools/check-desktop.sh
     tools/package-macos.sh tools/check-plan.py tools/check-editor.py tools/aviutl/frame.h tools/aviutl/filter_host.c tools/aviutl/test_filter.c
-    assets/svvm.png screenshots/{timeline,captions,export}.png screenshots/demo.gif src/**/*.rs
+    assets/svvm.png screenshots/{timeline,captions,export}.png screenshots/demo.gif src/**/*.rs src/preview_position/catalog.json
     svvm_core/Cargo.toml svvm_core/src/**/*.rs
     plugins/{SDK.md,catalog.json,catalog-v2.json,package.py,dist/*.svvmp,examples/*/plugin.toml}
     plugins/sdk-native/{Cargo.toml,src/lib.rs} plugins/examples/org.svvm.nativecommentary/Cargo.toml

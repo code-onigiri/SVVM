@@ -164,7 +164,7 @@ fn same_asset(a: &Value, b: &Value) -> bool {
     let geometry = |key: &str| {
         !matches!(
             key,
-            "LocalRotX" | "LocalRotY" | "LocalRotZ" | "PartVisibilityData"
+            "LocalRotX" | "LocalRotY" | "LocalRotZ" | "PartVisibilityData" | "_svvm_view"
         )
     };
     a.iter().all(|(k, v)| !geometry(k) || b.get(k) == Some(v))
@@ -189,6 +189,69 @@ pub(crate) fn mesh_part_names(clip: &Clip) -> Vec<String> {
         })
         .map(|entry| entry.asset.names.clone())
         .unwrap_or_default()
+}
+
+pub(crate) fn rig_controls(clip: &Clip) -> Option<Arc<[Vec<String>; 2]>> {
+    let path = clip.source.as_deref()?;
+    let state = STATE.try_lock().ok()?;
+    let entry = state
+        .as_ref()?
+        .cache
+        .iter()
+        .find(|e| e.file.as_ref().is_some_and(|f| f.0 == path))?;
+    Some(entry.asset.controls.clone())
+}
+
+pub(crate) fn editable_mesh(clip: &Clip) -> Result<Value, String> {
+    let (shape, _) = parameters(clip).ok_or("モデルがありません")?;
+    if let Some(text) = shape["EmbeddedMeshData"].as_str().filter(|s| !s.is_empty()) {
+        return serde_json::from_str(&model::embedded_text(text)?).map_err(|e| e.to_string());
+    }
+    let surfaces: Vec<_> = {
+        let state = STATE.try_lock().map_err(|_| "描画中です")?;
+        let entry = state
+            .as_ref()
+            .and_then(|r| {
+                r.cache.iter().find(|e| {
+                    e.file.as_ref().map(|f| f.0.as_str()) == clip.source.as_deref()
+                        && same_asset(&e.shape, shape)
+                })
+            })
+            .ok_or("モデルをプレビューしてください")?;
+        entry
+            .asset
+            .surfaces
+            .iter()
+            .map(|d| (d.name.clone(), d.mesh.clone()))
+            .collect()
+    };
+    if surfaces.is_empty() {
+        return Err("アニメーション中のモデルは静的メッシュに変換できません".into());
+    }
+    let mut points = vec![];
+    let mut faces = vec![];
+    let mut indices = std::collections::HashMap::new();
+    let mut parts = vec![];
+    let mut fp = vec![];
+    for (name, mesh) in surfaces {
+        if faces.len() + mesh.len() / 3 > 50000 {
+            return Err("編集は5万面までです".into());
+        }
+        for tri in mesh.chunks_exact(3) {
+            let face: [usize; 3] = std::array::from_fn(|i| {
+                let pos = [tri[i][0], tri[i][1], tri[i][2]];
+                *indices.entry(pos.map(f32::to_bits)).or_insert_with(|| {
+                    let id = points.len() / 3;
+                    points.extend(pos);
+                    id
+                })
+            });
+            faces.push(face);
+            fp.push(parts.len());
+        }
+        parts.push(name.to_string());
+    }
+    Ok(serde_json::json!({"p":points,"f":faces,"pt":parts,"fp":fp}))
 }
 
 impl Renderer {
@@ -432,6 +495,10 @@ impl Renderer {
             if solid || shape["OverrideMaterial"] == true {
                 d.material[0] = sample("Metallic", 0.).clamp(0., 1.);
                 d.material[1] = sample("Roughness", 0.5).clamp(0.04, 1.);
+                d.extra.coat[1] = sample("Transmission", 0.).clamp(0., 1.);
+                d.extra.coat[2] = sample("Ior", 1.45).clamp(1., 2.5);
+                d.extra.emission = material::linear(&shape["EmissiveColor"]);
+                d.extra.emission[3] = sample("EmissiveIntensity", 0.).max(0.);
             }
             d.material[2] = sample("AmbientIntensity", light[0]).clamp(0., 5.);
             d.material[3] = sample("ShadowStrength", light[1]).clamp(0., 1.);
@@ -691,6 +758,37 @@ fn render(
     }
     if let Some(view) = scene.follow.get().or(scene.camera) {
         camera::apply_scene(&mut draws, &mut lighting, &view)?;
+    }
+    if let Some(view) = clips
+        .iter()
+        .find_map(|clip| parameters(clip)?.0.get("_svvm_view")?.as_array())
+        && view.len() == 8
+    {
+        let n = |i: usize| view[i].as_f64().unwrap_or_default() as f32;
+        let (sy, cy) = n(0).to_radians().sin_cos();
+        let (sx, cx) = n(1).to_radians().sin_cos();
+        for d in &mut draws {
+            let [x, y, z, _] = d.params[0];
+            let z = z * cy - x * sy;
+            d.params[0] = [
+                (x * cy + d.params[0][2] * sy) * n(2) + n(3),
+                (y * cx - z * sx) * n(2) + n(4),
+                y * sx + z * cx,
+                if view[5] == true { 1e7 } else { 1000. },
+            ];
+            for s in &mut d.params[1][..3] {
+                *s *= n(2)
+            }
+            d.params[2][0] += n(1).to_radians();
+            d.params[2][1] += n(0).to_radians();
+            if view[6] == true {
+                d.extra.wire_width = 1.5;
+                d.extra.wire_color = [0., 0.8, 1., 1.];
+            }
+            if view[7] == true {
+                d.params[1][3] *= 0.35;
+            }
+        }
     }
     lighting.post.light = lighting
         .lights

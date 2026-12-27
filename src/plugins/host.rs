@@ -111,6 +111,7 @@ pub(crate) fn launch_with_inputs(
                         || v.clip_drag.is_some()
                         || v.property_drag.is_some()
                         || v.preview_position_drag.is_some()
+                        || v.mesh_ui.editing()
                         || v.inspector_number_drag.is_some()
                     {
                         return Err("実行中にタイムラインが変更されたため、結果を適用しませんでした。".into());

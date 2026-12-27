@@ -1284,6 +1284,7 @@ struct Gallery {
     preview_pan_drag: Option<(gpui::Point<gpui::Pixels>, gpui::Point<gpui::Pixels>)>,
     preview_position_drag: Option<preview_position::Drag>,
     pub(crate) mesh_viewport: bool,
+    mesh_ui: preview_position::Workspace,
     mesh_point: usize,
     extra_media: Option<(String, Option<svvm_renderer::MediaInfo>)>,
     media_metadata: std::collections::HashMap<String, Option<svvm_renderer::MediaInfo>>,
@@ -1977,6 +1978,7 @@ impl Gallery {
                         return;
                     }
                 }
+                if preview_position::Workspace::input_key(this, event, window, cx) { return; }
                 if this.preview_position_drag.is_some() {
                     if key == "escape" {
                         preview_position::cancel(this, cx);
@@ -2154,6 +2156,11 @@ impl Gallery {
                         window.prevent_default();
                         cx.stop_propagation();
                     }
+                    return;
+                }
+                if preview_position::Workspace::key(this, event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
                     return;
                 }
                 if !cfg!(target_os = "macos") && event.keystroke.modifiers.alt && let Some(menu) = match key {
@@ -5436,7 +5443,7 @@ fn bind_dialog_action(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NumberTarget { Field(NumberField), Transform(Property), Endpoint(Property, u64), Effect(usize, usize), Gradient(usize, usize) }
+enum NumberTarget { Field(NumberField), Transform(Property), Endpoint(Property, u64), Effect(usize, usize), Gradient(usize, usize), Mesh(&'static str) }
 
 impl NumberTarget {
     fn frame(self, playhead: u64) -> u64 {
@@ -5470,6 +5477,7 @@ impl NumberTarget {
                 NumberField::EchoAttenuation => clip.echo.attenuation,
                 NumberField::TransitionHold => match clip.transition_style { TransitionStyle::ColorFade { hold, .. } => hold, _ => return None },
             }),
+            Self::Mesh(key) => preview_position::rotation::parameter(clip, frame, key),
             Self::Transform(property) => view.project.value_at(clip.id, property.model_property(), frame),
             Self::Endpoint(property, key) => view.project.keyframe_value(clip.id, property.model_property(), key),
             Self::Effect(index, parameter) => effect_editor::current_value(clip.effect_stack(view.transition_effect_side).get(index)?, parameter, frame),
@@ -5494,8 +5502,13 @@ impl NumberTarget {
                 let (frame, original) = drag.map_or((view.project.current_frame, saved), |(_, _, _, frame, original)| (frame, original));
                 view.inspector_number_drag = (!commit).then_some((clip_id, self, value, frame, original));
                 cx.notify();
+                if matches!(self, Self::Mesh(_)) && (!commit || value == original) {
+                    schedule_preview(view, cx);
+                }
                 if !commit || value == original { return; }
-                self.apply(view, clip_id, frame, value, cx);
+                if !self.apply(view, clip_id, frame, value, cx) && matches!(self, Self::Mesh(_)) {
+                    schedule_preview(view, cx);
+                }
             }))
             .on_scroll_wheel(self.wheel(cx, id, clip_id, decimals))
     }
@@ -5531,6 +5544,7 @@ impl NumberTarget {
     fn apply(self, view: &mut Gallery, clip_id: u64, frame: u64, value: f32, cx: &mut Context<Gallery>) -> bool {
         let Some((_, clip)) = selected_clip_in_project(view).filter(|(_, clip)| clip.id == clip_id) else { return false };
         let (command, sound) = match self {
+            Self::Mesh(key) => (preview_position::rotation::command(&view.project, clip, frame, key, value), false),
             Self::Field(field) => (field.command(clip, value), field.affects_sound()),
             Self::Gradient(index, stop) => (effect_editor::move_stop(clip, view.transition_effect_side, index, stop, value), false),
             Self::Effect(index, parameter) => (effect_editor::change_value(clip, view.transition_effect_side, index, parameter, value, frame),
@@ -5577,6 +5591,7 @@ fn input_number(text: &str) -> Option<f32> {
 }
 
 struct NumberEdit {
+    source: Option<gpui::ElementId>,
     clip_id: u64,
     target: NumberTarget,
     frame: u64,
@@ -5608,7 +5623,9 @@ fn finish_number_edit(view: &mut Gallery, apply: bool, window: &mut Window, cx: 
 
 fn number_input(view: &Gallery, clip_id: u64, target: NumberTarget, id: impl Into<gpui::ElementId>, value: f32,
     label: String, decimals: usize, palette: Palette, cx: &Context<Gallery>) -> gpui::AnyElement {
-    if let Some(edit) = &view.editing && edit.clip_id == clip_id && edit.target == target {
+    let id = id.into();
+    if let Some(edit) = &view.editing && edit.clip_id == clip_id && edit.target == target
+        && edit.source.as_ref().is_none_or(|source| source == &id) {
         let step = match target {
             NumberTarget::Transform(property) | NumberTarget::Endpoint(property, _) => f64::from(property.step().min(1.)),
             _ => 10f64.powi(-(decimals as i32)),
@@ -5622,10 +5639,11 @@ fn number_input(view: &Gallery, clip_id: u64, target: NumberTarget, id: impl Int
                 if view.editing.is_some() { window.prevent_default(); cx.stop_propagation(); }
             })).into_any_element();
     }
+    let source = id.clone();
     let open: Rc<ButtonAction> = Rc::new(cx.listener(move |view, _, window, cx| {
         begin_number_edit(view, clip_id, target, value, window, cx);
+        if let Some(edit) = &mut view.editing { edit.source = Some(source.clone()); }
     }));
-    let id = id.into();
     controls::button(id.clone(), label, palette.theme())
         .on_scroll_wheel(target.wheel(cx, id, clip_id, decimals))
         .w(px(67.)).min_w_0().h(px(22.)).px(px(2.)).text_size(px(11.))
@@ -5642,7 +5660,7 @@ fn begin_number_edit(view: &mut Gallery, clip_id: u64, target: NumberTarget, val
         finish_number_edit(view, matches!(event, TextInputEvent::Submit), window, cx);
     });
     window.focus(&input.read(cx).focus_handle(cx));
-    view.editing = Some(NumberEdit { clip_id, target, frame: target.frame(view.project.current_frame), original: value, input, _subscription: subscription });
+    view.editing = Some(NumberEdit { source: None, clip_id, target, frame: target.frame(view.project.current_frame), original: value, input, _subscription: subscription });
     cx.notify();
 }
 
@@ -7804,6 +7822,8 @@ fn reset_scene_local_state(gallery: &mut Gallery) {
     gallery.shape_edit = None;
     gallery.video_info_edit = None;
     gallery.preview_position_drag = None;
+    gallery.mesh_viewport = false;
+    gallery.mesh_ui = Default::default();
     kill_audio_child(gallery);
 }
 
@@ -8159,6 +8179,7 @@ fn run_editor(startup_path: Option<std::path::PathBuf>, live: bool) {
                 preview_pan_drag: None,
                 preview_position_drag: None,
                 mesh_viewport: false,
+                mesh_ui: Default::default(),
                 mesh_point: 0,
                 extra_media: None,
                 media_metadata: Default::default(),

@@ -427,6 +427,8 @@ fn editor_menu_popup(
             .child(editor_menu_command("レイアウトを開く…", None, false, true, theme, cx, open_layout_preset))
             .child(editor_menu_command("レイアウトを初期化", None, false, true, theme, cx, reset_layout)),
         EditorMenu::Tools => popup
+            .when(view.packages.enabled("composite"), |menu|menu.child(editor_menu_command("3Dワークスペース", None,
+                view.mesh_viewport, true, theme, cx, preview_position::Workspace::open)))
             .children(dock::PANES.map(|pane| {
                 editor_menu_command(pane.title(), None, pane.visible(view), true, theme, cx,
                     move |view, _, cx| pane.set_visible(view, !pane.visible(view), cx))

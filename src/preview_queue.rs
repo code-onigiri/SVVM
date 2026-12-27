@@ -44,7 +44,7 @@ pub(super) fn schedule_preview(view: &mut Gallery, cx: &mut Context<Gallery>) {
 pub(super) fn seek_preview(view: &mut Gallery, cx: &mut Context<Gallery>) {
     // Native providers receive the frame separately. External providers also
     // see the serialized playhead, so keep their full snapshot refresh.
-    if crate::plugins::preview::active() {
+    if crate::plugins::preview::active() || super::preview_position::Workspace::navigating(view) {
         schedule_preview(view, cx);
     } else {
         view.preview_queue.cancel_job();
@@ -116,8 +116,14 @@ pub(super) fn queue_preview(view: &mut Gallery, invalidate: bool, cx: &mut Conte
             let position = view
                 .preview_position_drag
                 .as_ref()
-                .and_then(|drag| drag.command(&view.project));
-            let draft = view.plugin_preview.is_some() || position.is_some();
+                .and_then(|drag| drag.command(&view.project))
+                .or_else(|| {
+                    let (id, super::NumberTarget::Mesh(key), value, frame, _) = view.inspector_number_drag? else { return None };
+                    let (_, clip) = super::selected_clip_in_project(view).filter(|(_, clip)| clip.id == id)?;
+                    super::preview_position::rotation::command(&view.project, clip, frame, key, value).ok()
+                });
+            let navigation = super::preview_position::Workspace::navigating(view);
+            let draft = navigation || view.plugin_preview.is_some() || position.is_some();
             let epoch = CACHE.lock().unwrap().generation;
             let revision = view.autosave_generation;
             // Keep an Arc in the queue so rapid seeks can supersede in-flight
@@ -127,6 +133,10 @@ pub(super) fn queue_preview(view: &mut Gallery, invalidate: bool, cx: &mut Conte
             let fresh = previous.is_none();
             let snapshot = previous.unwrap_or_else(|| {
                 let (mut project, scene) = project_for_render(view);
+                if navigation {
+                    let active = if scene == 0 { &mut project } else { &mut project.additional_scenes[scene-1] };
+                    view.mesh_ui.nav.apply(active);
+                }
                 if let Some((index, id, effect)) = &view.plugin_preview
                     && *index == view.active_scene_index
                     && Some(*id) == view.selected_clip

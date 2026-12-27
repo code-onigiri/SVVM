@@ -8,6 +8,8 @@ impl Gallery {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let (preview_panel_width, preview_height) = self.preview_size();
+        let workspace = preview_position::Workspace::visible(self);
+        let preview_height = if workspace { (preview_height - 28.).max(1.) } else { preview_height };
         let (canvas_width, canvas_height, canvas_zoom) = preview_canvas(
             preview_panel_width,
             preview_height,
@@ -59,6 +61,7 @@ impl Gallery {
                     && self.packages.enabled("workspace"),
                 |canvas| canvas.child(self.preview_guides.overlay()),
             )
+            .children(preview_position::Workspace::overlay(self,palette,cx))
             .children(preview_position::handle(
                 self,
                 [canvas_width, canvas_height],
@@ -77,6 +80,7 @@ impl Gallery {
             .into_any_element();
 
         panel
+            .when(workspace, |panel|panel.child(preview_position::Workspace::toolbar(self,palette,cx)))
             .child(
                 div()
                     .relative()
@@ -121,6 +125,7 @@ impl Gallery {
                         palette.surface
                     })
                     .child(preview)
+                    .children(preview_position::Workspace::canvas(self,palette,cx))
                     .children(preview_position::viewport_toggle(self, palette, cx))
                     .child(preview_zoom_wheel(cx.weak_entity())),
             )

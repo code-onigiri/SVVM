@@ -1,0 +1,645 @@
+use super::*;
+use dynamic_aero2_for_gpui::text_input::{TextInput, TextInputEvent};
+use gpui::{ElementId, Entity, Focusable, Subscription};
+use serde_json::Value;
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tab {
+    #[default]
+    Layout,
+    Mesh,
+    Shading,
+    Geometry,
+    Rig,
+    Stack,
+    Material,
+    Shape,
+    Effects,
+    Camera,
+    Settings,
+}
+
+#[derive(Default)]
+pub(crate) struct Workspace {
+    pub(crate) tab: Tab,
+    pub(super) graphs: graphs::State,
+    pub(super) mesh: mesh::State,
+    pub(crate) nav: nav::State,
+    pub(super) props: properties::State,
+    pub(super) transform: transform::State,
+    outliner: bool,
+    hide_transform: bool,
+    input: Option<Input>,
+    pub(super) snap: Option<f32>,
+    pub(super) angle: Option<f32>,
+}
+
+struct Input {
+    id: ElementId,
+    clip: Option<u64>,
+    input: Entity<TextInput>,
+    _subscription: Subscription,
+    apply: Rc<dyn Fn(&mut Gallery, &str, &mut Context<Gallery>) -> Result<(), &'static str>>,
+}
+
+pub(super) fn model_data(clip: &Clip) -> Option<&Value> {
+    Some(&clip.ymmp_opaque.as_ref()?.shape.as_ref()?.shape_parameter)
+}
+pub(super) fn model_data_mut(clip: &mut Clip) -> Result<&mut Value, &'static str> {
+    let shape = clip
+        .ymmp_opaque
+        .as_mut()
+        .and_then(|opaque| opaque.shape.as_mut())
+        .ok_or("3Dアイテムを選択してください")?;
+    if !shape.shape_parameter.is_object() {
+        return Err("3D設定の形式が不正です");
+    }
+    Ok(&mut shape.shape_parameter)
+}
+
+pub(super) fn edit_model(
+    view: &mut Gallery,
+    id: u64,
+    cx: &mut Context<Gallery>,
+    change: impl FnOnce(&mut Clip) -> Result<(), &'static str>,
+) -> bool {
+    let Some(track) = view
+        .project
+        .tracks
+        .iter()
+        .find(|t| t.clips.iter().any(|c| c.id == id))
+    else {
+        return false;
+    };
+    let Some(original) = track.clips.iter().find(|c| c.id == id) else {
+        return false;
+    };
+    let mut edited = original.clone();
+    if let Err(message) = change(&mut edited) {
+        view.status = message;
+        cx.notify();
+        return false;
+    }
+    if original.preview_locked && edited.preview_locked {
+        view.status = "ロックを解除してください";
+        cx.notify();
+        return false;
+    }
+    let command = EditCommand::ReplaceClips {
+        remove: vec![(track.id, id)],
+        insert: vec![(track.id, edited)],
+        moves: Default::default(),
+    };
+    if let Err(error) = view.history.execute(&mut view.project, command) {
+        crate::report_project_error(view, "3Dの変更を適用できません", error);
+        return false;
+    }
+    crate::schedule_autosave(view, cx);
+    cx.notify();
+    true
+}
+
+pub(super) fn action(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    palette: Palette,
+    cx: &Context<Gallery>,
+    f: impl Fn(&mut Gallery, &mut Window, &mut Context<Gallery>) + 'static,
+) -> Stateful<gpui::Div> {
+    crate::file_button(
+        label,
+        id,
+        palette,
+        cx.listener(move |view, _, window, cx| f(view, window, cx)),
+    )
+    .h(px(22.))
+    .px(px(5.))
+    .text_size(px(11.))
+    .flex_shrink_0()
+}
+
+fn finish_input(
+    view: &mut Gallery,
+    submit: bool,
+    window: &mut Window,
+    cx: &mut Context<Gallery>,
+) -> bool {
+    let Some(edit) = view.mesh_ui.input.take() else {
+        return true;
+    };
+    if submit && edit.clip == view.selected_clip {
+        let text = edit.input.read(cx).text().to_owned();
+        if let Err(message) = (edit.apply)(view, &text, cx) {
+            view.status = message;
+            view.mesh_ui.input = Some(edit);
+            cx.notify();
+            return false;
+        }
+    }
+    window.focus(&view.focus_handle);
+    cx.notify();
+    true
+}
+
+pub(super) fn field(
+    view: &Gallery,
+    id: impl Into<ElementId>,
+    value: String,
+    palette: Palette,
+    cx: &Context<Gallery>,
+    apply: impl Fn(&mut Gallery, &str, &mut Context<Gallery>) -> Result<(), &'static str> + 'static,
+) -> gpui::AnyElement {
+    let id = id.into();
+    if let Some(edit) = &view.mesh_ui.input
+        && edit.id == id
+        && edit.clip == view.selected_clip
+    {
+        return div()
+            .w(px(90.))
+            .flex_none()
+            .child(edit.input.clone())
+            .on_mouse_down_out(cx.listener(|view, _, window, cx| {
+                if view
+                    .mesh_ui
+                    .input
+                    .as_ref()
+                    .is_some_and(|e| e.input.read(cx).context_menu_open())
+                {
+                    return;
+                }
+                if !finish_input(view, true, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation()
+                }
+            }))
+            .into_any_element();
+    }
+    let apply = Rc::new(apply);
+    let label = if value.is_empty() {
+        "…".to_owned()
+    } else {
+        value.clone()
+    };
+    action(id.clone(), label, palette, cx, move |view, window, cx| {
+        let input = cx.new(|cx| {
+            TextInput::new(value.clone(), view.theme, cx)
+                .with_height(22.)
+                .selected()
+        });
+        let subscription = cx.subscribe_in(&input, window, |view, _, event, window, cx| {
+            finish_input(view, matches!(event, TextInputEvent::Submit), window, cx);
+        });
+        window.focus(&input.read(cx).focus_handle(cx));
+        view.mesh_ui.input = Some(Input {
+            id: id.clone(),
+            clip: view.selected_clip,
+            input,
+            _subscription: subscription,
+            apply: apply.clone(),
+        });
+        cx.notify();
+    })
+    .w(px(90.))
+    .min_w_0()
+    .overflow_hidden()
+    .whitespace_nowrap()
+    .into_any_element()
+}
+
+impl Workspace {
+    pub(super) fn quantize(&self, drag: &mut Drag) {
+        for index in [0, 1, 4, 3, 5, 6] {
+            let step = if matches!(index, 0 | 1 | 4) {
+                self.snap
+            } else {
+                self.angle
+            };
+            if let Some(step) = step
+                && drag.original[index] != drag.target[index]
+            {
+                drag.target[index] =
+                    ((drag.target[index] / step).round() * step).clamp(-100000., 100000.);
+            }
+        }
+    }
+    pub(crate) fn editing(&self) -> bool {
+        self.input.is_some()
+    }
+    pub(crate) fn visible(view: &Gallery) -> bool {
+        view.mesh_viewport && view.packages.enabled("composite")
+    }
+    pub(crate) fn navigating(view: &Gallery) -> bool {
+        Self::visible(view) && !view.is_playing && view.mesh_ui.nav.active()
+    }
+    pub(super) fn transforms(&self) -> bool {
+        !self.hide_transform && self.tab == Tab::Layout
+    }
+    pub(super) fn toggle(view: &mut Gallery, cx: &mut Context<Gallery>) {
+        let refresh = Self::navigating(view);
+        view.mesh_viewport = !view.mesh_viewport;
+        if !view.mesh_viewport {
+            cancel(view, cx);
+            view.mesh_ui = Self::default();
+        }
+        if refresh {
+            schedule_preview(view, cx);
+        }
+        cx.notify();
+    }
+    pub(crate) fn open(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
+        if !view.packages.enabled("composite") {
+            return;
+        }
+        window.focus(&view.focus_handle);
+        view.mesh_viewport = true;
+        view.mesh_ui.tab = if supports_viewport(view) {
+            Tab::Layout
+        } else {
+            Tab::Effects
+        };
+        cx.notify();
+    }
+    pub(crate) fn input_key(
+        view: &mut Gallery,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Gallery>,
+    ) -> bool {
+        let Some(edit) = &view.mesh_ui.input else {
+            return false;
+        };
+        if !edit.input.read(cx).is_composing()
+            && (event.keystroke.key == "tab"
+                || event.keystroke.key == "s" && event.keystroke.modifiers.secondary())
+        {
+            return !finish_input(view, true, window, cx);
+        }
+        true
+    }
+    pub(crate) fn key(
+        view: &mut Gallery,
+        event: &gpui::KeyDownEvent,
+        window: &Window,
+        cx: &mut Context<Gallery>,
+    ) -> bool {
+        if !Self::visible(view) || view.is_playing || view.open_menu.is_some() {
+            return false;
+        }
+        let mods = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        if mods.secondary() {
+            if key == "y" && !mods.alt && !mods.shift {
+                crate::run_editor_command(view, crate::EditorCommand::Redo, window, cx);
+                return true;
+            }
+            return false;
+        }
+        if view.mesh_ui.tab == Tab::Mesh && !mods.alt && mesh::key(view, key, mods.shift, cx) {
+            return true;
+        }
+        if !mods.alt && view.mesh_ui.tab == Tab::Layout && transform::key(view, key, cx) {
+            return true;
+        }
+        if nav::key(view, key, mods.shift, mods.alt, cx) {
+            return true;
+        }
+        if mods.alt {
+            return false;
+        }
+        match key {
+            "n" => {
+                view.mesh_ui.tab = Tab::Layout;
+                view.mesh_ui.hide_transform = !view.mesh_ui.hide_transform;
+            }
+            "escape" if view.mesh_ui.tab != Tab::Layout => view.mesh_ui.tab = Tab::Layout,
+            "escape" => Self::toggle(view, cx),
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+    pub(crate) fn toolbar(
+        view: &Gallery,
+        palette: Palette,
+        cx: &mut Context<Gallery>,
+    ) -> gpui::Div {
+        let mut row = div()
+            .id("3d-workspaces")
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
+            .gap(px(2.));
+        for (tab, name) in [
+            (Tab::Layout, "レイアウト"),
+            (Tab::Mesh, "メッシュ"),
+            (Tab::Shading, "シェーディング"),
+            (Tab::Geometry, "ジオメトリノード"),
+            (Tab::Rig, "リグ・アニメ"),
+            (Tab::Stack, "モディファイア"),
+            (Tab::Material, "マテリアル"),
+            (Tab::Shape, "図形・モデル"),
+            (Tab::Effects, "エフェクト"),
+            (Tab::Camera, "視点"),
+            (Tab::Settings, "描画設定"),
+        ] {
+            row = row.child(
+                action_button(
+                    ("3d-tab", tab as usize),
+                    name,
+                    name,
+                    palette,
+                    true,
+                    tab == view.mesh_ui.tab,
+                    cx,
+                    move |v, window, cx| {
+                        if v.mesh_ui.tab != tab {
+                            v.mesh_ui.graphs = Default::default();
+                            v.mesh_ui.transform = Default::default();
+                            if tab == Tab::Layout && v.mesh_ui.nav.active() {
+                                v.mesh_ui.nav = Default::default();
+                                schedule_preview(v, cx);
+                            }
+                        }
+                        v.mesh_ui.tab = tab;
+                        window.focus(&v.focus_handle);
+                        cx.notify();
+                    },
+                )
+                .h(px(22.))
+                .px(px(5.))
+                .flex_none(),
+            );
+        }
+        div()
+            .h(px(28.))
+            .flex_none()
+            .flex()
+            .gap(px(3.))
+            .px(px(4.))
+            .items_center()
+            .bg(palette.surface)
+            .border_b_1()
+            .border_color(palette.border)
+            .child(row)
+            .child(
+                action_button(
+                    "3d-outliner",
+                    "アウトライナー",
+                    "シーンの一覧・階層",
+                    palette,
+                    true,
+                    view.mesh_ui.outliner,
+                    cx,
+                    |v, _, cx| {
+                        v.mesh_ui.outliner = !v.mesh_ui.outliner;
+                        cx.notify()
+                    },
+                )
+                .h(px(22.)),
+            )
+            .child(action("3d-close", "閉じる", palette, cx, |v, _, cx| {
+                Self::toggle(v, cx)
+            }))
+    }
+    pub(crate) fn create(view: &Gallery, p: Palette, cx: &Context<Gallery>) -> gpui::Div {
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .p(px(8.))
+            .child("3Dアイテムを追加");
+        for (i, name) in ["立方体", "光源", "環境", "モデル"].into_iter().enumerate() {
+            panel = panel.child(action(("empty-3d", i), name, p, cx, move |v, _, cx| {
+                properties::add(v, i, cx)
+            }));
+        }
+        for c in view
+            .project
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .filter(|c| c.ymmp_opaque.is_some())
+        {
+            let id = c.id;
+            panel = panel.child(action(
+                ("select-3d", id as usize),
+                c.name.clone(),
+                p,
+                cx,
+                move |v, _, cx| {
+                    crate::select_only(v, Some(id));
+                    v.reveal_selected_layer();
+                    cx.notify()
+                },
+            ));
+        }
+        panel
+    }
+    pub(crate) fn sidebar(
+        view: &Gallery,
+        clip: &Clip,
+        palette: Palette,
+        cx: &mut Context<Gallery>,
+    ) -> gpui::Div {
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(3.))
+            .text_size(px(11.));
+        if view.mesh_ui.outliner || clip.preview_locked || !is_native_model(clip) {
+            panel = panel.child(crate::inspector_section(
+                view,
+                "アウトライナー",
+                palette,
+                cx,
+                |cx| properties::scene(view, clip, palette, cx),
+            ));
+        }
+        let tab = view.mesh_ui.tab;
+        if clip.preview_locked
+            || (!is_native_model(clip)
+                && !matches!(tab, Tab::Settings | Tab::Effects | Tab::Camera))
+        {
+            return panel;
+        }
+        let (label, body) = match tab {
+            Tab::Layout => ("変形・スナップ", transform_panel(view, palette, cx)),
+            Tab::Mesh => ("メッシュ編集", mesh::panel(view, clip, palette, cx)),
+            Tab::Geometry | Tab::Shading => ("ノード編集", graphs::panel(view, clip, palette, cx)),
+            Tab::Camera => ("視点・補助表示", nav::panel(view, clip, palette, cx)),
+            _ => ("3D詳細設定", properties::panel(view, clip, palette, cx)),
+        };
+        panel.child(crate::inspector_section(view, label, palette, cx, |_| {
+            div().flex().flex_col().p(px(5.)).child(body)
+        }))
+    }
+    pub(crate) fn canvas(
+        view: &Gallery,
+        palette: Palette,
+        cx: &mut Context<Gallery>,
+    ) -> Option<gpui::Div> {
+        if !Self::visible(view) || view.is_playing {
+            return None;
+        }
+        let (_, clip) = crate::selected_clip_in_project(view)?;
+        if clip.preview_locked || !is_native_model(clip) {
+            return None;
+        }
+        match view.mesh_ui.tab {
+            Tab::Mesh => Some(mesh::canvas(view, clip, palette, cx)),
+            Tab::Geometry | Tab::Shading => Some(graphs::canvas(view, clip, palette, cx)),
+            _ => None,
+        }
+    }
+    pub(crate) fn overlay(
+        view: &Gallery,
+        palette: Palette,
+        cx: &mut Context<Gallery>,
+    ) -> Option<gpui::Div> {
+        if !Self::visible(view)
+            || view.is_playing
+            || matches!(view.mesh_ui.tab, Tab::Mesh | Tab::Geometry | Tab::Shading)
+        {
+            return None;
+        }
+        let (_, clip) = crate::selected_clip_in_project(view)?;
+        Some(nav::overlay(view, clip, palette, cx).when_some(
+            view.mesh_ui.transform.hint(),
+            |layer, hint| {
+                layer.child(
+                    div()
+                        .absolute()
+                        .bottom(px(4.))
+                        .left(px(6.))
+                        .bg(palette.surface)
+                        .text_color(palette.foreground)
+                        .text_size(px(12.))
+                        .p(px(4.))
+                        .child(hint),
+                )
+            },
+        ))
+    }
+}
+
+fn transform_panel(view: &Gallery, palette: Palette, cx: &mut Context<Gallery>) -> gpui::Div {
+    let mut panel = div().flex().flex_col().gap(px(4.)).child(
+        div()
+            .flex()
+            .gap(px(3.))
+            .child(action_button(
+                "3d-transform",
+                "変形 (N)",
+                "変形パネルを切り替え",
+                palette,
+                true,
+                view.mesh_ui.transforms(),
+                cx,
+                |v, _, cx| {
+                    v.mesh_ui.hide_transform = !v.mesh_ui.hide_transform;
+                    cx.notify()
+                },
+            ))
+            .child(action_button(
+                "3d-undo",
+                "戻す",
+                "Ctrl+Z",
+                palette,
+                view.history.can_undo(),
+                false,
+                cx,
+                |v, w, cx| crate::run_editor_command(v, crate::EditorCommand::Undo, w, cx),
+            ))
+            .child(action_button(
+                "3d-redo",
+                "やり直す",
+                "Ctrl+Y",
+                palette,
+                view.history.can_redo(),
+                false,
+                cx,
+                |v, w, cx| crate::run_editor_command(v, crate::EditorCommand::Redo, w, cx),
+            )),
+    );
+    panel = panel
+        .child(
+            div()
+                .flex()
+                .gap(px(4.))
+                .child(action(
+                    "mesh-local",
+                    if view.mesh_ui.transform.local {
+                        "ローカル (Q)"
+                    } else {
+                        "ワールド (Q)"
+                    },
+                    palette,
+                    cx,
+                    |v, _, cx| {
+                        transform::key(v, "q", cx);
+                    },
+                ))
+                .child(action(
+                    "mesh-keys",
+                    if view.mesh_ui.transform.nearest {
+                        "最寄りのキー"
+                    } else {
+                        "全体編集"
+                    },
+                    palette,
+                    cx,
+                    |v, _, cx| {
+                        v.mesh_ui.transform.nearest = !v.mesh_ui.transform.nearest;
+                        cx.notify()
+                    },
+                )),
+        )
+        .child(
+            div().flex().gap(px(4.)).children(
+                [("g", "移動 G"), ("r", "回転 R"), ("s", "拡縮 S (%)")]
+                    .into_iter()
+                    .map(|(k, label)| {
+                        action(k, label, palette, cx, move |v, w, cx| {
+                            w.focus(&v.focus_handle);
+                            transform::key(v, k, cx);
+                        })
+                    }),
+            ),
+        );
+    for (index, label, value) in [
+        (0, "移動間隔 (px)", view.mesh_ui.snap),
+        (1, "角度間隔 (°)", view.mesh_ui.angle),
+    ] {
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(div().w(px(98.)).child(label))
+                .child(field(
+                    view,
+                    ("3d-snap", index as usize),
+                    value.unwrap_or_default().to_string(),
+                    palette,
+                    cx,
+                    move |v, text, _| {
+                        let n = crate::input_number(text)
+                            .filter(|v| (0.0..=100000.).contains(v))
+                            .ok_or("0～100000 の値を入力してください")?;
+                        let slot = if index == 0 {
+                            &mut v.mesh_ui.snap
+                        } else {
+                            &mut v.mesh_ui.angle
+                        };
+                        *slot = (n > 0.).then_some(n);
+                        Ok(())
+                    },
+                ))
+                .child(div().text_color(palette.muted).child("0: 自動")),
+        );
+    }
+    panel
+}

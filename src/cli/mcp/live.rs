@@ -108,6 +108,7 @@ fn busy(v: &Gallery) -> bool {
         || crate::popup::has_modal(v)
         || v.plugin_busy
         || v.editing.is_some()
+        || v.mesh_ui.editing()
         || v.inline_text_edit.is_some()
         || v.playback_edit.is_some()
         || v.clip_drag.is_some()
