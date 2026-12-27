@@ -145,10 +145,11 @@ fn main() -> ExitCode {
 fn author_and_sample_without_overwriting_input() -> Result<()> {
     let dir = env::temp_dir().join(format!("svvm-core-{}", std::process::id()));
     fs::create_dir(&dir)?;
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     let name = <OsString as std::os::unix::ffi::OsStringExt>::from_vec(b"new-\xff.json".to_vec());
-    #[cfg(not(unix))]
-    let name = "new.json";
+    // APFS rejects invalid UTF-8 filenames.
+    #[cfg(any(not(unix), target_os = "macos"))]
+    let name = "新規プロジェクト.json";
     let a = dir.join(name).into_os_string();
     let b = dir.join("caption.json").into_os_string();
     let c = dir.join("animated.json").into_os_string();

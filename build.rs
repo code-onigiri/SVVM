@@ -171,7 +171,10 @@ fn main() -> std::io::Result<()> {
     }
     let out = env::var_os("OUT_DIR").unwrap();
     let out = Path::new(&out);
-    let assets = out.ancestors().nth(3).unwrap().join("svvm-plugins");
+    // Cargo uses both build/<crate>-<hash>/out and build/<crate>/<hash>/out.
+    let profile = out.ancestors().find(|dir| dir.ends_with("build"))
+        .and_then(Path::parent).expect("Cargo build directory missing from OUT_DIR");
+    let assets = profile.join("svvm-plugins");
     profiles(&assets)?;
     let mut kernels = String::from("&[\n");
     for (id, _) in &providers {
