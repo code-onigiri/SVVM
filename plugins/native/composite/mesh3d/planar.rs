@@ -243,6 +243,52 @@ pub(super) fn geometry(ctx: &mut Ctx, node: &Node, f: FC, d: i32) -> Result<Geo,
                 fan(&mut g, &pts)
             }
         }
+        708 => {
+            // The caption texture is centered. Keep each cell's UVs fixed while
+            // evaluating its transform and alpha in the character's field context.
+            let mat = &g.mats[0];
+            let Some((count, advance)) = mat.extra.text_cells else {
+                return Err("文字分割にはテキストを選択してください".into());
+            };
+            if count > 4096 {
+                return Err("文字分割は4096文字までです".into());
+            }
+            let aspect = mat.extra.plane_aspect;
+            let pitch = fi(ctx, node, "Pitch", f, d);
+            let step = if pitch > 0. {
+                pitch / mat.params[4][0].max(1.)
+            } else {
+                advance
+            };
+            let left = 0.5 - count as f32 * step * 0.5;
+            for i in 0..count {
+                let u = left + i as f32 * step;
+                let center = (u + step * 0.5 - 0.5) * aspect;
+                let field = fc_at(f, point(center, 0.), i);
+                let get = |key| fi(ctx, node, key, field, d);
+                let alpha = get("Opacity").clamp(0., 1.);
+                let scale = get("Scale");
+                if alpha == 0. || scale.abs() < 1e-6 {
+                    continue;
+                }
+                let (sin, cos) = (get("Angle") * DEG).sin_cos();
+                let x = center + get("X");
+                let y = get("Y");
+                let [a, b, c, d] = [[0., 1.], [1., 1.], [1., 0.], [0., 0.]].map(|[s, t]| {
+                    let dx = (s - 0.5) * step * aspect * scale;
+                    let dy = (0.5 - t) * scale;
+                    let id = addv(
+                        &mut g,
+                        point(x + cos * dx - sin * dy, y + sin * dx + cos * dy),
+                        [u + s * step, t],
+                        UZ,
+                    );
+                    g.vs[id as usize].c[3] = alpha;
+                    id
+                });
+                pushq(&mut g, a, b, c, d, 0, false);
+            }
+        }
         702 => return repeat(ctx, node, f, true),
         703 => return repeat(ctx, node, f, false),
         704 => {

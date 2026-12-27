@@ -242,6 +242,7 @@ pub(super) fn entries(
             cx,
             |view, window, cx| {
                 view.inspector_visible = true;
+                view.inspector_tab = "基本";
                 view.collapsed_inspector_sections.remove("全般");
                 playback_editor::open(view, playback_editor::Mode::Duration, window, cx);
             },

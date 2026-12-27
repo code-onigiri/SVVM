@@ -121,6 +121,11 @@ pub(super) fn validate_group(g: &Value, definitions: &Value) -> Result<(), &'sta
                     "FloatParams" => val.as_f64().is_some_and(|x| (x as f32).is_finite()),
                     "IntParams" => val.as_i64().is_some_and(|x| i32::try_from(x).is_ok()),
                     "BoolParams" => val.is_boolean(),
+                    "StringParams" if kind == 600 && k == "Formula" => {
+                        val.as_str().is_some_and(|expr| {
+                            crate::numeric_motion::node_formula(expr, [0., 1.], 0., 0, 0.).is_ok()
+                        })
+                    }
                     "StringParams" if kind == 705 && k == "Points" => {
                         val.as_str().is_some_and(valid_path)
                     }
@@ -199,6 +204,24 @@ pub(crate) fn create(id: u64, start: u64, duration: u64, graph: Value) -> Result
     }))}));
     set(&mut c, graph)?;
     Ok(c)
+}
+pub(super) fn letter_reveal() -> Value {
+    json!({"Nodes":[
+        {"Id":1,"Type":105,"X":0,"Y":0},
+        {"Id":2,"Type":600,"X":220,"Y":0,"StringParams":{"Op":"Multiply"},"FloatParams":{"B":4}},
+        {"Id":3,"Type":102,"X":220,"Y":120},
+        {"Id":4,"Type":600,"X":440,"Y":90,"StringParams":{"Op":"Subtract"}},
+        {"Id":5,"Type":601,"X":660,"Y":90,"FloatParams":{"FromMin":0,"FromMax":6,"ToMin":0,"ToMax":1},"BoolParams":{"Clamp":true}},
+        {"Id":6,"Type":708,"X":880,"Y":90},
+        {"Id":7,"Type":1,"X":1100,"Y":90}
+    ],"Links":[
+        {"FromNodeId":1,"FromSocket":"Index","ToNodeId":2,"ToSocket":"A"},
+        {"FromNodeId":2,"FromSocket":"Value","ToNodeId":4,"ToSocket":"B"},
+        {"FromNodeId":3,"FromSocket":"Frame","ToNodeId":4,"ToSocket":"A"},
+        {"FromNodeId":4,"FromSocket":"Value","ToNodeId":5,"ToSocket":"Value"},
+        {"FromNodeId":5,"FromSocket":"Result","ToNodeId":6,"ToSocket":"Opacity"},
+        {"FromNodeId":6,"FromSocket":"Geometry","ToNodeId":7,"ToSocket":"Geometry"}
+    ]})
 }
 pub(crate) fn preset(name: &str) -> Result<Value, String> {
     let mut nodes = vec![];
@@ -353,10 +376,7 @@ pub(super) fn buttons(p: Palette, cx: &Context<Gallery>) -> gpui::Div {
                         Ok(mut c) => {
                             c.name = format!("ノード：{label}");
                             if crate::insert_visual_clip(v, None, c, cx) {
-                                v.mesh_ui.tab = Tab::Nodes;
-                                v.mesh_ui.graphs.clear_selection();
-                                v.mesh_ui.outliner = false;
-                                graphs::fit(v, cx);
+                                Workspace::select_nodes(v, NodeTab::Planar, cx);
                             }
                         }
                         Err(e) => crate::report_project_error(v, "ノードを作成できません", e),
@@ -370,6 +390,9 @@ mod tests {
     use super::*;
     #[test]
     fn presets_roundtrip_and_media_effects_keep_other_clips_intact() {
+        let mut text = crate::document::clip(2, "初陣", 5, 30, ClipKind::Text);
+        set(&mut text, letter_reveal()).unwrap();
+        assert_eq!(get(&text).unwrap(), letter_reveal());
         for (k, _) in PRESETS {
             let graph = preset(k).unwrap();
             let c = create(1, 7, 30, graph.clone()).unwrap();

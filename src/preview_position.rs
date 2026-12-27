@@ -648,14 +648,14 @@ pub(super) fn handle(
     zoom: f32,
     cx: &mut Context<Gallery>,
 ) -> Option<impl IntoElement> {
-    if view.is_playing || view.preview_image.is_none() || Workspace::graph_open(view) {
+    if view.is_playing || view.preview_image.is_none() || (Workspace::graph_open(view) && view.mesh_ui.hide_settings) {
         return None;
     }
     let (track_id, clip) = super::selected_clip_in_project(view)?;
     let viewport = view.mesh_viewport && is_native_model(clip);
     if viewport
         && (Workspace::navigating(view)
-            || matches!(view.mesh_ui.tab, Tab::Mesh | Tab::Geometry | Tab::Shading))
+            || view.mesh_ui.tab == Tab::Mesh)
     {
         return None;
     }
@@ -1748,7 +1748,7 @@ pub(super) fn viewport(
     if !Workspace::visible(view)
         || view.is_playing
         || view.preview_image.is_none()
-        || matches!(view.mesh_ui.tab, Tab::Mesh | Tab::Geometry | Tab::Shading | Tab::Nodes)
+        || view.mesh_ui.hide_settings || view.mesh_ui.tab == Tab::Mesh
         || Workspace::navigating(view)
     {
         return None;

@@ -1190,6 +1190,7 @@ struct Gallery {
     shortcut_error: Option<String>,
     editing: Option<NumberEdit>,
     collapsed_inspector_sections: BTreeSet<&'static str>,
+    inspector_tab: &'static str,
     project: Project,
     clipboard: Option<crate::clipboard::ClipCopy>,
     effect_clipboard: Option<crate::clipboard::EffectStackCopy>,
@@ -1312,8 +1313,8 @@ struct Gallery {
     thumbnail_pending: bool,
     dock: dock::Dock,
     previous_dock: Option<(dock::Dock, bool, bool)>,
-    panel_bounds: [dock::Rect; 5],
-    detached: [Option<gpui::AnyWindowHandle>; 5],
+    panel_bounds: [dock::Rect; dock::PANES.len()],
+    detached: [Option<gpui::AnyWindowHandle>; dock::PANES.len()],
     menu_window: Option<gpui::WindowId>,
     dialog_host: popup::Host,
     preview_visible: bool,
@@ -2754,6 +2755,20 @@ impl Gallery {
         track_preview_texture(window, cx, preview.as_ref().and(self.preview_image.as_ref()));
         if let Some(panel) = preview {
             panels = panels.child(self.preview_panel(panel, palette, cx));
+        }
+        if let Some(panel) = geometry.panel(EditorPane::Nodes, self, detached, cx) {
+            panels = panels.child(panel.child(preview_position::Workspace::node_canvas(self, palette, cx)));
+        }
+        if let Some(panel) = geometry.panel(EditorPane::NodeSettings, self, detached, cx) {
+            panels = panels.child(panel.child(preview_position::Workspace::node_settings(self, palette, cx)));
+        }
+        if let Some(panel) = geometry.panel(EditorPane::Studio, self, detached, cx) {
+            let body = match selected_clip_in_project(self) {
+                Some((_, clip)) => preview_position::Workspace::sidebar(self, clip, palette, cx),
+                None => preview_position::Workspace::create(self, palette, cx),
+            };
+            panels = panels.child(panel.child(preview_position::Workspace::toolbar(self, palette, cx))
+                .child(div().id("studio-settings").flex_1().min_h_0().overflow_y_scroll().child(body)));
         }
         if let Some(panel) = geometry.panel(EditorPane::Timeline, self, detached, cx) {
             panels = panels.child(self.timeline_panel(panel, palette, cx));
@@ -4842,20 +4857,20 @@ fn preview_zoom_control(view: &Gallery, canvas_zoom: f32, palette: Palette, cx: 
             .focusable().tab_stop(true).focus(|style| style.border_dashed().border_color(palette.foreground))
             .on_click(button_click_handler(edit.clone())).on_key_down(button_key_handler(edit))
     };
+    let wheel = || crate::wheel::number(cx, "preview-zoom-number", |view, delta, _, cx| {
+        let (width, height) = view.preview_size();
+        let (_, _, fit) = preview_canvas(width, height, view.project.width, view.project.height, None);
+        let scale = view.preview_zoom.unwrap_or(fit);
+        let next = (scale * 1.1_f32.powf(delta)).clamp(fit.min(scale), fit.max(MAX_PREVIEW_ZOOM));
+        if next != scale {
+            view.preview_zoom = (next != fit).then_some(next);
+            cx.notify();
+        }
+    });
     div().relative().w(px(68.)).flex_shrink_0().h(px(20.))
-        .on_scroll_wheel(crate::wheel::number(cx, "preview-zoom-number", |view, delta, _, cx| {
-            let (width, height) = view.preview_size();
-            let (_, _, fit) = preview_canvas(width, height, view.project.width, view.project.height, None);
-            let scale = view.preview_zoom.unwrap_or(fit);
-            let next = (scale * 1.1_f32.powf(delta)).clamp(fit, fit.max(MAX_PREVIEW_ZOOM));
-            if next != scale {
-                view.preview_zoom = (next != fit).then_some(next);
-                cx.notify();
-            }
-        }))
         .child(editor_combo_trigger("preview-zoom-select", "", theme, expanded, EditorMenu::PreviewZoom, cx)
-            .size_full().min_w(px(0.)))
-        .child(field)
+            .size_full().min_w(px(0.)).on_scroll_wheel(wheel()))
+        .child(field.on_scroll_wheel(wheel()))
 }
 
 fn set_preview_volume(view: &mut Gallery, volume: u8, cx: &mut Context<Gallery>) {
@@ -8096,6 +8111,7 @@ fn run_editor(startup_path: Option<std::path::PathBuf>, live: bool) {
                 shortcut_error: None,
                 editing: None,
                 collapsed_inspector_sections: BTreeSet::new(),
+                inspector_tab: "基本",
                 caption_edit: None,
                 caption_style: None,
                 effects_edit: None,
@@ -8210,7 +8226,7 @@ fn run_editor(startup_path: Option<std::path::PathBuf>, live: bool) {
                 previous_dock: layout.previous_dock,
                 dock: layout.dock.unwrap_or_else(|| dock::Dock::legacy(layout.preview_width, layout.preview_height, layout.inspector_dock)),
                 panel_bounds: Default::default(),
-                detached: [None; 5],
+                detached: [None; dock::PANES.len()],
                 menu_window: None,
                 dialog_host: Default::default(),
                 preview_visible: layout.preview_visible,

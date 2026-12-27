@@ -21,7 +21,7 @@ pub(crate) fn bake(project: &mut Project, id: u64, property: &str, expr: &str) -
     for frame in start..end {
         let t = (frame - start) as f64 * seconds;
         let at = (clip.source_start_frame as f64 * seconds + t) * bins_per_second;
-        let mut parser = Parser { input: expr.as_bytes(), pos: 0, t, clip, property,
+        let mut parser = Parser { input: expr.as_bytes(), pos: 0, t, source: Some((clip, property)), ab: [0.;2],
             frame: frame as f64, index: (frame - start) as f64,
             volume: peaks.1.get(at as usize).copied().unwrap_or(0.) as f64 };
         let value = parser.expression()?;
@@ -59,8 +59,18 @@ fn property_name(p: TransformProperty) -> &'static str { match p {
     TransformProperty::TextSpacing => "text_spacing", TransformProperty::TextWidth => "text_width",
 } }
 
+pub(crate) fn node_formula(expr: &str, ab: [f32; 2], frame: f32, index: i32, seconds: f32) -> Result<f32, String> {
+    if expr.len() > 128 || !expr.is_ascii() { return Err("半角128文字以内で入力してください".into()); }
+    let mut parser = Parser { input: expr.as_bytes(), pos: 0, t: seconds.into(), frame: frame.into(),
+        index: index.into(), volume: 0., source: None, ab: ab.map(f64::from) };
+    let result = parser.expression()?;
+    parser.space();
+    if parser.pos != expr.len() { return Err("式の末尾が不正です".into()); }
+    Ok(result as f32)
+}
+
 struct Parser<'a> { input: &'a [u8], pos: usize, t: f64, frame: f64, index: f64, volume: f64,
-    clip: &'a crate::document::Clip, property: TransformProperty }
+    source: Option<(&'a crate::document::Clip, TransformProperty)>, ab: [f64;2] }
 impl Parser<'_> {
     fn space(&mut self) { while self.input.get(self.pos).is_some_and(u8::is_ascii_whitespace) { self.pos += 1; } }
     fn expression(&mut self) -> Result<f64, String> { let mut n = self.term()?; loop { self.space(); match self.input.get(self.pos) { Some(b'+') => { self.pos += 1; n += self.term()? }, Some(b'-') => { self.pos += 1; n -= self.term()? }, _ => break } } Ok(n) }
@@ -70,14 +80,22 @@ impl Parser<'_> {
         if self.input.get(self.pos) == Some(&b'-') { self.pos += 1; return Ok(-self.atom()?); }
         if self.input.get(self.pos) == Some(&b'(') { self.pos += 1; let n = self.expression()?; self.space(); if self.input.get(self.pos) != Some(&b')') { return Err("Expected ')'".into()); } self.pos += 1; return Ok(n); }
         let rest = std::str::from_utf8(&self.input[self.pos..]).map_err(|_| "Invalid expression")?;
-        if let Some(arg) = rest.strip_prefix("prop(") {
+        if self.source.is_none() {
+            match rest.as_bytes().first() {
+                Some(b'A' | b'a') => { self.pos += 1; return Ok(self.ab[0]); }
+                Some(b'B' | b'b') => { self.pos += 1; return Ok(self.ab[1]); }
+                _ => {}
+            }
+        }
+        if let Some((clip, property)) = self.source && let Some(arg) = rest.strip_prefix("prop(") {
             let (name, _) = arg.split_once(')').ok_or("Expected ')'")?;
             let source = parse_property(name.trim())?;
-            if source == self.property || !self.clip.supports_property(source) { return Err("Self reference or unsupported property".into()); }
+            if source == property || !clip.supports_property(source) { return Err("Self reference or unsupported property".into()); }
             self.pos += 6 + name.len();
-            return Ok(self.clip.value_at(source, self.frame as u64) as f64);
+            return Ok(clip.value_at(source, self.frame as u64) as f64);
         }
         for (name, value) in [("frame", self.frame), ("index", self.index), ("volume", self.volume), ("t", self.t)] {
+            if name == "volume" && self.source.is_none() { continue; }
             if rest.starts_with(name) && rest.as_bytes().get(name.len()).is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_') { self.pos += name.len(); return Ok(value); }
         }
         for (name, fun) in [("sin", f64::sin as fn(f64)->f64), ("cos", f64::cos)] {

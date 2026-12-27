@@ -458,10 +458,14 @@ fn tools_menu(view: &Gallery) -> Builder {
             .map(move |command| (plugin, command))
     });
     Builder::default()
+        .item("3Dワークスペース", enabled("composite"), crate::preview_position::Workspace::open)
+        .item("ノードエディター", enabled("composite"), crate::preview_position::Workspace::open_nodes)
         .fold(dock::PANES, |menu, pane| {
             let available = match pane {
                 EditorPane::Dialogue => enabled("dialogue"),
                 EditorPane::Media => enabled("library"),
+                EditorPane::Nodes | EditorPane::NodeSettings => crate::preview_position::Workspace::node_mode(view),
+                EditorPane::Studio => crate::preview_position::Workspace::visible(view),
                 _ => true,
             };
             menu.check(pane.title(), pane.visible(view), available, move |view, _, cx| pane.set_visible(view, !pane.visible(view), cx))

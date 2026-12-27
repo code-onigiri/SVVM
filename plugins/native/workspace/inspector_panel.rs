@@ -21,10 +21,6 @@ impl Gallery {
         let (selected_track_id, selected_layer_index) =
             selected_metrics.map_or((0, 0), |(track, index, _)| (track, index));
         let selected_item = selected_metrics.map(|(_, _, clip)| clip);
-        if selected_item.is_none() && preview_position::Workspace::visible(self) {
-            return panel.child(div().id("empty-3d-inspector").flex_1().min_h_0().overflow_y_scroll()
-                .child(preview_position::Workspace::create(self,palette,cx)));
-        }
         let displayed_layer = selected_layer_index as u64;
         let displayed_length = if let Some(InspectorDragSession::Length { clip_id, current_duration, .. }) = self.inspector_drag
             && selected == Some(clip_id) {
@@ -116,7 +112,29 @@ impl Gallery {
                                     "プレビュー操作のロックを解除", "unlock-portrait", palette,
                                     cx.listener(|view, _, _, cx| set_preview_lock(view, true, Some(false), cx))))));
                         }
-                        let general = inspector_section(self, "全般", palette, cx, |cx| {
+                        let drawing = clip.transition.is_none() && !matches!(clip.kind, ClipKind::Audio) && !clip.is_expression();
+                        let sound = audio && (clip.supports_echo() || (clip.transition.is_none() && matches!(clip.kind, ClipKind::Audio | ClipKind::Video)));
+                        let media = if matches!(clip.kind, ClipKind::Text) { "文字" } else { "素材" };
+                        let tabs = [
+                            ("基本", true), ("描画", drawing), ("3D", composite && preview_position::supports_viewport(self)),
+                            (media, clip.transition.is_none() && (if clip.layer_item.is_some() { composite }
+                                else if matches!(clip.kind, ClipKind::Text) { text } else { generators || clip.shape.is_none() })),
+                            ("音声", sound), ("効果", effects && (!matches!(clip.kind, ClipKind::Audio) || clip.supports_audio_effects())),
+                            ("すべて", true),
+                        ];
+                        let tab = tabs.iter().position(|&(label, show)| show && self.inspector_tab == label).unwrap_or(0);
+                        let active = tabs[tab].0;
+                        let show = |label: &str| active == "すべて" || active == label;
+                        let mut bar = div().flex().flex_wrap().flex_none().gap(px(2.)).p(px(3.));
+                        for (i, (label, available)) in tabs.into_iter().enumerate() {
+                            if !available { continue; }
+                            bar = bar.child(file_button(label, ("property-tab", i), palette,
+                                cx.listener(move |view, _, _, cx| {
+                                    view.inspector_tab = label;
+                                    cx.notify();
+                                })).when(label == active, |b| b.bg(palette.pressed)).px(px(6.)).h(px(22.)));
+                        }
+                        let general = show("基本").then(|| inspector_section(self, "全般", palette, cx, |cx| {
                             div().flex().flex_col()
                                 .child(inspector_frame_row(self, clip, right_panel_width, inspector.x, palette, cx))
                                 .child(inspector_layer_row(self, displayed_layer, right_panel_width, inspector.x, palette, cx))
@@ -134,12 +152,11 @@ impl Gallery {
                                     "clip-waveform", "波形を表示", clip.waveform_enabled, palette,
                                     Rc::new(cx.listener(|view, _, _, cx| toggle_clip_waveform(view, cx))),
                                 )))
-                        });
-                        panel.child(div().id("inspector-properties").flex_1().min_h(px(0.))
+                        }));
+                        panel.child(bar).child(div().id(("inspector-properties", tab)).flex_1().min_h(px(0.))
                             .flex().flex_col().overflow_y_scroll().pb(px(8.))
-                            .when(preview_position::Workspace::visible(self), |items| items.child(preview_position::Workspace::sidebar(self,clip,palette,cx)))
-                            .child(general)
-                            .when(composite && preview_position::supports_viewport(self), |items| {
+                            .children(general)
+                            .when(show("3D") && composite && preview_position::supports_viewport(self), |items| {
                                 items.child(inspector_section(self, "3Dモデル", palette, cx, |cx| {
                                     let mut rows = div().flex().flex_col();
                                     let shape = clip.ymmp_opaque.as_ref().and_then(|data| data.shape.as_ref());
@@ -174,7 +191,7 @@ impl Gallery {
                                     rows
                                 }))
                             })
-                            .when(portraits && matches!(clip.kind, ClipKind::Image) && clip.source.is_some()
+                            .when(show(media) && portraits && matches!(clip.kind, ClipKind::Image) && clip.source.is_some()
                                 && !regenerate::generated_pose(clip), |items| {
                                 items.child(inspector_section(self, "立ち絵", palette, cx, |cx| {
                                     let portrait = clip.portrait.as_ref();
@@ -225,14 +242,14 @@ impl Gallery {
                                         ))))
                                 }))
                             })
-                            .when_some(clip.layer_item.as_ref().filter(|item| composite && (effects || !matches!(item, LayerItem::Effect { .. }))), |items, item| {
+                            .when_some(clip.layer_item.as_ref().filter(|item| show(media) && composite && (effects || !matches!(item, LayerItem::Effect { .. }))), |items, item| {
                                 items.child(layer_settings(self, clip, item, palette, cx))
                             })
-                            .when(effects && clip.transition.is_some(), |items| {
+                            .when(show("効果") && effects && clip.transition.is_some(), |items| {
                                 items.child(transition_settings(self, clip, palette, cx))
                                     .child(effect_editor::transition_property(self, clip, palette, cx))
                             })
-                            .when(clip.transition.is_none() && !matches!(clip.kind, ClipKind::Audio) && !clip.is_expression(), |items| {
+                            .when(show("描画") && drawing, |items| {
                                 items.child(inspector_section(self, "描画", palette, cx, |cx| {
                                     let clip_id = clip.id;
                                     let mut rows = profile_ui::action_rows(self, palette, cx);
@@ -315,7 +332,7 @@ impl Gallery {
                                                 palette, Rc::new(cx.listener(|view, _, _, cx| toggle_clip_front(view, cx)))))))
                                 }))
                             })
-                            .when(audio && clip.transition.is_none() && matches!(clip.kind, ClipKind::Audio | ClipKind::Video), |items| {
+                            .when(show("音声") && audio && clip.transition.is_none() && matches!(clip.kind, ClipKind::Audio | ClipKind::Video), |items| {
                                 items.child(inspector_section(self, "音声", palette, cx, |cx| {
                                     let volume = Property::Volume;
                                     let pan = Property::Pan;
@@ -337,7 +354,7 @@ impl Gallery {
                                             .child(NumberField::FadeOut.row(self, clip, palette, cx)))
                                 }))
                             })
-                            .when(audio && clip.supports_echo(), |items| {
+                            .when(show("音声") && audio && clip.supports_echo(), |items| {
                                 items.child(inspector_section(self, "エコー", palette, cx, |cx| {
                                     div().flex().flex_col()
                                         .child(inspector_row()
@@ -348,7 +365,7 @@ impl Gallery {
                                         .child(NumberField::EchoAttenuation.row(self, clip, palette, cx))
                                 }))
                             })
-                            .when(clip.transition.is_none() && clip.layer_item.is_none() && !matches!(clip.kind, ClipKind::Text)
+                            .when(show(media) && clip.transition.is_none() && clip.layer_item.is_none() && !matches!(clip.kind, ClipKind::Text)
                                 && (generators || clip.shape.is_none()), |items| {
                                 let title = match clip.kind {
                                     ClipKind::Image if clip.shape.is_some() => "図形",
@@ -447,7 +464,7 @@ impl Gallery {
                                     .when(generators, |rows| rows.child(shape_editor::property(self, palette, cx)))
                                     .child(playback_editor::property(self, palette, cx))))
                             })
-                            .when(text && clip.transition.is_none() && matches!(clip.kind, ClipKind::Text), |items| {
+                            .when(show(media) && text && clip.transition.is_none() && matches!(clip.kind, ClipKind::Text), |items| {
                                 if let Some(timer) = clip.timer {
                                     return items.child(inspector_section(self, "タイマー", palette, cx, |cx| {
                                         let frame = self.project.current_frame.saturating_sub(clip.start_frame).min(clip.duration_frames - 1);
@@ -483,18 +500,18 @@ impl Gallery {
                                     .when(composite, |rows| rows.child(file_button("同じレイヤーの字幕に書式を反映", "layer-text-style", palette,
                                         cx.listener(|view, _, _, cx| apply_appearance(view, false, cx)))))))
                             })
-                            .when(effects && clip.transition.is_none() && !matches!(clip.kind, ClipKind::Audio), |items| {
+                            .when(show("効果") && effects && clip.transition.is_none() && !matches!(clip.kind, ClipKind::Audio), |items| {
                                 items.child(inspector_section(self, "映像エフェクト", palette, cx,
                                     |cx| effect_editor::property(self, clip, false, palette, cx)))
                             })
-                            .when(effects && (clip.plugin_effect.is_some() || (matches!(clip.kind, ClipKind::Image | ClipKind::Video)
+                            .when(show("効果") && effects && (clip.plugin_effect.is_some() || (matches!(clip.kind, ClipKind::Image | ClipKind::Video)
                                 && clip.source.is_some() && clip.scene_ref.is_none() && clip.shape.is_none()
                                 && clip.portrait.is_none() && clip.playback.percent == 100.
                                 && !clip.playback.looped && !speed::animated(clip))), |items| {
                                 items.child(inspector_section(self, "プラグイン映像エフェクト", palette, cx,
                                     |cx| plugins::live::inspector(self, palette, cx)))
                             })
-                            .when(effects && clip.transition.is_none() && clip.supports_audio_effects(), |items| {
+                            .when(show("効果") && effects && clip.transition.is_none() && clip.supports_audio_effects(), |items| {
                                 items.child(inspector_section(self, "音声エフェクト", palette, cx,
                                     |cx| effect_editor::property(self, clip, true, palette, cx)))
                             }))

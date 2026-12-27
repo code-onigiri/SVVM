@@ -4,9 +4,9 @@ use EditorPane::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum EditorPane { Preview, Timeline, Inspector, Dialogue, Media }
+pub(super) enum EditorPane { Preview, Timeline, Inspector, Dialogue, Media, Nodes, Studio, NodeSettings }
 
-pub(super) const PANES: [EditorPane; 5] = [Preview, Timeline, Inspector, Dialogue, Media];
+pub(super) const PANES: [EditorPane; 8] = [Preview, Timeline, Inspector, Dialogue, Media, Nodes, Studio, NodeSettings];
 const GAP: f32 = 5.;
 pub(super) const HEADER: f32 = 18.;
 /// Title and menu rows above the docked panes; macOS shows both in the system chrome.
@@ -110,8 +110,8 @@ impl Node {
 
     fn valid_tree(&self, profile: bool) -> bool {
         let mut seen = [false; PANES.len()];
-        // A binary tree with five leaves has at most four splits on any path.
-        self.valid(&mut seen, PANES.len() - 1, profile) && seen.into_iter().all(|v| v)
+        // Layouts saved before the studio panes were introduced have only the original panels.
+        self.valid(&mut seen, PANES.len() - 1, profile) && seen[..Nodes as usize].iter().all(|v| *v)
     }
 
     fn valid(&self, seen: &mut [bool; PANES.len()], remaining: usize, profile: bool) -> bool {
@@ -155,11 +155,12 @@ impl Node {
         }
     }
 
-    fn minimum(&self, shown: &[bool; 5]) -> Option<[f32; 2]> {
+    fn minimum(&self, shown: &[bool; PANES.len()]) -> Option<[f32; 2]> {
         match self {
             Self::Panel(pane) => shown[*pane as usize].then_some(match pane {
                 Preview => [160., 80.], Timeline => [180., 140.], Inspector => [245., 65.],
                 Dialogue => [200., 46.], Media => [180., 100.],
+                Nodes => [200., 120.], Studio | NodeSettings => [260., 145.],
             }),
             Self::Split { vertical, children, .. } => {
                 let a = children[0].minimum(shown);
@@ -174,7 +175,7 @@ impl Node {
         }
     }
 
-    fn place(&self, id: usize, bounds: Rect, shown: &[bool; 5], out: &mut Geometry) {
+    fn place(&self, id: usize, bounds: Rect, shown: &[bool; PANES.len()], out: &mut Geometry) {
         match self {
             Self::Panel(pane) => if shown[*pane as usize] { out.panels[*pane as usize] = bounds; },
             Self::Split { vertical, size, children } => {
@@ -219,8 +220,21 @@ impl Dock {
 
     pub fn inspector_side(&self) -> Option<workspace::InspectorDock> {
         let Node::Split { vertical: false, children, .. } = &self.tree else { return None };
-        if children[0] == Node::Panel(Inspector) { Some(workspace::InspectorDock::Left) }
-        else if children[1] == Node::Panel(Inspector) { Some(workspace::InspectorDock::Right) }
+        fn settings(node: &Node) -> bool {
+            match node {
+                Node::Panel(p) => matches!(p, Studio | NodeSettings),
+                Node::Split { children, .. } => children.iter().all(settings),
+            }
+        }
+        fn inspector(node: &Node) -> bool {
+            match node {
+                Node::Panel(p) => *p == Inspector,
+                Node::Split { children, .. } => (inspector(&children[0]) && settings(&children[1]))
+                    || (settings(&children[0]) && inspector(&children[1])),
+            }
+        }
+        if inspector(&children[0]) { Some(workspace::InspectorDock::Left) }
+        else if inspector(&children[1]) { Some(workspace::InspectorDock::Right) }
         else { None }
     }
 
@@ -241,7 +255,18 @@ impl Dock {
         self.insert(Inspector, None, false, side == workspace::InspectorDock::Left);
     }
 
-    fn arrange(&self, bounds: Rect, shown: [bool; 5]) -> Geometry {
+    fn add_workspace_panes(&mut self) {
+        for (pane, anchor, vertical, ratio) in [
+            (Nodes, Preview, false, 0.38), (Studio, Inspector, true, 0.6), (NodeSettings, Studio, true, 0.55),
+        ] {
+            if self.tree.find(pane).is_some() { continue; }
+            let Some(slot) = self.tree.find(anchor) else { continue };
+            let pair = if vertical { [pane, anchor] } else { [anchor, pane] };
+            *slot = Node::split(vertical, Extent::Ratio(ratio), Node::Panel(pair[0]), Node::Panel(pair[1]));
+        }
+    }
+
+    fn arrange(&self, bounds: Rect, shown: [bool; PANES.len()]) -> Geometry {
         let mut out = Geometry::default();
         self.tree.place(1, bounds, &shown, &mut out);
         out
@@ -266,6 +291,12 @@ impl Gallery {
             h: (f32::from(size.height) - WINDOW_CHROME - 2. - if self.status_bar_hidden { 0. } else { 26. }).max(1.),
             ..Default::default()
         };
+        if preview_position::Workspace::visible(self) {
+            self.dock.add_workspace_panes();
+        }
+        for pane in [Nodes, Studio, NodeSettings] {
+            if !pane.visible(self) { self.detached[pane as usize] = None; }
+        }
         let shown = PANES.map(|p| p.visible(self) && self.detached[p as usize].is_none());
         let geometry = self.dock.arrange(bounds, shown);
         for (i, rect) in geometry.panels.iter().enumerate() {
@@ -280,6 +311,7 @@ impl EditorPane {
         match self {
             Preview => "プレビュー", Timeline => "タイムライン", Inspector => "アイテムのプロパティ",
             Dialogue => "セリフ入力", Media => "素材管理",
+            Nodes => "ノードキャンバス", Studio => "3D設定", NodeSettings => "ノード設定",
         }
     }
 
@@ -288,6 +320,9 @@ impl EditorPane {
             Preview => view.preview_visible, Inspector => view.inspector_visible,
             Timeline => !view.dock.timeline_hidden, Dialogue => view.packages.enabled("dialogue") && !view.dock.dialogue_hidden,
             Media => view.packages.enabled("library") && view.dock.media_visible,
+            Nodes => preview_position::Workspace::nodes_visible(view),
+            Studio => preview_position::Workspace::visible(view) && !view.mesh_ui.hide_settings,
+            NodeSettings => preview_position::Workspace::node_mode(view) && !view.mesh_ui.hide_node_settings,
         }
     }
 
@@ -308,6 +343,9 @@ impl EditorPane {
                 view.dialogue_menu_open = false;
             }
             Media => view.dock.media_visible = visible,
+            Nodes => view.mesh_ui.hide_nodes = !visible,
+            Studio => view.mesh_ui.hide_settings = !visible,
+            NodeSettings => view.mesh_ui.hide_node_settings = !visible,
         }
         save_workspace(view);
         cx.notify();
@@ -582,7 +620,7 @@ mod tests {
         let dock = layout.build();
         let bounds = Rect { w: 1205., h: 805., ..Default::default() };
         let shown = [layout.preview_visible, !dock.timeline_hidden, layout.inspector_visible,
-            !dock.dialogue_hidden, dock.media_visible];
+            !dock.dialogue_hidden, dock.media_visible, false, false, false];
         let panels = dock.arrange(bounds, shown).panels;
         assert_eq!(panels[Inspector as usize].w, 300.);
         assert_eq!(panels[Preview as usize].h, 480.);
@@ -626,7 +664,7 @@ children = [
     fn moving_panels_and_collapsing_hidden_splits_preserves_the_saved_layout() {
         let mut dock = Dock::legacy(Some(720.), 310., workspace::InspectorDock::Left);
         let bounds = Rect { w: 1280., h: 840., ..Default::default() };
-        let mut shown = [true, true, true, true, false];
+        let mut shown = [true, true, true, true, false, false, false, false];
         let g = dock.arrange(bounds, shown);
         assert_eq!(g.panels[Timeline as usize].x, 560.);
         assert_eq!(g.panels[Preview as usize].preview_size(HEADER), (720., 310.));
@@ -643,7 +681,41 @@ children = [
         let divider = g.dividers.iter().find(|d| !d.vertical).unwrap();
         dock.tree.resize(1, divider.id, 0.25);
         assert_eq!(dock.arrange(bounds, shown).panels[Dialogue as usize].w, 319.);
-        assert_eq!(dock.arrange(bounds, [false; 5]).panels, [Rect::default(); 5]);
+        assert_eq!(dock.arrange(bounds, [false; PANES.len()]).panels, [Rect::default(); PANES.len()]);
+    }
+
+    #[test]
+    fn studio_panes_collapse_and_preserve_custom_positions() {
+        let mut dock = Dock::legacy(None, 310., workspace::InspectorDock::Right);
+        let bounds = Rect { w: 1440., h: 900., ..Default::default() };
+        let mut shown = [true, true, true, true, false, false, false, false];
+        let original = dock.arrange(bounds, shown).panels;
+        dock.add_workspace_panes();
+        assert_eq!(dock.arrange(bounds, shown).panels, original);
+        shown[Studio as usize] = true;
+        shown[Nodes as usize] = true;
+        let legacy = dock.arrange(bounds, shown).panels;
+        dock.tree.remove(NodeSettings);
+        assert!(dock.valid());
+        dock.add_workspace_panes();
+        assert_eq!(dock.arrange(bounds, shown).panels, legacy);
+        assert_eq!(dock.inspector_side(), Some(workspace::InspectorDock::Right));
+        shown[NodeSettings as usize] = true;
+        let both = dock.arrange(bounds, shown).panels;
+        assert!(both[Studio as usize].h < legacy[Studio as usize].h);
+        assert!(both[NodeSettings as usize].h > 0.);
+        shown[Studio as usize] = false;
+        assert_eq!(dock.arrange(bounds, shown).panels[NodeSettings as usize], legacy[Studio as usize]);
+        dock.insert(NodeSettings, Some(Studio), false, true);
+        let split = dock.arrange(bounds, shown).panels;
+        assert!(split[Preview as usize].w < original[Preview as usize].w);
+        assert!(split[Inspector as usize].h < original[Inspector as usize].h);
+        dock.insert(Nodes, Some(Timeline), true, false);
+        let mut saved: Dock = serde_json::from_value(serde_json::to_value(&dock).unwrap()).unwrap();
+        saved.add_workspace_panes();
+        assert!(saved.valid());
+        assert_eq!(saved, dock);
+        assert_eq!(saved.arrange(bounds, shown).panels[Preview as usize].w, original[Preview as usize].w);
     }
 
     #[test]

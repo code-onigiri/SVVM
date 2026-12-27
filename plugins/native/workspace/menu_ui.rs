@@ -428,9 +428,13 @@ fn editor_menu_popup(
             .child(editor_menu_command("レイアウトを初期化", None, false, true, theme, cx, reset_layout)),
         EditorMenu::Tools => popup
             .when(view.packages.enabled("composite"), |menu|menu.child(editor_menu_command("3Dワークスペース", None,
-                view.mesh_viewport, true, theme, cx, preview_position::Workspace::open))
-                .child(editor_menu_command("ノードエディター", None, false, true, theme, cx, preview_position::Workspace::open_nodes)))
-            .children(dock::PANES.map(|pane| {
+                EditorPane::Studio.visible(view), true, theme, cx, preview_position::Workspace::open))
+                .child(editor_menu_command("ノードエディター", None, EditorPane::Nodes.visible(view), true, theme, cx, preview_position::Workspace::open_nodes)))
+            .children(dock::PANES.into_iter().filter(|pane| match pane {
+                EditorPane::Nodes | EditorPane::NodeSettings => preview_position::Workspace::node_mode(view),
+                EditorPane::Studio => preview_position::Workspace::visible(view),
+                _ => true,
+            }).map(|pane| {
                 editor_menu_command(pane.title(), None, pane.visible(view), true, theme, cx,
                     move |view, _, cx| pane.set_visible(view, !pane.visible(view), cx))
                     .when(matches!(pane, EditorPane::Preview), |row| row.track_focus(&view.edit_pane_focus))

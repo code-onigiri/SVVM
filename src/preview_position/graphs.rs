@@ -13,6 +13,8 @@ pub(super) struct State {
     clipboard: Option<(bool, Value)>,
     from: Option<(u64, String)>,
     search: String,
+    adding: bool,
+    sample_index: i32,
     board: board::Board,
     scrub: Option<Scrub>,
     library: library::Library,
@@ -160,7 +162,7 @@ fn schema(geo: bool) -> &'static Value {
     &CATALOG[if geo { "GeoNodeType" } else { "ShaderNodeType" }]
 }
 fn geometry(v: &Gallery) -> bool {
-    matches!(v.mesh_ui.tab, Tab::Geometry | Tab::Nodes)
+    v.mesh_ui.node_tab != Some(NodeTab::Shading)
 }
 fn current(v: &Gallery, c: &Clip) -> Result<Rc<Value>> {
     let geo = geometry(v);
@@ -325,6 +327,94 @@ fn add(v: &mut Gallery, cx: &mut Context<Gallery>, mut node: Value) {
     v.mesh_ui.graphs.others.clear();
     v.mesh_ui.graphs.selected = id;
 }
+fn math_label(op: &str) -> &'static str {
+    match op {
+        "Subtract" => "A − B",
+        "Multiply" => "A × B",
+        "Divide" => "A ÷ B",
+        "Power" => "A ^ B",
+        "Sine" => "sin(A)",
+        "Cosine" => "cos(A)",
+        "Abs" => "絶対値(A)",
+        "Min" => "最小(A, B)",
+        "Max" => "最大(A, B)",
+        "Modulo" => "余り(A, B)",
+        "Floor" => "切り下げ(A)",
+        "Round" => "四捨五入(A)",
+        "Sqrt" => "平方根(A)",
+        "PingPong" => "往復(A, B)",
+        "SmoothMin" => "滑らかな最小(A, B)",
+        _ => "A ＋ B",
+    }
+}
+
+fn operation(n: &Value) -> &str {
+    if let Some(expr) = n["StringParams"]["Formula"].as_str() {
+        return expr;
+    }
+    math_label(n["StringParams"]["Op"].as_str().unwrap_or("Add"))
+}
+
+// Expand two upstream operations at most, including for cyclic imported graphs.
+fn expression(g: &Value, n: &Value, depth: u8) -> String {
+    let input = |i: usize| {
+        let s = &schema(true)[n["Type"].to_string()][1][i];
+        let key = s[1].as_str().unwrap();
+        let Some(link) = g["Links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["ToNodeId"] == n["Id"] && l["ToSocket"] == key)
+        else {
+            return n["FloatParams"].get(key).unwrap_or(&s[3]).to_string();
+        };
+        let id = &link["FromNodeId"];
+        if let Some(src) = g["Nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["Id"] == *id)
+        {
+            match src["Type"].as_u64() {
+                Some(105) => return "番号".to_owned(),
+                Some(102) => {
+                    return match link["FromSocket"].as_str() {
+                        Some("Frame") => "フレーム",
+                        Some("Progress") => "進行度",
+                        _ => "秒",
+                    }
+                    .to_owned();
+                }
+                Some(600) if depth < 2 => return format!("({})", expression(g, src, depth + 1)),
+                _ => {}
+            }
+        }
+        format!("#{id}.{}", link["FromSocket"].as_str().unwrap_or("?"))
+    };
+    if n["Type"] == 601 {
+        return format!(
+            "{}：{}～{} → {}～{}",
+            input(0),
+            input(1),
+            input(2),
+            input(3),
+            input(4)
+        );
+    }
+    if let Some(expr) = n["StringParams"]["Formula"].as_str() {
+        return expr.to_owned();
+    }
+    let op = operation(n);
+    let mut out = String::new();
+    for ch in op.chars() {
+        match ch {
+            'A' => out.push_str(&input(0)),
+            'B' => out.push_str(&input(1)),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
 pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) -> gpui::Div {
     let mut panel = div().flex().flex_col().gap(px(4.));
     let geo = geometry(v);
@@ -377,7 +467,7 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
                 fit(v, cx)
             }))
             .child(action("graph-100", "100%", p, cx, |v, _, cx| {
-                v.mesh_ui.graphs.zoom = None;
+                v.mesh_ui.graphs.zoom = Some(1.);
                 v.mesh_ui.graphs.pan = [0.; 2];
                 cx.notify()
             }));
@@ -393,10 +483,26 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
         }
     }
     panel = panel.child(library::panel(v, p, cx));
-    if v.mesh_ui.tab == Tab::Nodes
+    if v.mesh_ui.node_tab == Some(NodeTab::Planar)
         && !is_native_model(c)
         && g["Nodes"].as_array().unwrap().is_empty()
     {
+        if matches!(c.kind, ClipKind::Text) {
+            panel = panel.child(action(
+                "node-letters",
+                "1文字ずつ出現（中央揃え・全角1行）",
+                p,
+                cx,
+                |v, _, cx| {
+                    edit(v, cx, |g| {
+                        *g = node_design::letter_reveal();
+                        Ok(())
+                    });
+                    v.mesh_ui.graphs.selected = Some(2);
+                    fit(v, cx);
+                },
+            ));
+        }
         panel=panel.child(action("node-effect","選択素材に移動・回転ノードを追加",p,cx,|v,_,cx|{
             edit(v,cx,|g|{
                 *g=json!({"Nodes":[{"Id":1,"Type":0,"X":12,"Y":12},{"Id":2,"Type":704,"X":236,"Y":12,"FloatParams":{"X":0,"Y":0,"Angle":0,"Scale":1}},{"Id":3,"Type":1,"X":460,"Y":12}],"Links":[]});
@@ -437,19 +543,64 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
                     })
                 },
             ))
-            .child("検索")
-            .child(field(
-                v,
-                "graph-search",
-                state.search.clone(),
+            .child(action(
+                "graph-add-toggle",
+                if state.adding {
+                    "閉じる"
+                } else {
+                    "＋ ノード追加"
+                },
                 p,
                 cx,
-                |v, text, _| {
-                    v.mesh_ui.graphs.search = text.to_lowercase();
-                    Ok(())
+                |v, _, cx| {
+                    let state = &mut v.mesh_ui.graphs;
+                    state.adding = !state.adding;
+                    cx.notify();
                 },
             )),
     );
+    if state.adding {
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child("検索")
+                .child(field(
+                    v,
+                    "graph-search",
+                    state.search.clone(),
+                    p,
+                    cx,
+                    |v, text, _| {
+                        v.mesh_ui.graphs.search = text.to_lowercase();
+                        Ok(())
+                    },
+                )),
+        );
+        let mut list = div()
+            .id("graph-add-list")
+            .max_h(px(156.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_wrap()
+            .gap(px(3.));
+        for (k, d) in defs.as_object().unwrap() {
+            let name = d[0].as_str().unwrap();
+            if !state.search.is_empty() && !name.to_lowercase().contains(&state.search) {
+                continue;
+            }
+            let code = k.parse::<usize>().unwrap();
+            list = list.child(
+                action(("node-add", code), name, p, cx, move |v, _, cx| {
+                    add(v, cx, json!({"Type":code}));
+                    v.mesh_ui.graphs.adding = false;
+                })
+                .flex_none(),
+            );
+        }
+        panel = panel.child(list);
+    }
     if let Some(id) = state.selected
         && let Some(n) = g["Nodes"]
             .as_array()
@@ -476,6 +627,114 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
                 })),
         );
         if geo {
+            if matches!(n["Type"].as_u64(), Some(600 | 601)) {
+                let raw = if model_data(c).is_some() {
+                    g.as_ref()
+                } else {
+                    node_design::source(c)
+                };
+                let result = crate::gpu_preview::sample_node(
+                    raw,
+                    id as i32,
+                    &v.project,
+                    c,
+                    state.sample_index,
+                );
+                let local = v
+                    .project
+                    .current_frame
+                    .checked_sub(c.start_frame)
+                    .filter(|f| *f < c.duration_frames);
+                let label = match (local, result) {
+                    (Some(f), Some(value)) => format!("{f} F　結果 = {value}"),
+                    (None, _) => "クリップ範囲外".into(),
+                    _ => "結果を取得できません".into(),
+                };
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .bg(p.hover)
+                        .child("番号")
+                        .child(field(
+                            v,
+                            "graph-index",
+                            state.sample_index.to_string(),
+                            p,
+                            cx,
+                            |v, text, cx| {
+                                v.mesh_ui.graphs.sample_index = text
+                                    .trim()
+                                    .parse()
+                                    .ok()
+                                    .filter(|i| *i >= 0)
+                                    .ok_or("0以上の整数を入力してください")?;
+                                cx.notify();
+                                Ok(())
+                            },
+                        ))
+                        .child(label),
+                );
+                if n["Type"] == 600 {
+                    let formula = n["StringParams"]["Formula"].as_str().unwrap_or_else(|| {
+                        match n["StringParams"]["Op"].as_str().unwrap_or("Add") {
+                            "Add" => "A + B",
+                            "Subtract" => "A - B",
+                            "Multiply" => "A * B",
+                            "Divide" => "A / B",
+                            "Sine" => "sin(A)",
+                            "Cosine" => "cos(A)",
+                            _ => "",
+                        }
+                    });
+                    panel =
+                        panel
+                            .child(div().flex().items_center().gap(px(4.)).child("式").child(
+                                field(
+                                    v,
+                                    "graph-formula",
+                                    formula.to_owned(),
+                                    p,
+                                    cx,
+                                    move |v, text, cx| {
+                                        let expr = text.trim();
+                                        if !expr.is_empty() {
+                                            crate::numeric_motion::node_formula(
+                                                expr,
+                                                [0., 1.],
+                                                0.,
+                                                0,
+                                                0.,
+                                            )
+                                            .map_err(|_| "式が不正です。例：frame - index * 4")?;
+                                        }
+                                        edit(v, cx, |g| {
+                                            let params = &mut selected(g, id)?["StringParams"];
+                                            if !params.is_null() && !params.is_object() {
+                                                return Err("設定形式が不正です");
+                                            }
+                                            if expr.is_empty() {
+                                                if let Some(obj) = params.as_object_mut() {
+                                                    obj.remove("Formula");
+                                                }
+                                            } else {
+                                                params["Formula"] = json!(expr);
+                                            }
+                                            Ok(())
+                                        });
+                                        Ok(())
+                                    },
+                                ),
+                            ))
+                            .child("A・B：入力　frame：フレーム　index：番号　t：秒");
+                }
+                if n["StringParams"]["Formula"].is_null() {
+                    panel = panel.child(format!("計算：{}", expression(&g, n, 0)));
+                }
+            } else if n["Type"] == 105 {
+                panel = panel.child("番号は 0 から始まります。文字分割では左から 0、1、2…");
+            }
             panel = panel.child(options(n, id, p, cx));
         }
         for side in [2usize, 1] {
@@ -526,6 +785,8 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
                             l["FromNodeId"],
                             l["FromSocket"].as_str().unwrap_or("")
                         ));
+                        panel = panel.child(row);
+                        continue;
                     }
                     let kind = match s[0].as_str() {
                         Some("F") => "FloatParams",
@@ -626,22 +887,13 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
     if state.scrub.is_some() {
         panel = panel.child(scrub_capture(cx));
     }
-    panel = panel.child("ノード追加");
-    for (k, d) in defs.as_object().unwrap() {
-        let name = d[0].as_str().unwrap();
-        if !name.to_lowercase().contains(&state.search) {
-            continue;
-        }
-        let code = k.parse::<usize>().unwrap();
-        panel = panel.child(action(
-            ("node-add", code),
-            format!("＋ {name}"),
-            p,
-            cx,
-            move |v, _, cx| add(v, cx, json!({"Type":code})),
-        ));
-    }
     panel
+}
+pub(super) fn fit_initial(v: &mut Gallery, cx: &mut Context<Gallery>) {
+    if v.mesh_ui.graphs.zoom.is_none() {
+        v.mesh_ui.graphs.zoom = Some(1.);
+        fit(v, cx);
+    }
 }
 pub(super) fn fit(v: &mut Gallery, cx: &mut Context<Gallery>) {
     let Some((_, clip)) = crate::selected_clip_in_project(v) else {
@@ -662,9 +914,9 @@ pub(super) fn fit(v: &mut Gallery, cx: &mut Context<Gallery>) {
             hi[a] = hi[a].max(xy[a] + size[a]);
         }
     }
-    let (w, h) = v.preview_size();
-    let zoom = ((w * Workspace::BOARD_WIDTH - 24.) / (hi[0] - lo[0]))
-        .min((h - 64.) / (hi[1] - lo[1]))
+    let pane = v.panel_bounds[crate::EditorPane::Nodes as usize];
+    let zoom = ((pane.w - 24.) / (hi[0] - lo[0]))
+        .min((pane.h - crate::dock::HEADER - 36.) / (hi[1] - lo[1]))
         .clamp(0.05, 1.);
     v.mesh_ui.graphs.zoom = Some(zoom);
     v.mesh_ui.graphs.pan = lo.map(|x| 12. - x * zoom);
@@ -813,17 +1065,27 @@ fn options(n: &Value, id: u64, p: Palette, cx: &Context<Gallery>) -> gpui::Div {
     for (i, &choice) in choices.iter().enumerate() {
         row = row.child(action_button(
             ("node-option", i),
-            choice,
+            if n["Type"] == 600 {
+                math_label(choice)
+            } else {
+                choice
+            },
             choice,
             p,
             true,
-            n["StringParams"][key].as_str().unwrap_or(choices[0]) == choice,
+            n["StringParams"]["Formula"].is_null()
+                && n["StringParams"][key].as_str().unwrap_or(choices[0]) == choice,
             cx,
             move |v, _, cx| {
                 edit(v, cx, |g| {
                     let n = selected(g, id)?;
                     if !n["StringParams"].is_null() && !n["StringParams"].is_object() {
                         return Err("設定形式が不正です");
+                    }
+                    if n["Type"] == 600
+                        && let Some(params) = n["StringParams"].as_object_mut()
+                    {
+                        params.remove("Formula");
                     }
                     n["StringParams"][key] = json!(choice);
                     Ok(())
@@ -836,6 +1098,14 @@ fn options(n: &Value, id: u64, p: Palette, cx: &Context<Gallery>) -> gpui::Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reveal_explains_delay_in_frame_order() {
+        let g = node_design::letter_reveal();
+        assert_eq!(
+            expression(&g, &g["Nodes"][4], 0),
+            "(フレーム − (番号 × 4))：0～6 → 0～1"
+        );
+    }
     #[test]
     fn copy_only_internal_links_and_remap_ids() {
         let mut g = json!({"Nodes":[{"Id":1},{"Id":2},{"Id":9}],"Links":[{"FromNodeId":1,"ToNodeId":2,"Future":true},{"FromNodeId":2,"ToNodeId":9}]});

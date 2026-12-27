@@ -568,6 +568,7 @@ const TYPES: &[(&str, u32)] = &[
     ("planarpath", 705),
     ("timewave", 706),
     ("customeasing", 707),
+    ("textcells", 708),
 ];
 #[derive(Clone)]
 struct Node {
@@ -721,6 +722,11 @@ fn parse_graph(data: &Value) -> Result<Option<Graph>, String> {
                 }
             }
         }
+        if kind == 600
+            && let Some(expr) = p.get("formula").and_then(Value::as_str)
+        {
+            crate::numeric_motion::node_formula(expr, [0., 1.], 0., 0, 0.)?;
+        }
         nodes.insert(id, Node { id, kind, label, p });
     }
     let (mut in_links, mut to_links, mut out_sockets): (
@@ -867,6 +873,7 @@ fn def(kind: u32, s: &str) -> Def {
         (707, "y2") => F(1.),
         (707, "from") => F(0.),
         (707, "to") => F(1.),
+        (708, "scale" | "opacity") => F(1.),
         (112, "gain") => F(1.5),
         (112, "band") => F(0.2),
         (112, "wavepos") => F(0.5),
@@ -1050,6 +1057,7 @@ struct Ctx<'a> {
     time: Time,
     budget: Cell<usize>,
     field_calls: Cell<usize>,
+    sampling: bool,
 }
 fn has_link(ctx: &Ctx, id: i32, sock: &str) -> bool {
     ctx.graph.in_links.contains_key(&(id, nk(sock)))
@@ -1656,6 +1664,50 @@ fn exhausted(ctx: &Ctx, depth: i32) -> bool {
     ctx.field_calls.set(calls + 1);
     false
 }
+pub(crate) fn sample_node(
+    data: &Value,
+    id: i32,
+    project: &Project,
+    clip: &Clip,
+    index: i32,
+) -> Option<f32> {
+    let graph = parsed(data).ok()??;
+    let local = project.current_frame.checked_sub(clip.start_frame)?;
+    if local >= clip.duration_frames || !graph.nodes.contains_key(&id) {
+        return None;
+    }
+    let time = Time::new(
+        local,
+        clip.duration_frames,
+        project.frame_rate_num as f32 / project.frame_rate_den as f32,
+    );
+    let ctx = Ctx {
+        scene: &Scene::default(),
+        world: deform::Mat::identity(),
+        inverse: deform::Mat::identity(),
+        unit: 1.,
+        paths: HashMap::new(),
+        graph: &graph,
+        input: Geo::default(),
+        cache: HashMap::new(),
+        time,
+        budget: Cell::new(0),
+        field_calls: Cell::new(0),
+        sampling: true,
+    };
+    let result = eval_f32(
+        &ctx,
+        id,
+        "value",
+        FC {
+            idx: index,
+            t: time,
+            ..Default::default()
+        },
+        0,
+    );
+    (ctx.field_calls.get() <= MAX_FIELD_CALLS && result.is_finite()).then_some(result)
+}
 fn eval_f32(ctx: &Ctx, id: i32, socket: &str, f: FC, depth: i32) -> f32 {
     if exhausted(ctx, depth) {
         return 0.;
@@ -1663,6 +1715,14 @@ fn eval_f32(ctx: &Ctx, id: i32, socket: &str, f: FC, depth: i32) -> f32 {
     let Some(node) = ctx.graph.nodes.get(&id) else {
         return 0.;
     };
+    // No geometry or media sampling on the inspector thread.
+    if ctx.sampling
+        && (!matches!(node.kind, 102 | 105..=107 | 109 | 600 | 601 | 706 | 707)
+            || ctx.field_calls.get() > 1024)
+    {
+        ctx.field_calls.set(MAX_FIELD_CALLS + 1);
+        return 0.;
+    }
     match node.kind {
         110 | 113 | 324 => {
             let v = scene::vector(ctx, node, socket, f, depth);
@@ -1709,6 +1769,21 @@ fn eval_f32(ctx: &Ctx, id: i32, socket: &str, f: FC, depth: i32) -> f32 {
         }
         501 => wave_s(ctx, node, f, depth),
         502 => voro_s(ctx, node, f, depth),
+        600 if node.p.contains_key("formula") => {
+            let expr = node.p["formula"].as_str().unwrap_or("");
+            let ab = [fi(ctx, node, "A", f, depth), fi(ctx, node, "B", f, depth)];
+            let value =
+                crate::numeric_motion::node_formula(expr, ab, f.t.frame, f.idx, f.t.seconds)
+                    .unwrap_or(f32::NAN);
+            if value.is_finite() {
+                value
+            } else {
+                if ctx.sampling {
+                    ctx.field_calls.set(MAX_FIELD_CALLS + 1);
+                }
+                0.
+            }
+        }
         600 => math_op(
             &node.str("Op", "Add"),
             fi(ctx, node, "A", f, depth),
@@ -3022,7 +3097,7 @@ fn eval_geo_node(ctx: &mut Ctx, node: &Node, sock: &str) -> Result<Geo, String> 
     Ok(match node.kind {
         0 => ctx.input.clone(),
         1 => Geo::default(),
-        700..=705 => planar::geometry(ctx, node, f, d)?,
+        700..=705 | 708 => planar::geometry(ctx, node, f, d)?,
         200 => prim_cube(
             vi(ctx, node, "Size", f, d),
             ii(ctx, node, "VerticesX", f, d).clamp(2, 32),
@@ -3977,7 +4052,7 @@ fn eval_geo_node(ctx: &mut Ctx, node: &Node, sock: &str) -> Result<Geo, String> 
     })
 }
 fn geo_producer(k: u32) -> bool {
-    matches!(k, 0|110|200..=207|210..=212|300..=311|313..=317|319..=324|400..=402|610|700..=705)
+    matches!(k, 0|110|200..=207|210..=212|300..=311|313..=317|319..=324|400..=402|610|700..=705|708)
 }
 
 fn reachable(graph: &Graph, root_id: i32) -> HashSet<i32> {
@@ -4034,11 +4109,14 @@ pub(super) fn planar_only(data: &Value) -> Result<bool, String> {
     let Some(graph) = parsed(data)? else {
         return Ok(false);
     };
-    Ok(graph.nodes.values().any(|n| matches!(n.kind, 700..=705))
+    Ok(graph
+        .nodes
+        .values()
+        .any(|n| matches!(n.kind, 700..=705 | 708))
         && graph
             .nodes
             .values()
-            .all(|n| !geo_producer(n.kind) || matches!(n.kind, 0 | 700..=705)))
+            .all(|n| !geo_producer(n.kind) || matches!(n.kind, 0 | 700..=705 | 708)))
 }
 pub(super) fn evaluate(
     draws: &mut Vec<Draw>,
@@ -4119,7 +4197,7 @@ pub(super) fn evaluate(
     let aspect = if aspect > 0.
         && order
             .iter()
-            .any(|id| matches!(graph.nodes[id].kind, 700..=705))
+            .any(|id| matches!(graph.nodes[id].kind, 700..=705 | 708))
     {
         aspect
     } else {
@@ -4151,6 +4229,7 @@ pub(super) fn evaluate(
         time: Time::new(local, duration, draws.first().map_or(FPS, |d| d.extra.fps)),
         budget: Cell::new(PROX_BUDGET),
         field_calls: Cell::new(0),
+        sampling: false,
     };
     let mut cached = 0usize;
     let mut store = |ctx: &mut Ctx, id: i32, socket: String, g: Geo| -> Result<(), String> {
@@ -4417,6 +4496,63 @@ mod tests {
         assert!(d.is_empty());
     }
     #[test]
+    fn live_formula_tracks_local_frame_index_and_connected_values() {
+        let mut project =
+            crate::document::empty_timeline(String::new(), [640, 360], [30, 1], 0, 48000);
+        let clip = crate::document::clip(1, "字幕", 10, 75, ClipKind::Text);
+        let mut g = graph(
+            vec![
+                gn(1, 105, json!({})),
+                gn(
+                    2,
+                    600,
+                    json!({"FloatParams":{"B":4},"StringParams":{"Formula":"frame - A * B + index + cos(t)"}}),
+                ),
+            ],
+            vec![link(1, "Index", 2, "A")],
+        );
+        let sample = |g: &Value, p: &Project| sample_node(g, 2, p, &clip, 2);
+        assert_eq!(sample(&g, &project), None);
+        project.current_frame = 10;
+        assert_eq!(sample(&g, &project), Some(-5.));
+        project.current_frame = 40;
+        assert_eq!(sample(&g, &project), Some((24. + 1f64.cos()) as f32));
+        g["Nodes"][1]["StringParams"]["Formula"] = json!("A / 0");
+        assert_eq!(sample(&g, &project), None);
+        g["Nodes"][1]["StringParams"]["Formula"] = json!("A + (");
+        assert!(parse_graph(&g).is_err());
+    }
+    #[test]
+    fn indexed_letters_use_local_time_and_distinct_texture_regions() {
+        let mut source = quad();
+        source.extra.plane_aspect = 2.;
+        source.extra.text_cells = Some((3, 0.2));
+        let g = graph(
+            vec![
+                gn(1, 105, json!({})),
+                gn(2, 102, json!({})),
+                gn(3, 600, json!({"StringParams":{"Op":"Subtract"}})),
+                gn(4, 708, json!({})),
+                gn(5, 1, json!({})),
+            ],
+            vec![
+                link(2, "Frame", 3, "A"),
+                link(1, "Index", 3, "B"),
+                link(3, "Value", 4, "Opacity"),
+                link(4, "Geometry", 5, "Geometry"),
+            ],
+        );
+        for frame in [3, 0, 1, 2] {
+            let mut draws = vec![source.clone()];
+            apply(&mut draws, &g, frame, 10).unwrap();
+            assert_eq!(tris(&draws), frame as usize * 2);
+            if frame > 0 {
+                let uv = draws[0].uv.iter().map(|v| v[0]).fold(0., f32::max);
+                assert!((uv - (0.2 + 0.2 * frame as f32)).abs() < 1e-5);
+            }
+        }
+    }
+    #[test]
     fn planar_rotation_preserves_media_pixel_aspect() {
         let mut draws = vec![quad()];
         draws[0].extra.plane_aspect = 2.;
@@ -4493,6 +4629,7 @@ mod tests {
             time: Time::new(0, 10, FPS),
             budget: Cell::new(PROX_BUDGET),
             field_calls: Cell::new(0),
+            sampling: false,
         };
         assert!(
             (planar::time_wave(

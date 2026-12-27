@@ -29,14 +29,7 @@ pub(in crate::preview_position) fn canvas(
     p: Palette,
     cx: &Context<Gallery>,
 ) -> gpui::Div {
-    let root = div()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .right_0()
-        .w(gpui::relative(Workspace::BOARD_WIDTH))
-        .overflow_hidden()
-        .occlude();
+    let root = div().absolute().inset_0().overflow_hidden().occlude();
     let geo = geometry(v);
     let Ok(g) = current(v, c) else { return root };
     let owner = cx.weak_entity();
@@ -99,7 +92,14 @@ pub(in crate::preview_position) fn canvas(
                     .bg(p.hover)
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .child(format!("{}  #{id}", def[0].as_str().unwrap_or("Node"))),
+                    .child(format!(
+                        "{}  #{id}",
+                        if geo && n["Type"] == 600 {
+                            operation(n)
+                        } else {
+                            def[0].as_str().unwrap_or("Node")
+                        }
+                    )),
             );
         let inputs = def[1].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let outputs = def[2].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -426,6 +426,11 @@ pub(in crate::preview_position) fn canvas(
             )
             .on_scroll_wheel(cx.listener(move |v, e: &gpui::ScrollWheelEvent, _, cx| {
                 let s = &mut v.mesh_ui.graphs;
+                // At a scroll limit the popup can bubble the wheel to the board.
+                if s.board.menu.is_some() {
+                    cx.stop_propagation();
+                    return;
+                }
                 let d = e.delta.pixel_delta(px(24.));
                 if e.modifiers.control {
                     let factor = (1. - f32::from(d.y) * 0.002).clamp(0.7, 1.3);

@@ -13,6 +13,7 @@ mod instances;
 mod material;
 #[path = "mesh3d/nodes.rs"]
 mod nodes;
+pub(crate) use nodes::sample_node;
 #[path = "mesh3d/parts.rs"]
 mod parts;
 #[path = "mesh3d/post.rs"]
@@ -358,6 +359,12 @@ impl Renderer {
             extra: Extra {
                 unit: 1.,
                 plane_aspect: w / h,
+                text_cells: matches!(clip.kind, ClipKind::Text).then(|| {
+                    use unicode_segmentation::UnicodeSegmentation;
+                    let count = clip.name.graphemes(true).count();
+                    let step = at(T::TextSize) + at(T::TextSpacing);
+                    (count, step / w)
+                }),
                 fps: project.frame_rate_num as f32 / project.frame_rate_den as f32,
                 ..Default::default()
             },
