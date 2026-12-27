@@ -135,9 +135,7 @@ pub(super) fn register(list: &mut Vec<Value>) {
         "Delete a scene.",
         &["project", "output", "scene?"],
     );
-    add(
-        list,
-        "svvm_add_scene_clip",
+    add(list, "svvm_add_scene_clip",
         "Add a clip that references another scene.",
         &[
             "project",
@@ -149,6 +147,20 @@ pub(super) fn register(list: &mut Vec<Value>) {
             "source_scene",
         ],
     );
+    add(list, "svvm_list_2d_graph_presets", "List built-in 2D geometry graph preset names.", &[]);
+    add(list, "svvm_get_2d_graph_catalog", "Read the 2D geometry graph node catalog and supported graph schema.", &[]);
+    add(list, "svvm_add_2d_graph", "Create a 2D geometry graph clip from a validated custom graph.", &[
+        "project", "output", "scene?", "track_id", "frame", "duration", "graph",
+    ]);
+    add(list, "svvm_add_2d_graph_preset", "Create a 2D geometry graph clip from a built-in preset: star, orbit, grid, spectrum, or path.", &[
+        "project", "output", "scene?", "track_id", "frame", "duration", "preset",
+    ]);
+    add(list, "svvm_get_2d_graph", "Read the validated graph from a 2D geometry clip.", &[
+        "project", "scene?", "clip_id",
+    ]);
+    add(list, "svvm_set_2d_graph", "Replace the validated graph on a 2D geometry clip.", &[
+        "project", "output", "scene?", "clip_id", "graph",
+    ]);
 }
 
 pub(super) fn call(name: &str, _root: &Path, args: &Value, project: &mut Project) -> Result<Value, String> {
@@ -156,7 +168,53 @@ pub(super) fn call(name: &str, _root: &Path, args: &Value, project: &mut Project
     if index > project.additional_scenes.len() {
         return Err("Scene not found".into());
     }
+    if name == "svvm_list_2d_graph_presets" {
+        return Ok(json!(["star", "orbit", "grid", "spectrum", "path"]));
+    }
+    if name == "svvm_get_2d_graph_catalog" {
+        return Ok(crate::preview_position::node_design::catalog().clone());
+    }
+    if name == "svvm_get_2d_graph" {
+        let clip_id = number(args, "clip_id");
+        let clip = scene_mut(project, args)?.tracks.iter().flat_map(|track| &track.clips)
+            .find(|clip| clip.id == clip_id).ok_or("Clip not found")?;
+        return crate::preview_position::node_design::get(clip).map(|graph| json!({"clip_id":clip_id,"graph":graph}));
+    }
+    if name == "svvm_set_2d_graph" {
+        let clip_id = number(args, "clip_id");
+        let graph = args["graph"].clone();
+        let scene = scene_mut(project, args)?;
+        let (track_id, mut clip) = scene.tracks.iter().find_map(|track| {
+            track.clips.iter().find(|clip| clip.id == clip_id).map(|clip| (track.id, clip.clone()))
+        }).ok_or("Clip not found")?;
+        crate::preview_position::node_design::set(&mut clip, graph)?;
+        scene.execute(EditCommand::ReplaceClips {
+            remove: vec![(track_id, clip_id)],
+            insert: vec![(track_id, clip)],
+            moves: Default::default(),
+        })?;
+        return Ok(json!({"clip_id":clip_id,"updated":true}));
+    }
     let command = match name {
+        "svvm_add_2d_graph" | "svvm_add_2d_graph_preset" => {
+            let graph = if name == "svvm_add_2d_graph" {
+                args["graph"].clone()
+            } else {
+                crate::preview_position::node_design::preset(text(args, "preset"))?
+            };
+            let scene = scene_mut(project, args)?;
+            let track_id = number(args, "track_id");
+            if !scene.tracks.iter().any(|track| track.id == track_id) {
+                return Err("Track not found".into());
+            }
+            let clip = crate::preview_position::node_design::create(
+                next_clip_id(scene)?,
+                number(args, "frame"),
+                number(args, "duration"),
+                graph,
+            )?;
+            EditCommand::AddClip { track_id, clip }
+        }
         "svvm_set_clip_playback" => {
             let playback = ClipPlayback {
                 percent: args["value"].as_f64().ok_or("Invalid playback rate")? as f32,

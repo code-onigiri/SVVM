@@ -4,6 +4,14 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use std::collections::HashMap;
 
+#[derive(Clone, Copy)]
+struct Ik {
+    root: usize,
+    mid: usize,
+    tip: usize,
+    target: V,
+    pole: V,
+}
 type V = [f32; 3];
 #[derive(Default)]
 pub(crate) struct Deform {
@@ -16,11 +24,116 @@ pub(crate) struct Deform {
     order: Vec<usize>,
     weights: Vec<[(usize, f32); 4]>,
     timeline: Option<pmx_pose::Timeline>,
+    ik: Vec<Ik>,
 }
 fn bytes(value: &Value) -> Result<Vec<u8>, String> {
     STANDARD
         .decode(value.as_str().ok_or("Missing vertex data")?)
         .map_err(|e| e.to_string())
+}
+fn from_to(a: V, b: V) -> [[f32; 3]; 3] {
+    let norm = |v: V| scale3(v, dot3(v, v).sqrt().max(1e-12).recip());
+    let a = norm(a);
+    let b = norm(b);
+    let c = dot3(a, b).clamp(-1., 1.);
+    let axis = cross3(a, b);
+    let s = dot3(axis, axis).sqrt();
+    if s < 1e-7 {
+        if c > 0. {
+            return [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        }
+        let basis = if a[0].abs() < 0.9 {
+            [1., 0., 0.]
+        } else {
+            [0., 1., 0.]
+        };
+        let axis = norm(cross3(a, basis));
+        return std::array::from_fn(|i| {
+            std::array::from_fn(|j| 2. * axis[i] * axis[j] - if i == j { 1. } else { 0. })
+        });
+    }
+    quat_to_mat(quat_from_axis_angle(scale3(axis, 1. / s), s.atan2(c)))
+}
+fn rotate_subtree(
+    root: usize,
+    pivot: V,
+    delta: [[f32; 3]; 3],
+    parents: &[Option<usize>],
+    order: &[usize],
+    t: &mut [V],
+    matrices: &mut [[[f32; 3]; 3]],
+    affected: &mut [bool],
+) {
+    for &i in order {
+        affected[i] = i == root || parents[i].is_some_and(|parent| affected[parent]);
+        if affected[i] {
+            t[i] = add3(pivot, rotate(delta, sub3(t[i], pivot)));
+            matrices[i] = mul3(delta, matrices[i]);
+        }
+    }
+}
+fn solve_ik(
+    ik: Ik,
+    parents: &[Option<usize>],
+    order: &[usize],
+    t: &mut [V],
+    matrices: &mut [[[f32; 3]; 3]],
+    affected: &mut [bool],
+) {
+    let r = t[ik.root];
+    let m = t[ik.mid];
+    let tip = t[ik.tip];
+    let l1 = dot3(sub3(m, r), sub3(m, r)).sqrt();
+    let l2 = dot3(sub3(tip, m), sub3(tip, m)).sqrt();
+    if l1 < 1e-8 || l2 < 1e-8 {
+        return;
+    }
+    let to_target = sub3(ik.target, r);
+    let raw_distance = dot3(to_target, to_target).sqrt();
+    if raw_distance < 1e-8 {
+        return;
+    }
+    let distance = raw_distance.clamp((l1 - l2).abs().max(1e-8), l1 + l2);
+    let axis = scale3(to_target, 1. / raw_distance);
+    let pole = sub3(ik.pole, r);
+    let bend = sub3(pole, scale3(axis, dot3(pole, axis)));
+    let bend_len = dot3(bend, bend).sqrt();
+    let bend = if bend_len < 1e-8 {
+        let basis = if axis[0].abs() < 0.9 {
+            [1., 0., 0.]
+        } else {
+            [0., 1., 0.]
+        };
+        let fallback = cross3(axis, basis);
+        scale3(fallback, dot3(fallback, fallback).sqrt().max(1e-12).recip())
+    } else {
+        scale3(bend, 1. / bend_len)
+    };
+    let along = (l1 * l1 + distance * distance - l2 * l2) / (2. * distance);
+    let height = (l1 * l1 - along * along).max(0.).sqrt();
+    let desired_mid = add3(add3(r, scale3(axis, along)), scale3(bend, height));
+    rotate_subtree(
+        ik.root,
+        r,
+        from_to(sub3(m, r), sub3(desired_mid, r)),
+        parents,
+        order,
+        t,
+        matrices,
+        affected,
+    );
+    let mid = t[ik.mid];
+    let tip = t[ik.tip];
+    rotate_subtree(
+        ik.mid,
+        mid,
+        from_to(sub3(tip, mid), sub3(add3(r, scale3(axis, distance)), mid)),
+        parents,
+        order,
+        t,
+        matrices,
+        affected,
+    );
 }
 impl Deform {
     pub fn bytes(&self) -> usize {
@@ -37,6 +150,7 @@ impl Deform {
                 .sum::<usize>()
             + self.weights.capacity() * size_of::<[(usize, f32); 4]>()
             + self.timeline.as_ref().map_or(0, pmx_pose::Timeline::bytes)
+            + self.ik.capacity() * size_of::<Ik>()
     }
     pub fn load(&mut self, s: &Value) -> Result<[Vec<String>; 2], String> {
         let mut names = [vec![], vec![]];
@@ -108,6 +222,39 @@ impl Deform {
                     seen[i] = 2;
                 }
             }
+            if let Some(iks) = rig["ik"].as_array() {
+                if iks.len() > self.heads.len().min(128) {
+                    return Err("Too many IK constraints".into());
+                }
+                for entry in iks {
+                    let get = |key: &str| {
+                        entry[key]
+                            .as_str()
+                            .and_then(|name| self.bones.get(name))
+                            .copied()
+                    };
+                    let root = get("root").ok_or("Invalid IK root")?;
+                    let mid = get("mid").ok_or("Invalid IK middle bone")?;
+                    let tip = get("tip").ok_or("Invalid IK tip")?;
+                    if self.parents[mid] != Some(root) || self.parents[tip] != Some(mid) {
+                        return Err("IK bones must form a two-bone chain".into());
+                    }
+                    let target: V = serde_json::from_value(entry["target"].clone())
+                        .map_err(|_| "Invalid IK target")?;
+                    let pole: V = serde_json::from_value(entry["pole"].clone())
+                        .map_err(|_| "Invalid IK pole")?;
+                    if !target.iter().chain(&pole).all(|value| value.is_finite()) {
+                        return Err("Non-finite IK control".into());
+                    }
+                    self.ik.push(Ik {
+                        root,
+                        mid,
+                        tip,
+                        target,
+                        pole,
+                    });
+                }
+            }
             if rig["cw"] == true && rig["wc"] == self.points.len() {
                 let ids = bytes(&rig["wb"])?;
                 let w = bytes(&rig["ww"])?;
@@ -155,7 +302,8 @@ impl Deform {
                 }
             }
         });
-        if !self.weights.is_empty() && (self.timeline.is_some() || pmx_pose::bone_tracks_present(s))
+        if !self.weights.is_empty()
+            && (!self.ik.is_empty() || self.timeline.is_some() || pmx_pose::bone_tracks_present(s))
         {
             let n = self.bones.len();
             let mut t = vec![[0.; 3]; n];
@@ -181,6 +329,26 @@ impl Deform {
                     matrices[i] = mul3(matrices[parent], r);
                 } else {
                     matrices[i] = r;
+                }
+            }
+            if !self.ik.is_empty() {
+                // Skinning uses affine offsets; IK operates on posed joint positions.
+                for i in 0..n {
+                    t[i] = add3(t[i], rotate(matrices[i], self.heads[i]));
+                }
+                let mut affected = vec![false; n];
+                for &ik in &self.ik {
+                    solve_ik(
+                        ik,
+                        &self.parents,
+                        &self.order,
+                        &mut t,
+                        &mut matrices,
+                        &mut affected,
+                    );
+                }
+                for i in 0..n {
+                    t[i] = sub3(t[i], rotate(matrices[i], self.heads[i]));
                 }
             }
             for (v, weights) in points.to_mut().iter_mut().zip(&self.weights) {
@@ -221,5 +389,41 @@ impl Deform {
             }
         }
         Ok(draws)
+    }
+}
+
+#[cfg(test)]
+mod ik_tests {
+    use super::*;
+
+    #[test]
+    fn two_bone_ik_reaches_target_through_transformed_parent() {
+        let parent_rotation = [[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]];
+        let parents = [None, Some(0), Some(1), Some(2)];
+        let order = [0, 1, 2, 3];
+        let mut t = [[5., 2., 0.], [5., 2., 0.], [5., 3., 0.], [5., 4., 0.]];
+        let mut matrices = [
+            parent_rotation,
+            parent_rotation,
+            parent_rotation,
+            parent_rotation,
+        ];
+        solve_ik(
+            Ik {
+                root: 1,
+                mid: 2,
+                tip: 3,
+                target: [6., 3., 0.],
+                pole: [5., 2., 1.],
+            },
+            &parents,
+            &order,
+            &mut t,
+            &mut matrices,
+            &mut [false; 4],
+        );
+        let err = dot3(sub3(t[3], [6., 3., 0.]), sub3(t[3], [6., 3., 0.])).sqrt();
+        assert!(err < 1e-4, "tip missed target by {err}");
+        assert!((dot3(sub3(t[2], t[1]), sub3(t[2], t[1])).sqrt() - 1.).abs() < 1e-4);
     }
 }

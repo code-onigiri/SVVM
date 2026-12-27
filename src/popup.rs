@@ -51,7 +51,7 @@ pub(super) fn sync(view: &mut Gallery, main: &mut Window, cx: &mut Context<Galle
                 kind: gpui::WindowKind::Floating,
                 window_decorations: Some(WindowDecorations::Client),
                 titlebar: crate::native_titlebar(),
-                window_bounds: Some(WindowBounds::centered(size(px(760.), px(height)), cx)),
+                window_bounds: Some(WindowBounds::centered(size(px(if view.curves.is_some() { 840. } else { 760. }), px(height)), cx)),
                 window_min_size: Some(size(px(320.), px(220.))),
                 ..Default::default()
             };
@@ -113,7 +113,9 @@ pub(super) fn has_modal(view: &Gallery) -> bool {
 }
 
 fn dialog_title(view: &Gallery) -> &'static str {
-    if matches!(view.help_page, Some(crate::HelpPage::Setup)) {
+    if view.curves.is_some() {
+        "SVVM — グラフエディター"
+    } else if matches!(view.help_page, Some(crate::HelpPage::Setup)) {
         "SVVM — セットアップの確認"
     } else if matches!(view.help_page, Some(crate::HelpPage::PluginResult)) {
         "SVVM — プラグインの実行結果"

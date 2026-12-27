@@ -3,6 +3,7 @@ use super::*;
 #[derive(Default, Clone)]
 pub(super) struct Extra {
     pub unit: f32,
+    pub plane_aspect: f32,
     pub noise: Option<Arc<[[f32; 4]; 7]>>,
     pub fps: f32,
     pub emission: [f32; 4],
@@ -204,6 +205,7 @@ pub(super) fn apply(
         }
         d.extra = Extra {
             unit: d.extra.unit,
+            plane_aspect: d.extra.plane_aspect,
             fps: d.extra.fps,
             cull: d.extra.cull,
             no_shadow: d.extra.no_shadow,

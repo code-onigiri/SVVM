@@ -166,6 +166,7 @@ fn same_asset(a: &Value, b: &Value) -> bool {
         !matches!(
             key,
             "LocalRotX" | "LocalRotY" | "LocalRotZ" | "PartVisibilityData" | "_svvm_view"
+                | "ModifierStackData" | "NodeGraph"
         )
     };
     a.iter().all(|(k, v)| !geometry(k) || b.get(k) == Some(v))
@@ -356,6 +357,7 @@ impl Renderer {
             name: "Part_0".into(),
             extra: Extra {
                 unit: 1.,
+                plane_aspect: w / h,
                 fps: project.frame_rate_num as f32 / project.frame_rate_den as f32,
                 ..Default::default()
             },

@@ -1465,6 +1465,10 @@ fn apply_modifier_draws(
     scene: &Scene,
     maps: &BTreeMap<String, String>,
 ) -> Result<(), String> {
+    // Planar nodes transform whole triangles, not individual grid points.
+    if let [m] = mods && m.kind == Kind::GeometryNodes && super::nodes::planar_only(&m.geometry_nodes)? {
+        return super::nodes::evaluate(draws, &m.geometry_nodes, local, duration, scene);
+    }
     let mut mesh = from_draws(draws);
     // Upstream `ModifierMeshD3DEffect` evaluates 2D plane modifiers on a
     // 24x24 grid (`BuildQuad2DMesh(..., 24)`).

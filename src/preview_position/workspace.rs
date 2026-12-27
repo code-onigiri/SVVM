@@ -17,6 +17,7 @@ pub(crate) enum Tab {
     Effects,
     Camera,
     Settings,
+    Nodes,
 }
 
 #[derive(Default)]
@@ -27,7 +28,7 @@ pub(crate) struct Workspace {
     pub(crate) nav: nav::State,
     pub(super) props: properties::State,
     pub(super) transform: transform::State,
-    outliner: bool,
+    pub(super) outliner: bool,
     hide_transform: bool,
     input: Option<Input>,
     pub(super) snap: Option<f32>,
@@ -231,6 +232,21 @@ impl Workspace {
     pub(crate) fn visible(view: &Gallery) -> bool {
         view.mesh_viewport && view.packages.enabled("composite")
     }
+    pub(crate) fn selection_changed(&mut self) {
+        self.graphs.clear_selection();
+        self.input = None;
+        self.transform = Default::default();
+    }
+    pub(crate) fn graph_open(view: &Gallery) -> bool {
+        Self::visible(view)
+            && matches!(view.mesh_ui.tab, Tab::Nodes | Tab::Geometry | Tab::Shading)
+            && crate::selected_clip_in_project(view).is_some_and(|(_, c)| {
+                !c.preview_locked
+                    && (is_native_model(c)
+                        || (view.mesh_ui.tab == Tab::Nodes && node_design::eligible(c)))
+            })
+    }
+    pub(crate) const BOARD_WIDTH: f32 = 0.68;
     pub(crate) fn navigating(view: &Gallery) -> bool {
         Self::visible(view) && !view.is_playing && view.mesh_ui.nav.active()
     }
@@ -262,6 +278,16 @@ impl Workspace {
         };
         cx.notify();
     }
+    pub(crate) fn open_nodes(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
+        Self::open(view, window, cx);
+        if Self::visible(view) {
+            view.mesh_ui.graphs.clear_selection();
+            view.mesh_ui.tab = Tab::Nodes;
+            view.mesh_ui.outliner = false;
+            graphs::fit(view, cx);
+            cx.notify();
+        }
+    }
     pub(crate) fn input_key(
         view: &mut Gallery,
         event: &gpui::KeyDownEvent,
@@ -290,6 +316,12 @@ impl Workspace {
         }
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
+        if matches!(view.mesh_ui.tab, Tab::Nodes | Tab::Shading | Tab::Geometry)
+            && !mods.alt
+            && graphs::key(view, key, mods.secondary(), cx)
+        {
+            return true;
+        }
         if mods.secondary() {
             if key == "y" && !mods.alt && !mods.shift {
                 crate::run_editor_command(view, crate::EditorCommand::Redo, window, cx);
@@ -346,6 +378,7 @@ impl Workspace {
             (Tab::Effects, "エフェクト"),
             (Tab::Camera, "視点"),
             (Tab::Settings, "描画設定"),
+            (Tab::Nodes, "2Dノード"),
         ] {
             row = row.child(
                 action_button(
@@ -366,6 +399,9 @@ impl Workspace {
                             }
                         }
                         v.mesh_ui.tab = tab;
+                        if Self::graph_open(v) {
+                            graphs::fit(v, cx);
+                        }
                         window.focus(&v.focus_handle);
                         cx.notify();
                     },
@@ -412,6 +448,8 @@ impl Workspace {
             .flex_col()
             .gap(px(5.))
             .p(px(8.))
+            .child("ノード図形を追加")
+            .child(node_design::buttons(p, cx))
             .child("3Dアイテムを追加");
         for (i, name) in ["立方体", "光源", "環境", "モデル"].into_iter().enumerate() {
             panel = panel.child(action(("empty-3d", i), name, p, cx, move |v, _, cx| {
@@ -452,7 +490,11 @@ impl Workspace {
             .flex_none()
             .gap(px(3.))
             .text_size(px(11.));
-        if view.mesh_ui.outliner || clip.preview_locked || !is_native_model(clip) {
+        let nodes = view.mesh_ui.tab == Tab::Nodes;
+        if nodes {
+            panel = panel.child(node_design::buttons(palette, cx));
+        }
+        if view.mesh_ui.outliner || clip.preview_locked || (!is_native_model(clip) && !nodes) {
             panel = panel.child(crate::inspector_section(
                 view,
                 "アウトライナー",
@@ -464,14 +506,19 @@ impl Workspace {
         let tab = view.mesh_ui.tab;
         if clip.preview_locked
             || (!is_native_model(clip)
-                && !matches!(tab, Tab::Settings | Tab::Effects | Tab::Camera))
+                && !matches!(tab, Tab::Settings | Tab::Effects | Tab::Camera | Tab::Nodes))
         {
             return panel;
         }
         let (label, body) = match tab {
             Tab::Layout => ("変形・スナップ", transform_panel(view, palette, cx)),
             Tab::Mesh => ("メッシュ編集", mesh::panel(view, clip, palette, cx)),
-            Tab::Geometry | Tab::Shading => ("ノード編集", graphs::panel(view, clip, palette, cx)),
+            Tab::Nodes if !node_design::eligible(clip) => {
+                return panel.child("映像・画像・テキストまたはモデルを選択してください");
+            }
+            Tab::Nodes | Tab::Geometry | Tab::Shading => {
+                ("ノード編集", graphs::panel(view, clip, palette, cx))
+            }
             Tab::Camera => ("視点・補助表示", nav::panel(view, clip, palette, cx)),
             _ => ("3D詳細設定", properties::panel(view, clip, palette, cx)),
         };
@@ -484,16 +531,21 @@ impl Workspace {
         palette: Palette,
         cx: &mut Context<Gallery>,
     ) -> Option<gpui::Div> {
-        if !Self::visible(view) || view.is_playing {
+        if !Self::visible(view) || (view.is_playing && !Self::graph_open(view)) {
             return None;
         }
         let (_, clip) = crate::selected_clip_in_project(view)?;
-        if clip.preview_locked || !is_native_model(clip) {
+        if clip.preview_locked
+            || (!is_native_model(clip)
+                && !(view.mesh_ui.tab == Tab::Nodes && node_design::eligible(clip)))
+        {
             return None;
         }
         match view.mesh_ui.tab {
             Tab::Mesh => Some(mesh::canvas(view, clip, palette, cx)),
-            Tab::Geometry | Tab::Shading => Some(graphs::canvas(view, clip, palette, cx)),
+            Tab::Nodes | Tab::Geometry | Tab::Shading => {
+                Some(graphs::canvas(view, clip, palette, cx))
+            }
             _ => None,
         }
     }
@@ -504,7 +556,10 @@ impl Workspace {
     ) -> Option<gpui::Div> {
         if !Self::visible(view)
             || view.is_playing
-            || matches!(view.mesh_ui.tab, Tab::Mesh | Tab::Geometry | Tab::Shading)
+            || matches!(
+                view.mesh_ui.tab,
+                Tab::Mesh | Tab::Geometry | Tab::Shading | Tab::Nodes
+            )
         {
             return None;
         }

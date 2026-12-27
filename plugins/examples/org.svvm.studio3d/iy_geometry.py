@@ -36,6 +36,9 @@ _IYG_TYPE_NAMES = {
     "distributepointsonfaces": 400, "meshtopoints": 401, "instanceonpoints": 402,
     "noisetexture": 500, "wavetexture": 501, "voronoitexture": 502,
     "layertexture": 503,
+    "ellipse": 700, "polygon": 700, "star": 700,
+    "rectangle": 701, "radialreplicator": 702, "gridreplicator": 703,
+    "transform2d": 704, "path": 705, "timewave": 706, "easing": 707,
     "math": 600, "maprange": 601, "vectormath": 602, "combinexyz": 603,
     "separatexyz": 604, "compare": 605, "colorramp": 606, "mix": 607,
     "aligneulertovector": 608, "booleanmath": 609, "switch": 610,
@@ -98,6 +101,14 @@ _IYG_DEFAULTS = {
     609: {"Op": "And", "A": True, "B": True},
     610: {"DataType": "Geometry", "Switch": False,
           "FalseFloat": 0.0, "TrueFloat": 1.0, "FalseVec": (0.0, 0.0, 0.0), "TrueVec": (1.0, 1.0, 1.0)},
+    700: {"Width": 1.0, "Height": 1.0, "Inner": 1.0, "Sides": 5},
+    701: {"Width": 1.0, "Height": 1.0, "Corner": 0.0},
+    702: {"Count": 8, "Radius": 1.0, "Angle": 0.0, "Spin": 0.0, "Scale": 1.0},
+    703: {"Columns": 3, "Rows": 3, "StepX": 1.0, "StepY": 1.0, "Scale": 1.0},
+    704: {"X": 0.0, "Y": 0.0, "Angle": 0.0, "Scale": 1.0},
+    705: {"Points": "[[-0.5,0],[0,0.5],[0.5,0]]", "Thickness": 0.05, "Closed": False},
+    706: {"Period": 1.0, "Delay": 0.0, "Amplitude": 1.0, "Offset": 0.0},
+    707: {"Progress": 0.0, "X1": 0.42, "Y1": 0.0, "X2": 0.58, "Y2": 1.0, "From": 0.0, "To": 1.0},
 }
 
 _MATH_OPS = {
@@ -188,6 +199,9 @@ _IYG_SPECIAL = {
     400: "_n_distribute_points", 402: "_n_instance_on_points",
     500: "_n_noise_texture", 501: "_n_wave_texture",
     502: "_n_voronoi_texture", 503: "_n_layer_texture",
+    700: "_n_planar_primitive", 701: "_n_rectangle",
+    702: "_n_radial_replicator", 703: "_n_grid_replicator",
+    704: "_n_transform_2d", 705: "_n_path", 706: "_n_time_wave", 707: "_n_easing",
     600: "_n_math", 602: "_n_vector_math",
     606: "_n_color_ramp", 607: "_n_mix", 610: "_n_switch",
 }
@@ -233,6 +247,11 @@ def _iyg_num(value, default=0.0):
     except (TypeError, ValueError):
         return float(default)
     return number if math.isfinite(number) else float(default)
+
+
+def _iyg_dim(data, name, default=0.0):
+    scale = _iyg_num(_iyg_param(data, "UnitScale", 100.0), 100.0)
+    return _iyg_num(_iyg_param(data, name, default), default) / max(abs(scale), 1e-12)
 
 
 def _iyg_bool(value, default=False):
@@ -1160,7 +1179,288 @@ class _IYG_Builder:
         self._apply_defaults(502, data, info)
         return info
 
+    # ── Planar primitives / operators ──
+    def _n_planar_primitive(self, node_id, data):
+        shape = _iyg_norm(_iyg_param(data, "Shape", "Ellipse"))
+        star = shape == "star"
+        node = self._new("GeometryNodeCurveStar" if star else "GeometryNodeCurvePrimitiveCircle")
+        _iyg_set_prop(node, "mode", "RADIUS" if shape in ("ellipse", "circle") else "POINTS")
+        resolution = _iyg_find_socket(node.inputs, "Point Count")
+        if resolution is None:
+            resolution = _iyg_find_socket(node.inputs, "Resolution")
+        if resolution is not None:
+            resolution.default_value = (max(3, _iyg_int(_iyg_param(data, "Sides", 5), 5))
+                                        if shape not in ("ellipse", "circle") else 32)
+        radius = _iyg_find_socket(node.inputs, "Radius")
+        if radius is not None:
+            radius.default_value = 0.5
+        if star:
+            _iyg_set_default(_iyg_find_socket(node.inputs, "Points"),
+                             max(3, _iyg_int(_iyg_param(data, "Sides", 5), 5)))
+            _iyg_set_default(_iyg_find_socket(node.inputs, "Outer Radius"), 0.5)
+            _iyg_set_default(_iyg_find_socket(node.inputs, "Inner Radius"),
+                             0.5 * _iyg_num(_iyg_param(data, "Inner", 0.5), 0.5))
+        transform = self._new("GeometryNodeTransform")
+        transform.inputs["Scale"].default_value = (
+            _iyg_dim(data, "Width", 1.0),
+            _iyg_dim(data, "Height", 1.0), 1.0)
+        self.ng.links.new(node.outputs[0], transform.inputs["Geometry"])
+        fill = self._new("GeometryNodeFillCurve")
+        _iyg_set_prop(fill, "mode", "NGONS")
+        self.ng.links.new(_iyg_find_socket(transform.outputs, "Geometry"),
+                          _iyg_find_socket(fill.inputs, "Curve"))
+        return {"node": fill, "inputs": {}, "outputs": {"Geometry": _iyg_find_socket(fill.outputs, "Mesh")}}
+
+    def _n_rectangle(self, node_id, data):
+        node = self._new("GeometryNodeCurvePrimitiveQuadrilateral")
+        _iyg_set_prop(node, "mode", "RECTANGLE")
+        _iyg_set_default(_iyg_find_socket(node.inputs, "Width"), _iyg_dim(data, "Width", 1.0))
+        _iyg_set_default(_iyg_find_socket(node.inputs, "Height"), _iyg_dim(data, "Height", 1.0))
+        curve = _iyg_find_socket(node.outputs, "Curve")
+        corner = _iyg_dim(data, "Corner")
+        if corner > 0.0:
+            fillet = self._new("GeometryNodeFilletCurve")
+            _iyg_set_prop(fillet, "mode", "POLY")
+            self.ng.links.new(curve, _iyg_find_socket(fillet.inputs, "Curve"))
+            _iyg_set_default(_iyg_find_socket(fillet.inputs, "Radius"), corner)
+            curve = _iyg_find_socket(fillet.outputs, "Curve")
+        fill = self._new("GeometryNodeFillCurve")
+        _iyg_set_prop(fill, "mode", "NGONS")
+        self.ng.links.new(curve, _iyg_find_socket(fill.inputs, "Curve"))
+        return {"node": fill, "inputs": {}, "outputs": {"Geometry": _iyg_find_socket(fill.outputs, "Mesh")}}
+
+    def _n_transform_2d(self, node_id, data):
+        node = self._new("GeometryNodeTransform")
+        translation = self._new("ShaderNodeCombineXYZ")
+        translation.inputs["X"].default_value = _iyg_dim(data, "X")
+        translation.inputs["Y"].default_value = _iyg_dim(data, "Y")
+        self.ng.links.new(translation.outputs[0], _iyg_find_socket(node.inputs, "Translation"))
+        angle = self._new("ShaderNodeMath")
+        angle.operation = "MULTIPLY"
+        angle.inputs[1].default_value = _IYG_DEG
+        angle.inputs[0].default_value = _iyg_num(_iyg_param(data, "Angle", 0.0))
+        euler = self._new("ShaderNodeCombineXYZ")
+        self.ng.links.new(angle.outputs[0], euler.inputs["Z"])
+        rotation = self._new("FunctionNodeEulerToRotation")
+        self.ng.links.new(euler.outputs[0], rotation.inputs[0])
+        self.ng.links.new(rotation.outputs[0], _iyg_find_socket(node.inputs, "Rotation"))
+        scale = self._new("ShaderNodeCombineXYZ")
+        factor = _iyg_num(_iyg_param(data, "Scale", 1.0), 1.0)
+        scale.inputs["X"].default_value = scale.inputs["Y"].default_value = factor
+        scale.inputs["Z"].default_value = 1.0
+        self.ng.links.new(scale.outputs[0], _iyg_find_socket(node.inputs, "Scale"))
+        return {"node": node, "inputs": {
+            "Geometry": _iyg_find_socket(node.inputs, "Geometry"),
+            "X": translation.inputs["X"], "Y": translation.inputs["Y"],
+            "Angle": angle.inputs[0], "Scale": [scale.inputs["X"], scale.inputs["Y"]]},
+            "outputs": {"Geometry": _iyg_find_socket(node.outputs, "Geometry")}}
+
+    def _n_time_wave(self, node_id, data):
+        time = self._n_scene_time(node_id, {})
+        phase = self._new("ShaderNodeMath")
+        phase.operation = "SUBTRACT"
+        self.ng.links.new(time["outputs"]["Seconds"], phase.inputs[0])
+        phase.inputs[1].default_value = _iyg_num(_iyg_param(data, "Delay", 0.0))
+        period = self._new("ShaderNodeMath")
+        period.operation = "DIVIDE"
+        period.inputs[0].default_value = 2.0 * math.pi
+        period.inputs[1].default_value = max(abs(_iyg_num(_iyg_param(data, "Period", 1.0), 1.0)), 1e-12)
+        speed = self._new("ShaderNodeMath")
+        speed.operation = "MULTIPLY"
+        self.ng.links.new(phase.outputs[0], speed.inputs[0])
+        self.ng.links.new(period.outputs[0], speed.inputs[1])
+        sine = self._new("ShaderNodeMath")
+        sine.operation = "SINE"
+        self.ng.links.new(speed.outputs[0], sine.inputs[0])
+        sine.inputs[1].default_value = 0.0
+        amp = self._new("ShaderNodeMath")
+        amp.operation = "MULTIPLY"
+        self.ng.links.new(sine.outputs[0], amp.inputs[0])
+        amp.inputs[1].default_value = _iyg_num(_iyg_param(data, "Amplitude", 1.0), 1.0)
+        offset = self._new("ShaderNodeMath")
+        offset.operation = "ADD"
+        self.ng.links.new(amp.outputs[0], offset.inputs[0])
+        offset.inputs[1].default_value = _iyg_num(_iyg_param(data, "Offset", 0.0))
+        return {"node": offset, "inputs": {
+            "Period": period.inputs[1], "Delay": phase.inputs[1],
+            "Amplitude": amp.inputs[1], "Offset": offset.inputs[1]},
+            "outputs": {"Value": offset.outputs[0]}}
+
+    def _n_radial_replicator(self, node_id, data):
+        circle = self._new("GeometryNodeCurvePrimitiveCircle")
+        _iyg_set_prop(circle, "mode", "RADIUS")
+        radius = self._new("ShaderNodeMath")
+        radius.operation = "MULTIPLY"
+        radius.inputs[0].default_value = _iyg_num(_iyg_param(data, "Radius", 1.0), 1.0)
+        unit_scale = _iyg_num(_iyg_param(data, "UnitScale", 100.0), 100.0)
+        radius.inputs[1].default_value = 1.0 / max(abs(unit_scale), 1e-12)
+        self.ng.links.new(radius.outputs[0], circle.inputs["Radius"])
+        count = max(1, _iyg_int(_iyg_param(data, "Count", 8), 8))
+        circle.inputs["Resolution"].default_value = count
+        rotate = self._new("GeometryNodeTransform")
+        angle = self._new("ShaderNodeMath")
+        angle.operation = "MULTIPLY"
+        angle.inputs[0].default_value = _iyg_num(_iyg_param(data, "Angle", 0.0))
+        angle.inputs[1].default_value = _IYG_DEG
+        angle_xyz = self._new("ShaderNodeCombineXYZ")
+        self.ng.links.new(angle.outputs[0], angle_xyz.inputs["Z"])
+        angle_rotation = self._new("FunctionNodeEulerToRotation")
+        self.ng.links.new(angle_xyz.outputs[0], angle_rotation.inputs[0])
+        self.ng.links.new(angle_rotation.outputs[0], _iyg_find_socket(rotate.inputs, "Rotation"))
+        self.ng.links.new(circle.outputs[0], _iyg_find_socket(rotate.inputs, "Geometry"))
+        points = self._new("GeometryNodeCurveToPoints")
+        _iyg_set_prop(points, "mode", "COUNT")
+        points.inputs["Count"].default_value = count
+        self.ng.links.new(_iyg_find_socket(rotate.outputs, "Geometry"), points.inputs["Curve"])
+        instance = self._new("GeometryNodeInstanceOnPoints")
+        self.ng.links.new(points.outputs["Points"], instance.inputs["Points"])
+        spin = self._new("ShaderNodeMath")
+        spin.operation = "MULTIPLY"
+        spin.inputs[0].default_value = _iyg_num(_iyg_param(data, "Spin", 0.0))
+        spin.inputs[1].default_value = _IYG_DEG
+        spin_xyz = self._new("ShaderNodeCombineXYZ")
+        self.ng.links.new(spin.outputs[0], spin_xyz.inputs["Z"])
+        spin_rotation = self._new("FunctionNodeEulerToRotation")
+        self.ng.links.new(spin_xyz.outputs[0], spin_rotation.inputs[0])
+        self.ng.links.new(spin_rotation.outputs[0], instance.inputs["Rotation"])
+        scale = self._new("ShaderNodeCombineXYZ")
+        scale_value = _iyg_num(_iyg_param(data, "Scale", 1.0), 1.0)
+        scale.inputs["X"].default_value = scale.inputs["Y"].default_value = scale_value
+        scale.inputs["Z"].default_value = 1.0
+        self.ng.links.new(scale.outputs[0], instance.inputs["Scale"])
+        return {"node": instance, "inputs": {
+            "Geometry": _iyg_find_socket(instance.inputs, "Instance"),
+            "Count": [_iyg_find_socket(circle.inputs, "Resolution"), _iyg_find_socket(points.inputs, "Count")],
+            "Radius": radius.inputs[0],
+            "Angle": angle.inputs[0], "Spin": spin.inputs[0],
+            "Scale": [scale.inputs["X"], scale.inputs["Y"]]},
+            "outputs": {"Geometry": _iyg_find_socket(instance.outputs, "Instances")}}
+
+    def _n_grid_replicator(self, node_id, data):
+        grid = self._new("GeometryNodeMeshGrid")
+        cols = max(1, _iyg_int(_iyg_param(data, "Columns", 3), 3))
+        rows = max(1, _iyg_int(_iyg_param(data, "Rows", 3), 3))
+        step_x = self._new("ShaderNodeMath")
+        step_x.operation = "MULTIPLY"
+        step_x.inputs[0].default_value = _iyg_num(_iyg_param(data, "StepX", 1.0), 1.0)
+        unit_scale = max(abs(_iyg_num(_iyg_param(data, "UnitScale", 100.0), 100.0)), 1e-12)
+        step_x.inputs[1].default_value = max(cols-1, 0) / unit_scale
+        step_y = self._new("ShaderNodeMath")
+        step_y.operation = "MULTIPLY"
+        step_y.inputs[0].default_value = _iyg_num(_iyg_param(data, "StepY", 1.0), 1.0)
+        step_y.inputs[1].default_value = max(rows-1, 0) / unit_scale
+        self.ng.links.new(step_x.outputs[0], grid.inputs["Size X"])
+        self.ng.links.new(step_y.outputs[0], grid.inputs["Size Y"])
+        grid.inputs["Vertices X"].default_value = cols
+        grid.inputs["Vertices Y"].default_value = rows
+        instance = self._new("GeometryNodeInstanceOnPoints")
+        self.ng.links.new(grid.outputs["Mesh"], instance.inputs["Points"])
+        scale_value = _iyg_num(_iyg_param(data, "Scale", 1.0), 1.0)
+        scale = self._new("ShaderNodeCombineXYZ")
+        scale.inputs["X"].default_value = scale.inputs["Y"].default_value = scale_value
+        scale.inputs["Z"].default_value = 1.0
+        self.ng.links.new(scale.outputs[0], instance.inputs["Scale"])
+        return {"node": instance, "inputs": {
+            "Geometry": _iyg_find_socket(instance.inputs, "Instance"),
+            "Columns": _iyg_find_socket(grid.inputs, "Vertices X"),
+            "Rows": _iyg_find_socket(grid.inputs, "Vertices Y"),
+            "StepX": step_x.inputs[0], "StepY": step_y.inputs[0],
+            "Scale": [scale.inputs["X"], scale.inputs["Y"]]},
+            "outputs": {"Geometry": _iyg_find_socket(instance.outputs, "Instances")}}
+
+    def _n_path(self, node_id, data):
+        # Paths are static control points; use a Blender curve datablock, then
+        # expose it through Object Info so the graph remains evaluable.
+        try:
+            points = json.loads(_iyg_param(data, "Points", "[[-0.5,0],[0,0.5],[0.5,0]]"))
+        except (TypeError, ValueError):
+            points = []
+        points = [(_iyg_num(p[0]), _iyg_num(p[1])) for p in points
+                  if isinstance(p, (list, tuple)) and len(p) >= 2]
+        if not points:
+            empty = self._new("GeometryNodeCurvePrimitiveLine")
+            for socket in empty.inputs:
+                if getattr(socket, "type", None) == "VECTOR":
+                    socket.default_value = (0.0, 0.0, 0.0)
+            return {"node": empty, "inputs": {},
+                    "outputs": {"Geometry": _iyg_find_socket(empty.outputs, "Curve")}}
+        curve = self.bpy.data.curves.new("SVVM 2D Path", "CURVE")
+        curve.dimensions = "3D"
+        curve.resolution_u = 1
+        curve.bevel_depth = max(0.0, _iyg_dim(data, "Thickness", 0.05))
+        spline = curve.splines.new("POLY")
+        spline.points.add(max(0, len(points)-1))
+        scale = _iyg_num(_iyg_param(data, "UnitScale", 100.0), 100.0)
+        for point, (x, y) in zip(spline.points, points):
+            point.co = (x / scale, y / scale, 0.0, 1.0)
+        spline.use_cyclic_u = _iyg_bool(_iyg_param(data, "Closed", False))
+        obj = self.bpy.data.objects.new("SVVM 2D Path", curve)
+        self.bpy.context.scene.collection.objects.link(obj)
+        info = self._new("GeometryNodeObjectInfo")
+        _iyg_set_prop(info, "transform_space", "ORIGINAL")
+        object_input = _iyg_find_socket(info.inputs, "Object")
+        if object_input is not None:
+            object_input.default_value = obj
+        return {"node": info, "inputs": {}, "outputs": {"Geometry": _iyg_find_socket(info.outputs, "Geometry")}}
+
     # ── Math / fields ──
+    def _n_easing(self, node_id, data):
+        def math_value(operation, a, b=None):
+            node = self._new("ShaderNodeMath")
+            node.operation = operation
+            for index, value in enumerate((a, b) if b is not None else (a,)):
+                if hasattr(value, "is_output"):
+                    self.ng.links.new(value, node.inputs[index])
+                else:
+                    node.inputs[index].default_value = value
+            return node.outputs[0]
+
+        progress_node = self._new("ShaderNodeMath")
+        progress_node.operation = "ADD"
+        if (node_id, "Progress") not in self.incoming:
+            progress = _iyg_param(data, "Progress")
+            if progress is None:
+                scene_time = self._n_scene_time(node_id, {})
+                self.ng.links.new(scene_time["outputs"]["Progress"], progress_node.inputs[0])
+            else:
+                progress_node.inputs[0].default_value = _iyg_num(progress)
+        progress_node.inputs[1].default_value = 0.0
+        progress = math_value("MINIMUM", math_value("MAXIMUM", progress_node.outputs[0], 0.0), 1.0)
+        x1 = _iyg_num(_iyg_param(data, "X1", 0.42), 0.42)
+        y1 = _iyg_num(_iyg_param(data, "Y1", 0.0))
+        x2 = _iyg_num(_iyg_param(data, "X2", 0.58), 0.58)
+        y2 = _iyg_num(_iyg_param(data, "Y2", 1.0), 1.0)
+        t = progress
+        for _ in range(6):
+            one_minus_t = math_value("SUBTRACT", 1.0, t)
+            t2 = math_value("MULTIPLY", t, t)
+            u2 = math_value("MULTIPLY", one_minus_t, one_minus_t)
+            first = math_value("MULTIPLY", math_value("MULTIPLY",
+                math_value("MULTIPLY", 3.0, u2), t), x1)
+            second = math_value("MULTIPLY", math_value("MULTIPLY",
+                math_value("MULTIPLY", 3.0, one_minus_t), t2), x2)
+            third = math_value("MULTIPLY", t2, t)
+            x = math_value("ADD", math_value("ADD", first, second), third)
+            dx_first = math_value("MULTIPLY", math_value("MULTIPLY", 2.0,
+                math_value("MULTIPLY", one_minus_t, t)), (x2 - x1))
+            dx = math_value("MULTIPLY", 3.0,
+                math_value("ADD", math_value("ADD",
+                    math_value("MULTIPLY", u2, x1), dx_first),
+                    math_value("MULTIPLY", t2, 1.0 - x2)))
+            delta = math_value("DIVIDE", math_value("SUBTRACT", x, progress), dx)
+            t = math_value("MINIMUM", math_value("MAXIMUM", math_value("SUBTRACT", t, delta), 0.0), 1.0)
+        u = math_value("SUBTRACT", 1.0, t)
+        y = math_value("ADD",
+            math_value("ADD", math_value("MULTIPLY", 3.0 * y1,
+                math_value("MULTIPLY", math_value("MULTIPLY", u, u), t)),
+                math_value("MULTIPLY", 3.0 * y2, math_value("MULTIPLY", u, math_value("MULTIPLY", t, t)))),
+            math_value("MULTIPLY", math_value("MULTIPLY", t, t), t))
+        start = _iyg_num(_iyg_param(data, "From", 0.0))
+        end = _iyg_num(_iyg_param(data, "To", 1.0), 1.0)
+        value = math_value("ADD", start, math_value("MULTIPLY", y, end - start))
+        return {"node": value.node, "inputs": {"Progress": progress_node.inputs[0]},
+                "outputs": {"Value": value}}
+
     def _n_math(self, node_id, data):
         node = self._new("ShaderNodeMath")
         op = _iyg_param(data, "Op", "Add")

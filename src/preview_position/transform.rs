@@ -167,6 +167,10 @@ fn change(
     Ok(())
 }
 pub(super) fn key(v: &mut Gallery, k: &str, cx: &mut Context<Gallery>) -> bool {
+    if k == "escape" && v.preview_position_drag.is_some() {
+        super::cancel(v, cx);
+        return true;
+    }
     if !supports_viewport(v) {
         return false;
     }

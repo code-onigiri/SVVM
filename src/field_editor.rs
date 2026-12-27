@@ -1,4 +1,5 @@
 use super::{Gallery, file_button, schedule_autosave};
+mod presets;
 use crate::document::{EditCommand, TransformProperty};
 use svvm_core::animation::{InterpolationMode, Motion};
 use dynamic_aero2_for_gpui::{Palette, controls, text_input::{TextInput, TextInputEvent}};
@@ -24,6 +25,9 @@ pub(super) struct Edit {
 
 pub(super) struct CurveEdit {
     pub(super) inputs: [Entity<TextInput>; 4],
+    name: Entity<TextInput>,
+    palette: Palette,
+    presets: Vec<(String, [f32; 4])>,
     _subscriptions: Vec<Subscription>,
     pub(super) dragging: Option<(usize, f32, f32)>,
 }
@@ -37,7 +41,7 @@ pub(super) fn make_curve(points: [f32; 4], theme: dynamic_aero2_for_gpui::ThemeK
     window: &mut Window, cx: &mut Context<Gallery>) -> CurveEdit
 {
     let inputs = points.map(|value| cx.new(|cx| TextInput::new(value.to_string(), theme, cx).with_height(24.)));
-    let subscriptions = inputs.iter().flat_map(|input| [
+    let mut subscriptions:Vec<_> = inputs.iter().flat_map(|input| [
         cx.observe(input, |_, _, cx| cx.notify()),
         cx.subscribe_in(input, window, |view, _, event, window, cx| match event {
             TextInputEvent::Cancel if view.curves.is_some() => super::curves::cancel(view, window, cx),
@@ -46,7 +50,9 @@ pub(super) fn make_curve(points: [f32; 4], theme: dynamic_aero2_for_gpui::ThemeK
             TextInputEvent::Submit => apply(view, window, cx),
         }),
     ]).collect();
-    CurveEdit { inputs, _subscriptions: subscriptions, dragging: None }
+    let name = cx.new(|cx| TextInput::new(String::new(), theme, cx).with_height(24.));
+    subscriptions.push(cx.observe(&name, |_, _, cx| cx.notify()));
+    CurveEdit { inputs, name, palette: theme.palette(), presets: presets::all(), _subscriptions: subscriptions, dragging: None }
 }
 
 impl CurveEdit {
@@ -63,7 +69,8 @@ impl CurveEdit {
 impl Edit {
     pub(super) fn is_composing(&self, cx: &App) -> bool {
         self.input.read(cx).is_composing()
-            || self.curve.as_ref().is_some_and(|curve| curve.inputs.iter().any(|input| input.read(cx).is_composing()))
+            || self.curve.as_ref().is_some_and(|curve| curve.name.read(cx).is_composing()
+            || curve.inputs.iter().any(|input| input.read(cx).is_composing()))
     }
 }
 
@@ -179,6 +186,7 @@ pub(super) fn curve_graph(curve: &CurveEdit, cx: &mut Context<Gallery>) -> impl 
     let handles = [(x1, y1), (x2, y2)];
     let graph = cx.weak_entity();
     div().flex().flex_col().gap(px(6.))
+        .child(curve_presets(curve, cx))
         .child(div().relative().w(px(WIDTH)).h(px(HEIGHT)).border_1().border_color(rgba(0xffffff50))
             .bg(rgba(0x11111180))
             .child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
@@ -272,8 +280,32 @@ pub(super) fn curve_graph(curve: &CurveEdit, cx: &mut Context<Gallery>) -> impl 
                 .child(div().child(["X1", "Y1", "X2", "Y2"][i]))
                 .child(div().on_scroll_wheel(crate::wheel::field(cx, input, if i % 2 == 0 { 0. } else { -10. }, if i % 2 == 0 { 1. } else { 10. }, 0.01)).child(input.clone()))
         })))
+        .child(div().flex().gap(px(4.)).child(curve.name.clone())
+            .child(file_button("保存", "save-curve-preset", curve.palette, cx.listener(|view, _, _, cx| {
+                let result = current_curve_mut(view).map(|curve| {
+                    let name = curve.name.read(cx).text().to_owned();
+                    curve.points(cx).and_then(|points| presets::save(&name, points).map(|saved| curve.presets = saved))
+                }).unwrap_or(Ok(()));
+                if let Some(edit) = view.field_edit.as_mut() { edit.error = result.err(); }
+                else if let Some(edit)=view.curves.as_mut(){edit.error=result.err();}
+                cx.notify();
+            }))))
 }
 
+fn curve_presets(curve: &CurveEdit, cx: &mut Context<Gallery>) -> impl IntoElement {
+    div().id("curve-presets").flex().gap(px(4.)).overflow_x_scroll().whitespace_nowrap()
+        .children(curve.presets.iter().enumerate().map(|(index, (name, points))| {
+        let points=*points;
+        file_button(name.clone(), ("curve-preset", index), curve.palette, cx.listener(move |view, _, _, cx| {
+            if let Some(curve) = current_curve_mut(view) {
+                for (input, value) in curve.inputs.iter().zip(points) {
+                    input.update(cx, |input, cx| input.set_text(value.to_string(), cx));
+                }
+            }
+            cx.notify();
+        }))
+    }))
+}
 pub(super) fn dialog(edit: &Edit, palette: Palette, cx: &mut Context<Gallery>) -> impl IntoElement {
     let title = match edit.target {
         Target::Grid => "縦ガイドの設定",

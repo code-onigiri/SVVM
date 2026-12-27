@@ -1,5 +1,8 @@
 use super::{Gallery, schedule_preview};
 mod graphs;
+pub(crate) use graphs::validate_plugin as validate_node_pack;
+pub(crate) mod node_design;
+mod gizmo;
 mod mesh;
 mod motion;
 mod nav;
@@ -24,14 +27,6 @@ use svvm_core::animation::Keyframe;
 
 const AXES: [TransformProperty; 2] = [TransformProperty::PositionX, TransformProperty::PositionY];
 const AXIS_INDICES: [usize; 3] = [0, 1, 4];
-const AXIS_DIRS: [[f32; 2]; 3] = [
-    [1., 0.],
-    [0., 1.],
-    [
-        std::f32::consts::FRAC_1_SQRT_2,
-        -std::f32::consts::FRAC_1_SQRT_2,
-    ],
-];
 const HANDLES: [(Mode, f32, f32, &str, &str); 3] = [
     (Mode::Move, 0., 0., "✥", "移動"),
     (Mode::Scale, 36., 0., "↔", "拡大・縮小"),
@@ -76,6 +71,9 @@ enum Gesture {
         zoom: f32,
         projection: f32,
         axis: usize,
+        direction: [f32; 2],
+        vector: [f32; 3],
+        projected_length: f32,
         targets: [Vec<f32>; 2],
     },
     Scale {
@@ -267,7 +265,7 @@ impl Drag {
                 });
             }
             Gesture::Move { .. } => None,
-            Gesture::Axis { axis: 2, .. } => {
+            Gesture::Axis { .. } if self.target[4]!=self.original[4] && self.target[..2]==self.original[..2] => {
                 Some((4, TransformProperty::PositionZ, &clip.z_keyframes))
             }
             Gesture::Axis { .. } => None,
@@ -343,11 +341,14 @@ impl Drag {
                 }))
             })
         });
-        Some(EditCommand::SetClipPosition {
-            clip_id: self.clip_id,
-            frame: self.frame,
-            axes,
-        })
+        let xy = EditCommand::SetClipPosition {clip_id:self.clip_id,frame:self.frame,axes};
+        if self.target[4]==self.original[4] {return Some(xy)}
+        let z=if clip.z_keyframes.is_empty(){
+            EditCommand::SetTransform{clip_id:Some(self.clip_id),property:TransformProperty::PositionZ,value:self.target[4]}
+        }else{
+            EditCommand::SetKeyframe{clip_id:self.clip_id,property:TransformProperty::PositionZ,frame:self.frame,value:Some(self.target[4])}
+        };
+        Some(EditCommand::Batch(vec![xy,z]))
     }
 
     pub(super) fn motion_position(&self) -> [f32; 2] {
@@ -432,28 +433,35 @@ impl Drag {
                 zoom,
                 projection,
                 axis,
+                direction,
+                vector,
+                projected_length,
                 targets,
             } => {
                 let delta = mouse - *start;
-                let [dx, dy] = AXIS_DIRS[*axis];
-                let distance = f32::from(delta.x) * dx + f32::from(delta.y) * dy;
+                let distance = f32::from(delta.x) * direction[0]
+                    + f32::from(delta.y) * direction[1];
                 let index = AXIS_INDICES[*axis];
-                let raw = self.original[index] + distance / (*zoom * *projection);
-                let property = match *axis {
-                    0 => TransformProperty::PositionX,
-                    1 => TransformProperty::PositionY,
-                    _ => TransformProperty::PositionZ,
-                };
-                let value = if snap && *axis < 2 {
-                    nearest(
-                        raw * *projection,
-                        targets[*axis].iter().copied(),
-                        4. / *zoom,
-                    ) / *projection
+                let raw = self.original[index] + distance / (*zoom * *projection * *projected_length);
+                let value = if snap {
+                    let component = usize::from(direction[1].abs() > direction[0].abs());
+                    let component_direction = direction[component];
+                    if *axis < 2 && component_direction.abs() > 1e-4 {
+                        let coordinate = self.original[component] * *projection;
+                        let offset = distance / *zoom * component_direction;
+                        let snapped = nearest(coordinate + offset, targets[component].iter().copied(), 4. / *zoom);
+                        self.original[index] + (snapped - coordinate)
+                            / (component_direction * *projection * *projected_length)
+                    } else {
+                        nearest(raw, [(raw).round()], 4. / (*zoom * *projection * *projected_length))
+                    }
                 } else {
                     raw
                 };
-                self.target[index] = property.clamp(value);
+                for (i,property) in [TransformProperty::PositionX,TransformProperty::PositionY,TransformProperty::PositionZ].into_iter().enumerate(){
+                    let j=AXIS_INDICES[i];
+                    self.target[j]=property.clamp(self.original[j]+vector[i]*(value-self.original[index]));
+                }
             }
             Gesture::RotateLocal {
                 center,
@@ -640,7 +648,7 @@ pub(super) fn handle(
     zoom: f32,
     cx: &mut Context<Gallery>,
 ) -> Option<impl IntoElement> {
-    if view.is_playing || view.preview_image.is_none() {
+    if view.is_playing || view.preview_image.is_none() || Workspace::graph_open(view) {
         return None;
     }
     let (track_id, clip) = super::selected_clip_in_project(view)?;
@@ -1451,6 +1459,7 @@ struct GizmoContext {
     origin: [f32; 2],
     center: Point<Pixels>,
     values: [f32; 7],
+    basis: gizmo::Basis,
 }
 
 fn nudge_gizmo(
@@ -1505,6 +1514,12 @@ fn nudge_gizmo(
             }
         }
     }
+    if let GizmoHandle::Axis(axis)=handle {
+        let delta=target[AXIS_INDICES[axis]]-context.values[AXIS_INDICES[axis]];
+        for (i,j) in AXIS_INDICES.into_iter().enumerate(){
+            target[j]=context.values[j]+context.basis.vectors[axis][i]*delta;
+        }
+    }
     for (index, property) in [
         (0, TransformProperty::PositionX),
         (1, TransformProperty::PositionY),
@@ -1528,6 +1543,9 @@ fn nudge_gizmo(
             zoom: 1.,
             projection: 1.,
             axis,
+            direction: context.basis.directions[axis],
+            vector:context.basis.vectors[axis],
+            projected_length: context.basis.scales[axis],
             targets: Default::default(),
         },
         GizmoHandle::Scale => Gesture::Scale {
@@ -1656,6 +1674,9 @@ fn gizmo_handle(
                         zoom: context.zoom,
                         projection: context.projection,
                         axis,
+                        direction: context.basis.directions[axis],
+                        vector:context.basis.vectors[axis],
+                        projected_length: context.basis.scales[axis],
                         targets: if axis < 2 {
                             snap_targets.clone().unwrap_or_default()
                         } else {
@@ -1727,7 +1748,7 @@ pub(super) fn viewport(
     if !Workspace::visible(view)
         || view.is_playing
         || view.preview_image.is_none()
-        || matches!(view.mesh_ui.tab, Tab::Mesh | Tab::Geometry | Tab::Shading)
+        || matches!(view.mesh_ui.tab, Tab::Mesh | Tab::Geometry | Tab::Shading | Tab::Nodes)
         || Workspace::navigating(view)
     {
         return None;
@@ -1772,17 +1793,39 @@ pub(super) fn viewport(
         origin,
         center,
         values,
+        basis: gizmo::basis(
+            view.mesh_ui.transform.local,
+            [
+                rotation::sample(clip, frame, rotation::Axis::X).unwrap_or(0.),
+                rotation::sample(clip, frame, rotation::Axis::Y).unwrap_or(0.),
+                model_data(clip)
+                    .and_then(|shape| {
+                        crate::gpu_preview::mesh_parameter(
+                            shape,
+                            "LocalRotZ",
+                            0.,
+                            frame.saturating_sub(clip.start_frame),
+                            clip.duration_frames,
+                        )
+                        .ok()
+                    })
+                    .unwrap_or(0.) + values[3],
+            ],
+        ),
     };
     let mut layer = div().absolute().inset_0();
+    let lines_context = context;
     let lines = gpui::canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
+            let context = lines_context;
             let origin = bounds.origin + point(px(x), px(y));
-            for (end, color) in [
-                (origin + point(px(44.), px(0.)), 0xc0392bff),
-                (origin + point(px(0.), px(44.)), 0x27ae60ff),
-                (origin + point(px(31.), px(-31.)), 0x2980b9ff),
-            ] {
+            for (axis, color) in [(0, 0xc0392bff), (1, 0x27ae60ff), (2, 0x2980b9ff)] {
+                if !context.basis.visible[axis] {
+                    continue;
+                }
+                let direction = context.basis.directions[axis];
+                let end = origin + point(px(direction[0] * 44.), px(direction[1] * 44.));
                 let mut path = gpui::PathBuilder::stroke(px(2.));
                 path.move_to(origin);
                 path.line_to(end);
@@ -1881,7 +1924,14 @@ pub(super) fn viewport(
             26.,
         ));
     }
-    for (handle, id, label, tip, dx, dy, bg, width) in handles {
+    for (handle, id, label, tip, mut dx, mut dy, bg, width) in handles {
+        if let GizmoHandle::Axis(axis) = handle {
+            if !context.basis.visible[axis] {
+                continue;
+            }
+            dx = context.basis.directions[axis][0] * 44.;
+            dy = context.basis.directions[axis][1] * 44.;
+        }
         layer = layer.child(gizmo_handle(
             id,
             label,
@@ -3035,6 +3085,9 @@ mod tests {
                 zoom: 1.,
                 projection: 0.5,
                 axis: 0,
+                direction: [1., 0.],
+                vector:[1.,0.,0.],
+                projected_length: 1.,
                 targets: [vec![10.], vec![0.]],
             },
         };
@@ -3070,6 +3123,9 @@ mod tests {
                 zoom: 1.,
                 projection: 0.5,
                 axis: 2,
+                direction: [std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2],
+                vector:[0.,0.,1.],
+                projected_length: 1.,
                 targets: Default::default(),
             },
         };
@@ -3086,6 +3142,32 @@ mod tests {
             project.value_at(clip_id, TransformProperty::PositionZ, 5),
             Some(0.)
         );
+    }
+
+    #[test]
+    fn local_axis_drag_uses_projected_length_and_screen_direction() {
+        let mut drag = Drag {
+            clip_id: 1,
+            frame: 0,
+            original: [0.; 7],
+            target: [0.; 7],
+            motion: None,
+            gesture: Gesture::Axis {
+                start: Point::default(),
+                zoom: 1.,
+                projection: 2.,
+                axis: 0,
+                direction: [0., 1.],
+                vector:[0.,1.,0.],
+                projected_length: 0.5,
+                targets: [vec![], vec![5.]],
+            },
+        };
+        assert!(drag.update_target(point(px(100.), px(10.)), false));
+        assert_eq!(drag.target[0], 0.);
+        assert_eq!(drag.target[1], 10.);
+        assert!(drag.update_target(point(px(0.), px(3.)), true));
+        assert_eq!(drag.target[1], 5.);
     }
 
     #[test]

@@ -29,7 +29,7 @@ const OBJECTS: [(&str, &str); 4] = [
 fn ty(name: &str) -> String {
     format!("Iyahon_D3D11Renderer_Core.{name}, Iyahon_D3D11Renderer_Core")
 }
-fn new_id(v: &Gallery) -> Option<u64> {
+pub(super) fn new_id(v: &Gallery) -> Option<u64> {
     v.project
         .tracks
         .iter()

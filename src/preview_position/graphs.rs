@@ -1,5 +1,9 @@
 use super::*;
 use properties::CATALOG;
+mod board;
+mod library;
+pub(super) use board::canvas;
+pub(crate) use library::validate_plugin;
 use serde_json::{Value, json};
 type Result<T, E = &'static str> = std::result::Result<T, E>;
 #[derive(Default)]
@@ -9,15 +13,86 @@ pub(super) struct State {
     clipboard: Option<(bool, Value)>,
     from: Option<(u64, String)>,
     search: String,
-    drag: Option<(u64, Point<Pixels>, [f32; 2])>,
-    moved: bool,
+    board: board::Board,
+    scrub: Option<Scrub>,
+    library: library::Library,
+    cache: std::cell::RefCell<Option<(bool, Value, Rc<Value>)>>,
     pan: [f32; 2],
     zoom: Option<f32>,
+}
+struct Scrub {
+    id: u64,
+    key: String,
+    kind: &'static str,
+    origin: Pixels,
+    base: f64,
+    value: f64,
+}
+fn scrub_capture(cx: &Context<Gallery>) -> impl IntoElement + use<> {
+    let owner = cx.weak_entity();
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let editor = owner.clone();
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let _ = editor.update(cx, |v, cx| {
+                    let state = &mut v.mesh_ui.graphs;
+                    let Some(s) = &mut state.scrub else { return };
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        state.scrub = None;
+                    } else {
+                        let dx = f64::from(f32::from(e.position.x - s.origin));
+                        s.value = if s.kind == "IntParams" {
+                            (s.base + (dx / 5.).round()).clamp(i32::MIN as f64, i32::MAX as f64)
+                        } else {
+                            (s.base + dx * if e.modifiers.shift { 0.001 } else { 0.01 }) as f32
+                                as f64
+                        };
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                });
+            });
+            let editor = owner.clone();
+            window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture || e.button != MouseButton::Left {
+                    return;
+                }
+                let _ = editor.update(cx, |v, cx| {
+                    let Some(s) = v.mesh_ui.graphs.scrub.take() else {
+                        return;
+                    };
+                    if s.value != s.base && s.value.is_finite() {
+                        edit(v, cx, |g| {
+                            let n = selected(g, s.id)?;
+                            if !n[s.kind].is_null() && !n[s.kind].is_object() {
+                                return Err("パラメータ形式が不正です");
+                            }
+                            n[s.kind][s.key] = if s.kind == "IntParams" {
+                                json!(s.value as i32)
+                            } else {
+                                json!(s.value as f32)
+                            };
+                            Ok(())
+                        });
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                });
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 impl State {
     pub(super) fn clear_selection(&mut self) {
         *self = Self {
             clipboard: self.clipboard.take(),
+            library: std::mem::take(&mut self.library),
             ..Default::default()
         };
     }
@@ -84,7 +159,32 @@ fn paste(g: &mut Value, group: &Value) -> Result<Vec<u64>> {
 fn schema(geo: bool) -> &'static Value {
     &CATALOG[if geo { "GeoNodeType" } else { "ShaderNodeType" }]
 }
-fn graph(shape: &Value, geo: bool) -> Result<Value> {
+fn geometry(v: &Gallery) -> bool {
+    matches!(v.mesh_ui.tab, Tab::Geometry | Tab::Nodes)
+}
+fn current(v: &Gallery, c: &Clip) -> Result<Rc<Value>> {
+    let geo = geometry(v);
+    let raw = if geo {
+        node_design::source(c)
+    } else {
+        &model_data(c).ok_or("モデルを選択してください")?["NodeGraph"]
+    };
+    let mut cache = v.mesh_ui.graphs.cache.borrow_mut();
+    if let Some((kind, last, g)) = &*cache
+        && *kind == geo
+        && last == raw
+    {
+        return Ok(g.clone());
+    }
+    let g = Rc::new(if geo {
+        node_design::read_graph(c)?
+    } else {
+        graph(model_data(c).unwrap(), false)?
+    });
+    *cache = Some((geo, raw.clone(), g.clone()));
+    Ok(g)
+}
+pub(super) fn graph(shape: &Value, geo: bool) -> Result<Value> {
     let blank = json!({"Nodes":[],"Links":[],"BakeResolution":128});
     let g = if geo {
         let stack = properties::stack(shape)?;
@@ -105,7 +205,7 @@ fn graph(shape: &Value, geo: bool) -> Result<Value> {
     };
     Ok(g)
 }
-fn store(shape: &mut Value, geo: bool, g: Value) -> Result<()> {
+pub(super) fn store(shape: &mut Value, geo: bool, g: Value) -> Result<()> {
     if !geo {
         shape["NodeGraph"] = g;
         return Ok(());
@@ -126,12 +226,24 @@ fn store(shape: &mut Value, geo: bool, g: Value) -> Result<()> {
 }
 fn edit(v: &mut Gallery, cx: &mut Context<Gallery>, change: impl FnOnce(&mut Value) -> Result<()>) {
     let Some(id) = v.selected_clip else { return };
-    let geo = v.mesh_ui.tab == Tab::Geometry;
+    let geo = geometry(v);
     edit_model(v, id, cx, |c| {
-        let s = model_data_mut(c)?;
-        let mut g = graph(s, geo)?;
+        let mut g = if geo {
+            node_design::read_graph(c)?
+        } else {
+            graph(model_data_mut(c)?, false)?
+        };
         change(&mut g)?;
-        store(s, geo, g)
+        if geo {
+            if g["Nodes"].as_array().unwrap().len() > 512
+                || g["Links"].as_array().unwrap().len() > 4096
+            {
+                return Err("グラフの上限を超えています");
+            }
+            node_design::store(c, g)
+        } else {
+            store(model_data_mut(c)?, false, g)
+        }
     });
 }
 fn selected(g: &mut Value, id: u64) -> Result<&mut Value> {
@@ -142,23 +254,39 @@ fn selected(g: &mut Value, id: u64) -> Result<&mut Value> {
         .find(|n| n["Id"] == id)
         .ok_or("ノードを選択してください")
 }
-fn link(g: &mut Value, a: u64, out: &str, b: u64, input: &str) -> Result<()> {
+fn link(g: &mut Value, geo: bool, a: u64, out: &str, b: u64, input: &str) -> Result<()> {
+    let socket = |id, side: usize, key: &str| {
+        let n = g["Nodes"].as_array()?.iter().find(|n| n["Id"] == id)?;
+        let kind = n["Type"].as_u64()?.to_string();
+        let ports = &schema(geo)[kind][side];
+        ports
+            .as_array()?
+            .iter()
+            .find(|s| s[1] == key)
+            .map(|s| s[0] == "G")
+    };
+    let x = socket(a, 2, out).ok_or("出力ソケットがありません")?;
+    let y = socket(b, 1, input).ok_or("入力ソケットがありません")?;
+    if x != y {
+        return Err("形状と数値は直接接続できません");
+    }
     let links = g["Links"].as_array_mut().unwrap();
-    let mut seen = std::collections::HashSet::from([b]);
-    loop {
-        if seen.contains(&a) {
+    let mut adjacency = std::collections::HashMap::<u64, Vec<u64>>::new();
+    for l in links.iter() {
+        if let (Some(x), Some(y)) = (l["FromNodeId"].as_u64(), l["ToNodeId"].as_u64()) {
+            adjacency.entry(x).or_default().push(y)
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![b];
+    while let Some(x) = pending.pop() {
+        if x == a {
             return Err("循環する接続はできません");
         }
-        let n = seen.len();
-        for l in links.iter() {
-            if let (Some(x), Some(y)) = (l["FromNodeId"].as_u64(), l["ToNodeId"].as_u64())
-                && seen.contains(&x)
-            {
-                seen.insert(y);
-            }
-        }
-        if n == seen.len() {
-            break;
+        if seen.insert(x)
+            && let Some(next) = adjacency.get(&x)
+        {
+            pending.extend(next)
         }
     }
     links.retain(|l| l["ToNodeId"] != b || l["ToSocket"] != input);
@@ -186,7 +314,7 @@ fn add(v: &mut Gallery, cx: &mut Context<Gallery>, mut node: Value) {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or("ID上限です")?;
-        let [x, y] = pos(&Value::Null, nodes.len());
+        let [x, y] = pos(&node, nodes.len());
         node["Id"] = json!(next);
         node["X"] = json!(x);
         node["Y"] = json!(y);
@@ -199,9 +327,9 @@ fn add(v: &mut Gallery, cx: &mut Context<Gallery>, mut node: Value) {
 }
 pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) -> gpui::Div {
     let mut panel = div().flex().flex_col().gap(px(4.));
-    let geo = v.mesh_ui.tab == Tab::Geometry;
+    let geo = geometry(v);
     let state = &v.mesh_ui.graphs;
-    let Ok(g) = graph(model_data(c).unwrap(), geo) else {
+    let Ok(g) = current(v, c) else {
         return panel.child("グラフを解析できません");
     };
     let defs = schema(geo);
@@ -209,54 +337,31 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
         let mut bar = div().flex().flex_wrap().gap(px(3.));
         bar = bar
             .child(action("graph-all", "全選択", p, cx, |v, _, cx| {
-                let Some((_, c)) = crate::selected_clip_in_project(v) else {
-                    return;
-                };
-                let Some(g) =
-                    model_data(c).and_then(|s| graph(s, v.mesh_ui.tab == Tab::Geometry).ok())
-                else {
-                    return;
-                };
-                let mut ids = g["Nodes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|n| n["Id"].as_u64());
-                v.mesh_ui.graphs.selected = ids.next();
-                v.mesh_ui.graphs.others = ids.collect();
-                cx.notify()
+                key(v, "a", true, cx);
             }))
-            .child(action("graph-arrange", "整列", p, cx, |v, _, cx| {
+            .child(action("graph-arrange", "整列", p, cx, move |v, _, cx| {
                 edit(v, cx, |g| {
+                    let (mut y, mut height) = (12., 0f32);
                     for (i, n) in g["Nodes"].as_array_mut().unwrap().iter_mut().enumerate() {
                         if !n.is_object() {
                             return Err("ノードが不正です");
                         }
-                        n["X"] = json!(18 + i % 4 * 202);
-                        n["Y"] = json!(18 + i / 4 * 64);
+                        if i > 0 && i % 4 == 0 {
+                            y += height + 24.;
+                            height = 0.
+                        }
+                        height = height.max(board::size(&schema(geo)[n["Type"].to_string()])[1]);
+                        n["X"] = json!(12 + i % 4 * 222);
+                        n["Y"] = json!(y);
                     }
                     Ok(())
                 });
-                v.mesh_ui.graphs.pan = [0.; 2];
-                cx.notify()
+                fit(v, cx)
             }));
         if state.selected.is_some() {
-            bar = bar.child(action(
-                "graph-clipboard",
-                "コピー",
-                p,
-                cx,
-                move |v, _, cx| {
-                    let Some((_, c)) = crate::selected_clip_in_project(v) else {
-                        return;
-                    };
-                    let Some(g) = model_data(c).and_then(|s| graph(s, geo).ok()) else {
-                        return;
-                    };
-                    v.mesh_ui.graphs.clipboard = Some((geo, copy_group(&g, &v.mesh_ui.graphs)));
-                    cx.notify()
-                },
-            ));
+            bar = bar.child(action("graph-clipboard", "コピー", p, cx, |v, _, cx| {
+                key(v, "c", true, cx);
+            }));
         }
         if state
             .clipboard
@@ -264,63 +369,20 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
             .is_some_and(|(kind, _)| *kind == geo)
         {
             bar = bar.child(action("graph-paste", "貼り付け", p, cx, |v, _, cx| {
-                let Some((kind, group)) = v.mesh_ui.graphs.clipboard.take() else {
-                    return;
-                };
-                let mut ids = vec![];
-                edit(v, cx, |g| {
-                    ids = paste(g, &group)?;
-                    Ok(())
-                });
-                let state = &mut v.mesh_ui.graphs;
-                state.clipboard = Some((kind, group));
-                state.selected = ids.pop();
-                state.others = ids.into_iter().collect();
-                cx.notify()
+                key(v, "v", true, cx);
             }));
         }
         bar = bar
-            .child(action(
-                "graph-fit",
-                "全体表示",
-                p,
-                cx,
-                move |v, _, cx| {
-                    let Some((_, clip)) = crate::selected_clip_in_project(v) else {
-                        return;
-                    };
-                    let Some(g) = model_data(clip).and_then(|s| graph(s, geo).ok()) else {
-                        return;
-                    };
-                    let nodes = g["Nodes"].as_array().unwrap();
-                    if nodes.is_empty() {
-                        return;
-                    }
-                    let mut lo = [f32::INFINITY; 2];
-                    let mut hi = [f32::NEG_INFINITY; 2];
-                    for (i, n) in nodes.iter().enumerate() {
-                        let xy = pos(n, i);
-                        for a in 0..2 {
-                            lo[a] = lo[a].min(xy[a]);
-                            hi[a] = hi[a].max(xy[a]);
-                        }
-                    }
-                    let (w, h) = v.preview_size();
-                    let zoom = ((w - 24.) / (hi[0] - lo[0] + 170.))
-                        .min(((h - 28.) * 0.56 - 24.) / (hi[1] - lo[1] + 48.))
-                        .clamp(0.05, 1.);
-                    v.mesh_ui.graphs.zoom = Some(zoom);
-                    v.mesh_ui.graphs.pan = lo.map(|x| 12. - x * zoom);
-                    cx.notify()
-                },
-            ))
+            .child(action("graph-fit", "全体表示", p, cx, |v, _, cx| {
+                fit(v, cx)
+            }))
             .child(action("graph-100", "100%", p, cx, |v, _, cx| {
                 v.mesh_ui.graphs.zoom = None;
                 v.mesh_ui.graphs.pan = [0.; 2];
                 cx.notify()
             }));
-        panel = panel.child(bar).child("Shift＋クリックで複数選択");
-        if geo {
+        panel = panel.child(bar);
+        if geo && is_native_model(c) {
             panel = panel.child(action(
                 "geometry-bake",
                 "現在の形状を別メッシュにベイク",
@@ -329,6 +391,18 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
                 |v, _, cx| properties::bake(v, cx),
             ));
         }
+    }
+    panel = panel.child(library::panel(v, p, cx));
+    if v.mesh_ui.tab == Tab::Nodes
+        && !is_native_model(c)
+        && g["Nodes"].as_array().unwrap().is_empty()
+    {
+        panel=panel.child(action("node-effect","選択素材に移動・回転ノードを追加",p,cx,|v,_,cx|{
+            edit(v,cx,|g|{
+                *g=json!({"Nodes":[{"Id":1,"Type":0,"X":12,"Y":12},{"Id":2,"Type":704,"X":236,"Y":12,"FloatParams":{"X":0,"Y":0,"Angle":0,"Scale":1}},{"Id":3,"Type":1,"X":460,"Y":12}],"Links":[]});
+                link(g,true,1,"Geometry",2,"Geometry")?;link(g,true,2,"Geometry",3,"Geometry")
+            });v.mesh_ui.graphs.selected=Some(2);fit(v,cx);
+        }));
     }
     panel = panel.child(
         div()
@@ -354,6 +428,7 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
                         nodes.push(json!({"Id":a+1,"Type":if geo{1}else{0},"X":310,"Y":50}));
                         link(
                             g,
+                            geo,
                             a,
                             if geo { "Geometry" } else { "BSDF" },
                             a + 1,
@@ -390,27 +465,19 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
                 .gap(px(4.))
                 .child(format!("#{} {}", id, def[0].as_str().unwrap_or("?")))
                 .child(action("graph-copy", "複製", p, cx, move |v, _, cx| {
-                    add(v, cx, duplicate.clone())
+                    let mut node = duplicate.clone();
+                    let [x, y] = pos(&node, 0);
+                    node["X"] = json!(x + 35.);
+                    node["Y"] = json!(y + 50.);
+                    add(v, cx, node);
                 }))
-                .child(action("graph-del", "削除", p, cx, move |v, _, cx| {
-                    let mut ids = std::mem::take(&mut v.mesh_ui.graphs.others);
-                    ids.insert(id);
-                    let keep = |n: &Value| !n.as_u64().is_some_and(|x| ids.contains(&x));
-                    edit(v, cx, |g| {
-                        g["Nodes"]
-                            .as_array_mut()
-                            .unwrap()
-                            .retain(|n| keep(&n["Id"]));
-                        g["Links"]
-                            .as_array_mut()
-                            .unwrap()
-                            .retain(|l| keep(&l["FromNodeId"]) && keep(&l["ToNodeId"]));
-                        Ok(())
-                    });
-                    v.mesh_ui.graphs.selected = None;
-                    v.mesh_ui.graphs.from = None;
+                .child(action("graph-del", "削除", p, cx, |v, _, cx| {
+                    key(v, "delete", false, cx);
                 })),
         );
+        if geo {
+            panel = panel.child(options(n, id, p, cx));
+        }
         for side in [2usize, 1] {
             for (i, s) in def[side].as_array().into_iter().flatten().enumerate() {
                 let k = s[1].as_str().unwrap().to_owned();
@@ -436,7 +503,7 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
                         cx,
                         move |v, _, cx| {
                             if let Some((a, out)) = v.mesh_ui.graphs.from.take() {
-                                edit(v, cx, |g| link(g, a, &out, id, &key))
+                                edit(v, cx, |g| link(g, geo, a, &out, id, &key))
                             } else {
                                 edit(v, cx, |g| {
                                     g["Links"]
@@ -466,27 +533,72 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
                         Some("C") => "ColorParams",
                         Some("I") => "IntParams",
                         Some("B") => "BoolParams",
+                        Some("T") => "StringParams",
                         _ => "",
                     };
                     if !kind.is_empty() {
-                        let t = &n[kind][&k];
+                        let t = n[kind].get(&k).unwrap_or(&s[3]);
+                        if let Some(base) = t.as_f64().filter(|v| (*v as f32).is_finite())
+                            && matches!(kind, "IntParams" | "FloatParams")
+                        {
+                            let key = k.clone();
+                            row = row.child(
+                                div()
+                                    .cursor_col_resize()
+                                    .px(px(5.))
+                                    .bg(p.surface)
+                                    .hover(|d| d.bg(p.hover))
+                                    .child("↔")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                                            v.mesh_ui.graphs.scrub = Some(Scrub {
+                                                id,
+                                                key: key.clone(),
+                                                kind,
+                                                origin: e.position.x,
+                                                base,
+                                                value: base,
+                                            });
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
+                                    ),
+                            );
+                        }
                         row = row.child(field(
                             v,
                             ("socket", i),
-                            if t.is_null() {
+                            if let Some(scrub) =
+                                state.scrub.as_ref().filter(|d| d.id == id && d.key == k)
+                            {
+                                (scrub.value as f32).to_string()
+                            } else if t.is_null() {
                                 String::new()
+                            } else if let Some(text) = t.as_str() {
+                                text.to_owned()
                             } else {
                                 t.to_string()
                             },
                             p,
                             cx,
                             move |v, t, cx| {
-                                let val: Value = serde_json::from_str(t)
-                                    .map_err(|_| "数値、true/false または配列を入力してください")?;
+                                let val: Value = if kind == "StringParams" {
+                                    json!(t)
+                                } else {
+                                    serde_json::from_str(t).map_err(
+                                        |_| "数値、true/false または配列を入力してください",
+                                    )?
+                                };
                                 let ok = match kind {
                                     "BoolParams" => val.is_boolean(),
-                                    "IntParams" => val.is_i64(),
-                                    "FloatParams" => val.is_number(),
+                                    "StringParams" => node_design::valid_path(t),
+                                    "IntParams" => {
+                                        val.as_i64().is_some_and(|x| i32::try_from(x).is_ok())
+                                    }
+                                    "FloatParams" => {
+                                        val.as_f64().is_some_and(|x| (x as f32).is_finite())
+                                    }
                                     _ => val.as_array().is_some_and(|a| {
                                         (3..=4).contains(&a.len()) && a.iter().all(Value::is_number)
                                     }),
@@ -511,6 +623,9 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
             }
         }
     }
+    if state.scrub.is_some() {
+        panel = panel.child(scrub_capture(cx));
+    }
     panel = panel.child("ノード追加");
     for (k, d) in defs.as_object().unwrap() {
         let name = d[0].as_str().unwrap();
@@ -528,189 +643,195 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
     }
     panel
 }
-pub(super) fn canvas(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) -> gpui::Div {
-    let geo = v.mesh_ui.tab == Tab::Geometry;
-    let root = div().absolute().inset_0().overflow_hidden().occlude();
-    let Ok(g) = graph(model_data(c).unwrap(), geo) else {
-        return root;
+pub(super) fn fit(v: &mut Gallery, cx: &mut Context<Gallery>) {
+    let Some((_, clip)) = crate::selected_clip_in_project(v) else {
+        return;
     };
-    let state = &v.mesh_ui.graphs;
-    let mut board = div()
-        .absolute()
-        .bottom_0()
-        .left_0()
-        .right_0()
-        .h(gpui::relative(0.56))
-        .overflow_hidden()
-        .bg(p.surface)
-        .border_t_1()
-        .border_color(p.border)
-        .occlude();
-    let zoom = state.zoom.unwrap_or(1.);
-    let mut points = std::collections::HashMap::new();
-    let mut boxes = div().absolute().inset_0();
-    for (i, n) in g["Nodes"].as_array().unwrap().iter().enumerate() {
-        let Some(id) = n["Id"].as_u64() else { continue };
-        let [x, y] = state
-            .drag
-            .filter(|d| d.0 == id)
-            .map_or_else(|| pos(n, i), |d| d.2);
-        let local = [x, y];
-        let (x, y) = (x * zoom + state.pan[0], y * zoom + state.pan[1]);
-        points.insert(id, [x, y]);
-        let def = &schema(geo)[n["Type"].to_string()];
-        boxes = boxes.child(
-            div()
-                .id(("graph-box", i))
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(170. * zoom))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .flex()
-                .flex_col()
-                .p(px(5. * zoom))
-                .rounded(px(4.))
-                .bg(
-                    if state.selected == Some(id) || state.others.contains(&id) {
-                        p.hover
-                    } else {
-                        p.surface
-                    },
-                )
-                .border_1()
-                .border_color(if state.selected == Some(id) {
-                    p.foreground
-                } else {
-                    p.border
-                })
-                .text_size(px(11. * zoom))
-                .line_height(px(15. * zoom))
-                .cursor_pointer()
-                .child(format!("#{id} {}", def[0].as_str().unwrap_or("?")))
-                .child(div().text_color(p.muted).child(format!(
-                    "入力 {}   ›   出力 {}",
-                    def[1].as_array().map_or(0, Vec::len),
-                    def[2].as_array().map_or(0, Vec::len)
-                )))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |v, e: &MouseDownEvent, _, cx| {
-                        let state = &mut v.mesh_ui.graphs;
-                        if e.modifiers.shift {
-                            if state.selected == Some(id) {
-                                state.selected = state.others.iter().next().copied();
-                                if let Some(next) = state.selected {
-                                    state.others.remove(&next);
-                                }
-                            } else if !state.others.remove(&id) {
-                                if let Some(old) = state.selected.replace(id) {
-                                    state.others.insert(old);
-                                }
-                            }
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        state.others.clear();
-                        state.selected = Some(id);
-                        state.moved = false;
-                        state.drag = Some((id, e.position, local));
-                        cx.stop_propagation();
-                        cx.notify()
-                    }),
-                ),
-        );
+    let Ok(g) = current(v, clip) else { return };
+    let nodes = g["Nodes"].as_array().unwrap();
+    if nodes.is_empty() {
+        return;
     }
-    let edges: Vec<_> = g["Links"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|l| {
-            Some((
-                *points.get(&l["FromNodeId"].as_u64()?)?,
-                *points.get(&l["ToNodeId"].as_u64()?)?,
-            ))
-        })
-        .collect();
-    board = board
-        .child(
-            gpui::canvas(
-                |_, _, _| (),
-                move |b, _, w, _| {
-                    let mut path = gpui::PathBuilder::stroke(px(2.));
-                    for (a, z) in &edges {
-                        path.move_to(
-                            b.origin + point(px(a[0] + 170. * zoom), px(a[1] + 20. * zoom)),
-                        );
-                        path.line_to(b.origin + point(px(z[0]), px(z[1] + 20. * zoom)));
-                    }
-                    if let Ok(path) = path.build() {
-                        w.paint_path(path, p.muted)
-                    }
-                },
-            )
-            .absolute()
-            .inset_0(),
-        )
-        .child(boxes);
-    if let Some((id, k)) = &state.from {
-        board = board.child(
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .bg(p.hover)
-                .child(format!("#{id} {k} → 接続先を選択")),
-        )
+    let mut lo = [f32::INFINITY; 2];
+    let mut hi = [f32::NEG_INFINITY; 2];
+    for (i, n) in nodes.iter().enumerate() {
+        let xy = pos(n, i);
+        let size = board::size(&schema(geometry(v))[n["Type"].to_string()]);
+        for a in 0..2 {
+            lo[a] = lo[a].min(xy[a]);
+            hi[a] = hi[a].max(xy[a] + size[a]);
+        }
     }
-    root.child(
-        board.on_scroll_wheel(cx.listener(|v, e: &gpui::ScrollWheelEvent, _, cx| {
-            let d = e.delta.pixel_delta(px(24.));
-            let s = &mut v.mesh_ui.graphs;
-            s.pan[0] += if e.modifiers.shift {
-                f32::from(d.y)
-            } else {
-                f32::from(d.x)
+    let (w, h) = v.preview_size();
+    let zoom = ((w * Workspace::BOARD_WIDTH - 24.) / (hi[0] - lo[0]))
+        .min((h - 64.) / (hi[1] - lo[1]))
+        .clamp(0.05, 1.);
+    v.mesh_ui.graphs.zoom = Some(zoom);
+    v.mesh_ui.graphs.pan = lo.map(|x| 12. - x * zoom);
+    cx.notify()
+}
+
+pub(super) fn key(v: &mut Gallery, k: &str, ctrl: bool, cx: &mut Context<Gallery>) -> bool {
+    let Some((_, clip)) = crate::selected_clip_in_project(v) else {
+        return false;
+    };
+    if clip.preview_locked {
+        return false;
+    }
+    let Ok(g) = current(v, clip) else {
+        return false;
+    };
+    let geo = geometry(v);
+    let state = &mut v.mesh_ui.graphs;
+    match (ctrl, k) {
+        (true, "a") => {
+            let mut ids = g["Nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|n| n["Id"].as_u64());
+            state.selected = ids.next();
+            state.others = ids.collect();
+        }
+        (true, "c") if state.selected.is_some() => {
+            state.clipboard = Some((geo, copy_group(&g, state)));
+        }
+        (true, "v")
+            if state
+                .clipboard
+                .as_ref()
+                .is_some_and(|(kind, _)| *kind == geo) =>
+        {
+            let (_, group) = state.clipboard.take().unwrap();
+            insert_group(v, &group, cx);
+            v.mesh_ui.graphs.clipboard = Some((geo, group));
+        }
+        (false, "delete" | "backspace") => {
+            let Some(id) = state.selected.take() else {
+                return true;
             };
-            if !e.modifiers.shift {
-                s.pan[1] += f32::from(d.y)
-            }
-            cx.stop_propagation();
-            cx.notify()
-        })),
-    )
-    .on_mouse_move(cx.listener(move |v, e: &MouseMoveEvent, _, cx| {
-        if e.pressed_button != Some(MouseButton::Left) {
-            v.mesh_ui.graphs.drag = None;
-            return;
+            let mut ids = std::mem::take(&mut state.others);
+            ids.insert(id);
+            state.from = None;
+            let keep = |n: &Value| !n.as_u64().is_some_and(|x| ids.contains(&x));
+            edit(v, cx, |g| {
+                g["Nodes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|n| keep(&n["Id"]));
+                g["Links"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|l| keep(&l["FromNodeId"]) && keep(&l["ToNodeId"]));
+                Ok(())
+            });
         }
-        if let Some((_, last, pos)) = &mut v.mesh_ui.graphs.drag {
-            let d = e.position - *last;
-            *last = e.position;
-            pos[0] += f32::from(d.x) / zoom;
-            pos[1] += f32::from(d.y) / zoom;
-            v.mesh_ui.graphs.moved |= d != Point::default();
-            cx.notify()
+        (false, "escape") if state.scrub.is_some() => state.scrub = None,
+        (false, "escape")
+            if state.from.is_some() || state.selected.is_some() || state.board.active() =>
+        {
+            state.selected = None;
+            state.others.clear();
+            state.from = None;
+            state.board = Default::default();
         }
-    }))
-    .on_mouse_up(
-        MouseButton::Left,
-        cx.listener(|v, _, _, cx| {
-            if let Some((id, _, [x, y])) = v.mesh_ui.graphs.drag.take()
-                && v.mesh_ui.graphs.moved
+        (false, "f") => fit(v, cx),
+        _ => return false,
+    }
+    cx.notify();
+    true
+}
+fn insert_group(v: &mut Gallery, group: &Value, cx: &mut Context<Gallery>) {
+    let mut ids = vec![];
+    edit(v, cx, |g| {
+        ids = paste(g, group)?;
+        Ok(())
+    });
+    let state = &mut v.mesh_ui.graphs;
+    state.selected = ids.pop();
+    state.others = ids.into_iter().collect();
+    fit(v, cx)
+}
+fn options(n: &Value, id: u64, p: Palette, cx: &Context<Gallery>) -> gpui::Div {
+    let mut row = div().flex().flex_wrap().gap(px(3.));
+    let (key, choices): (&str, &[&str]) = match n["Type"].as_u64() {
+        Some(700) => ("Shape", &["Ellipse", "Polygon", "Star"]),
+        Some(600) => (
+            "Op",
+            &[
+                "Add",
+                "Subtract",
+                "Multiply",
+                "Divide",
+                "Power",
+                "Sine",
+                "Cosine",
+                "Abs",
+                "Min",
+                "Max",
+                "Modulo",
+                "Floor",
+                "Round",
+                "Sqrt",
+                "PingPong",
+                "SmoothMin",
+            ],
+        ),
+        Some(605) => ("Op", &["Greater", "Less", "Equal", "NotEqual"]),
+        Some(609) => ("Op", &["And", "Or", "Not"]),
+        Some(610) => ("DataType", &["Geometry", "Float", "Vector"]),
+        Some(310) => ("DeformMode", &["Twist", "Bend", "Taper", "Stretch"]),
+        Some(311) => ("BoolOp", &["Difference", "Union", "Intersect"]),
+        Some(707) => {
+            for (i, (name, points)) in [
+                ("直線", [0., 0., 1., 1.]),
+                ("加速", [0.42, 0., 1., 1.]),
+                ("減速", [0., 0., 0.58, 1.]),
+                ("緩急", [0.42, 0., 0.58, 1.]),
+                ("反動", [0.34, 1.56, 0.64, 1.]),
+            ]
+            .into_iter()
+            .enumerate()
             {
+                row = row.child(action(("node-ease", i), name, p, cx, move |v, _, cx| {
+                    edit(v, cx, |g| {
+                        let n = selected(g, id)?;
+                        if !n["FloatParams"].is_null() && !n["FloatParams"].is_object() {
+                            return Err("数値設定が不正です");
+                        }
+                        for (k, x) in ["X1", "Y1", "X2", "Y2"].into_iter().zip(points) {
+                            n["FloatParams"][k] = json!(x)
+                        }
+                        Ok(())
+                    })
+                }));
+            }
+            return row;
+        }
+        _ => return row,
+    };
+    for (i, &choice) in choices.iter().enumerate() {
+        row = row.child(action_button(
+            ("node-option", i),
+            choice,
+            choice,
+            p,
+            true,
+            n["StringParams"][key].as_str().unwrap_or(choices[0]) == choice,
+            cx,
+            move |v, _, cx| {
                 edit(v, cx, |g| {
                     let n = selected(g, id)?;
-                    n["X"] = json!(x);
-                    n["Y"] = json!(y);
+                    if !n["StringParams"].is_null() && !n["StringParams"].is_object() {
+                        return Err("設定形式が不正です");
+                    }
+                    n["StringParams"][key] = json!(choice);
                     Ok(())
-                });
-                cx.notify()
-            }
-        }),
-    )
+                })
+            },
+        ));
+    }
+    row
 }
 #[cfg(test)]
 mod tests {
@@ -737,8 +858,12 @@ mod tests {
     fn graph_links_reject_cycles_preserve_other_modifiers() {
         let mut s = json!({"ModifierStackData":"IMOD1:{\"Items\":[{\"Type\":10}]}"});
         let mut g = graph(&s, true).unwrap();
-        link(&mut g, 1, "Mesh", 2, "Geometry").unwrap();
-        assert!(link(&mut g, 2, "Geometry", 1, "Mesh").is_err());
+        g["Nodes"] = json!([{"Id":1,"Type":704},{"Id":2,"Type":704}]);
+        link(&mut g, true, 1, "Geometry", 2, "Geometry").unwrap();
+        assert!(link(&mut g, true, 2, "Geometry", 1, "Geometry").is_err());
+        assert!(link(&mut g, true, 1, "Geometry", 2, "Scale").is_err());
+        assert!(link(&mut g, true, 3, "Geometry", 2, "Geometry").is_err());
+        assert_eq!(g["Links"].as_array().unwrap().len(), 1);
         store(&mut s, true, g.clone()).unwrap();
         assert_eq!(graph(&s, true).unwrap(), g);
         assert_eq!(properties::stack(&s).unwrap()["Items"][0]["Type"], 10);

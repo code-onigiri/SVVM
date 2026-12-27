@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::fmt::Write;
+use std::rc::Rc;
 mod rig;
 #[derive(Default)]
 pub(super) struct State {
@@ -11,6 +13,7 @@ pub(super) struct State {
     angle: f32,
     material: usize,
     rig: rig::State,
+    cache: RefCell<Option<(u64, String, Rc<Value>)>>,
 }
 fn data(c: &Clip) -> Option<Value> {
     let d = crate::gpu_preview::editable_mesh(c).ok()?;
@@ -32,6 +35,20 @@ fn data(c: &Clip) -> Option<Value> {
     }
     Some(d)
 }
+fn cached_data(c: &Clip, state: &State) -> Option<Rc<Value>> {
+    let shape = model_data(c)?;
+    let Some(key) = shape["EmbeddedMeshData"].as_str().filter(|s| !s.is_empty()) else {
+        return data(c).map(Rc::new);
+    };
+    if let Some((id, old_key, value)) = state.cache.borrow().as_ref() {
+        if *id == c.id && *old_key == key {
+            return Some(value.clone());
+        }
+    }
+    let value = Rc::new(data(c)?);
+    *state.cache.borrow_mut() = Some((c.id, key.to_owned(), value.clone()));
+    Some(value)
+}
 fn face(d: &Value, i: usize) -> Vec<usize> {
     d["f"][i]
         .as_array()
@@ -48,6 +65,19 @@ fn selected_faces(d: &Value, s: &[usize]) -> Vec<usize> {
 }
 fn xyz(d: &Value, i: usize) -> [f32; 3] {
     std::array::from_fn(|j| d["p"][i * 3 + j].as_f64().unwrap_or_default() as f32)
+}
+fn set_axis(d: &mut Value, ids: &[usize], axis: usize, value: f32, base: f32) {
+    let count = d["p"].as_array().map_or(0, |p| p.len() / 3);
+    for &i in ids {
+        if i < count {
+            let coordinate = if i == ids[0] {
+                value
+            } else {
+                xyz(d, i)[axis] + (value - base)
+            };
+            d["p"][i * 3 + axis] = json!(coordinate);
+        }
+    }
 }
 fn point_add(d: &mut Value, p: [f32; 3]) -> usize {
     let a = d["p"].as_array_mut().unwrap();
@@ -83,10 +113,22 @@ fn modify(
     if s.is_empty() && op != "add" {
         return Err("頂点・辺・面を選択してください");
     }
+    s.sort_unstable();
+    s.dedup();
+    let vertex_count = d["p"].as_array().unwrap().len() / 3;
+    let face_count = d["f"].as_array().unwrap().len();
     let faces = selected_faces(d, s);
     match op {
-        "add" => *s = vec![point_add(d, [0., 0., 0.])],
-        "f" if s.len() >= 3 => d["f"].as_array_mut().unwrap().push(json!(s)),
+        "add" if vertex_count < 50_000 => *s = vec![point_add(d, [0., 0., 0.])],
+        "add" => return Err("頂点数の上限です"),
+        "f" if s.len() >= 3 && face_count < 50_000 => d["f"].as_array_mut().unwrap().push(json!(s)),
+        "f" if face_count >= 50_000 => return Err("面数の上限です"),
+        "f" => return Err("面には3つ以上の異なる頂点が必要です"),
+        "e" if vertex_count.saturating_add(s.len()) > 50_000
+            || face_count.saturating_add(s.len() + usize::from(s.len() >= 3)) > 50_000 =>
+        {
+            return Err("押出後のメッシュが上限を超えます");
+        }
         "e" => {
             let mut new = vec![];
             for &i in s.iter() {
@@ -270,7 +312,9 @@ pub(super) fn key(v: &mut Gallery, key: &str, shift: bool, cx: &mut Context<Gall
         cx.notify();
         return true;
     }
-    let Some(mut d) = data(c) else { return true };
+    let Some(d) = cached_data(c, &v.mesh_ui.mesh) else {
+        return true;
+    };
     let state = &mut v.mesh_ui.mesh;
     if state.owner != Some(id) {
         state.owner = Some(id);
@@ -295,6 +339,7 @@ pub(super) fn key(v: &mut Gallery, key: &str, shift: bool, cx: &mut Context<Gall
         cx.notify();
         return true;
     }
+    let mut d = Rc::unwrap_or_clone(d);
     match modify(
         &mut d,
         &mut s,
@@ -358,10 +403,10 @@ fn selection(state: &State, id: u64) -> &[usize] {
 }
 pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &mut Context<Gallery>) -> gpui::Div {
     let mut root = div().flex().flex_col().gap(px(4.));
-    let Some(d) = data(c) else {
+    let state = &v.mesh_ui.mesh;
+    let Some(d) = cached_data(c, state) else {
         return root.child("プレビューに表示中のメッシュを選択してください（5万面まで）");
     };
-    let state = &v.mesh_ui.mesh;
     let id = c.id;
     let s = selection(state, id);
     root = root
@@ -459,11 +504,11 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &mut Context<Gallery>
                     let mut d = crate::selected_clip_in_project(v)
                         .and_then(|(_, c)| data(c))
                         .ok_or("メッシュがありません")?;
-                    for &i in selection(&v.mesh_ui.mesh, id) {
-                        if i < d["p"].as_array().unwrap().len() / 3 {
-                            d["p"][i * 3 + axis] = json!(xyz(&d, i)[axis] + value - base)
-                        }
+                    if !value.is_finite() {
+                        return Err("有限の数値を指定してください");
                     }
+                    let selected = selection(&v.mesh_ui.mesh, id).to_vec();
+                    set_axis(&mut d, &selected, axis, value, base);
                     save(v, id, &d, cx);
                     Ok(())
                 },
@@ -509,9 +554,11 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &mut Context<Gallery>
 }
 pub(super) fn canvas(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) -> gpui::Div {
     let mut board = div().absolute().inset_0().occlude().bg(p.surface);
-    let Some(d) = data(c) else { return board };
-    let id = c.id;
     let state = &v.mesh_ui.mesh;
+    let Some(d) = cached_data(c, state) else {
+        return board;
+    };
+    let id = c.id;
     let mode = state.mode;
     let (sin, cos) = state.angle.to_radians().sin_cos();
     let points: Vec<_> = (0..d["p"].as_array().unwrap().len() / 3)
@@ -602,7 +649,13 @@ pub(super) fn canvas(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) -
                             state.owner = Some(id)
                         }
                         for &i in &ids {
-                            if !state.selection.contains(&i) {
+                            if e.modifiers.shift {
+                                if let Some(at) = state.selection.iter().position(|&old| old == i) {
+                                    state.selection.remove(at);
+                                } else {
+                                    state.selection.push(i);
+                                }
+                            } else if !state.selection.contains(&i) {
                                 state.selection.push(i)
                             }
                         }
@@ -624,6 +677,33 @@ mod tests {
         assert_eq!(d["f"], json!([[0, 1, 2]]));
         assert_eq!(d["u"], json!([1, 0, 1, 1, 0, 1]));
         assert_eq!(d["fp"], json!([1]));
+    }
+    #[test]
+    fn xyz_edit_sets_the_active_vertex_exactly() {
+        let mut d = json!({"p":[1.0000001,2,3,4,5,6]});
+        set_axis(&mut d, &[0, 1], 0, 0.12345679, 1.0000001);
+        assert_eq!(xyz(&d, 0)[0], 0.12345679);
+        assert!((xyz(&d, 1)[0] - 3.1234567).abs() < 0.000001);
+    }
+    #[test]
+    fn invalid_topology_is_rejected_without_mutation() {
+        let mut d = json!({"p":[0,0,0,1,0,0,0,1,0],"f":[[0,1,2]]});
+        let before = d.clone();
+        assert!(modify(&mut d, &mut vec![0, 0, 1], "f", 0., 0).is_err());
+        assert_eq!(d, before);
+
+        let mut d = json!({"p": vec![0; 150_000], "f":[]});
+        assert_eq!(
+            modify(&mut d, &mut vec![], "add", 0., 0),
+            Err("頂点数の上限です")
+        );
+        assert_eq!(d["p"].as_array().unwrap().len(), 150_000);
+
+        assert_eq!(
+            modify(&mut d, &mut vec![0, 1, 2], "e", 0., 0),
+            Err("押出後のメッシュが上限を超えます")
+        );
+        assert_eq!(d["p"].as_array().unwrap().len(), 150_000);
     }
     #[test]
     fn extrusion_and_obj_indices() {

@@ -8,6 +8,7 @@ pub(super) struct State {
     name: String,
     delta: [f32; 3],
     weight: Option<f32>,
+    ik_pole: [f32; 3],
 }
 fn humanoid(d: &Value) -> Value {
     let mut lo = [f32::INFINITY; 3];
@@ -253,6 +254,7 @@ fn apply(v: &mut Gallery, id: u64, op: usize, cx: &mut Context<Gallery>) {
     let name = state.name.trim().to_owned();
     let index = state.bone;
     let delta = state.delta;
+    let pole = state.ik_pole;
     let weight = state.weight.unwrap_or(100.);
     let selected = selection(&v.mesh_ui.mesh, id).to_vec();
     let count = d["p"].as_array().unwrap().len() / 3;
@@ -271,7 +273,7 @@ fn apply(v: &mut Gallery, id: u64, op: usize, cx: &mut Context<Gallery>) {
             shape["CustomRigData"] = json!("");
             return Ok(());
         }
-        if op >= 4 {
+        if (4..=5).contains(&op) {
             morph(shape, &name, count, &selected, delta, op == 5)?;
             return properties::edit_list(c, "ShapeKeys", None, |a| {
                 if op == 5 {
@@ -294,7 +296,36 @@ fn apply(v: &mut Gallery, id: u64, op: usize, cx: &mut Context<Gallery>) {
             }
             rig = humanoid(&d);
         }
-        if op == 3 {
+        if op == 7 {
+            let (root_name, mid_name, end_name) = {
+                let bones = rig["b"].as_array().ok_or("骨格がありません")?;
+                let tip = bones.get(index).ok_or("終端ボーンを選択してください")?;
+                let mid_name = tip["p"].as_str().ok_or("終端ボーンに親がありません")?;
+                let mid = bones
+                    .iter()
+                    .find(|b| b["n"] == mid_name)
+                    .ok_or("親ボーンがありません")?;
+                let root_name = mid["p"].as_str().ok_or("親ボーンに親がありません")?;
+                if !bones.iter().any(|b| b["n"] == root_name) {
+                    return Err("ルートボーンがありません");
+                }
+                (root_name.to_owned(), mid_name.to_owned(), tip["n"].clone())
+            };
+            let mut iks = rig["ik"].as_array().cloned().unwrap_or_default();
+            iks.retain(|ik| ik["tip"] != end_name);
+            iks.push(
+                json!({"root":root_name,"mid":mid_name,"tip":end_name,"target":delta,"pole":pole}),
+            );
+            rig["ik"] = json!(iks);
+        } else if op == 8 {
+            let tip_name = rig["b"]
+                .as_array()
+                .and_then(|bones| bones.get(index))
+                .map(|b| b["n"].clone());
+            if let Some(iks) = rig["ik"].as_array_mut() {
+                iks.retain(|ik| Some(ik["tip"].clone()) != tip_name);
+            }
+        } else if op == 3 {
             let bones = rig["b"].as_array_mut().ok_or("骨格がありません")?;
             if name.is_empty() || bones.iter().any(|b| b["n"] == name) {
                 return Err("未使用のボーン名を入力してください");
@@ -454,11 +485,36 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) ->
             },
         ));
     }
-    panel.child(row).child(
-        div()
-            .flex()
-            .gap(px(3.))
-            .child(button(4, "選択頂点の差分を保存"))
-            .child(button(5, "キー削除")),
-    )
+    row = row.child("IK 保存時は ΔX・ΔY・ΔZ を目標座標として使用");
+    let mut pole_row = div().flex().gap(px(3.)).flex_wrap();
+    for (i, label) in ["Pole X", "Pole Y", "Pole Z"].into_iter().enumerate() {
+        pole_row = pole_row.child(label).child(field(
+            v,
+            ("rig-pole", i),
+            state.ik_pole[i].to_string(),
+            p,
+            cx,
+            move |v, t, _| {
+                v.mesh_ui.mesh.rig.ik_pole[i] = crate::input_number(t).ok_or("数値が必要です")?;
+                Ok(())
+            },
+        ));
+    }
+    panel
+        .child(row)
+        .child(pole_row)
+        .child(
+            div()
+                .flex()
+                .gap(px(3.))
+                .child(button(7, "選択ボーンをIK終端として保存"))
+                .child(button(8, "選択ボーンのIK解除")),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(3.))
+                .child(button(4, "選択頂点の差分を保存"))
+                .child(button(5, "キー削除")),
+        )
 }

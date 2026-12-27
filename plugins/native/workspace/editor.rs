@@ -945,6 +945,7 @@ fn select_only(view: &mut Gallery, clip: Option<u64>) {
     view.active_layer = None;
     view.extra_layers.clear();
     if view.selected_clip != clip {
+        view.mesh_ui.selection_changed();
         view.plugin_preview = None;
         view.effect_rows = [0; 2];
         view.mesh_point = 0;

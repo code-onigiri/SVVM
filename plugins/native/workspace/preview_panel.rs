@@ -9,6 +9,11 @@ impl Gallery {
     ) -> gpui::Stateful<gpui::Div> {
         let (preview_panel_width, preview_height) = self.preview_size();
         let workspace = preview_position::Workspace::visible(self);
+        let preview_panel_width = if preview_position::Workspace::graph_open(self) {
+            preview_panel_width * (1. - preview_position::Workspace::BOARD_WIDTH)
+        } else {
+            preview_panel_width
+        };
         let preview_height = if workspace { (preview_height - 28.).max(1.) } else { preview_height };
         let (canvas_width, canvas_height, canvas_zoom) = preview_canvas(
             preview_panel_width,

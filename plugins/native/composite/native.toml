@@ -7,4 +7,7 @@ cli = [
     "--matte", "--set-clip-always-on-top", "--set-clip-depth", "--set-clip-clipping",
     "--set-clip-flip-horizontal", "--apply-layer-appearance",
 ]
-mcp = ["svvm_set_transform"]
+mcp = [
+    "svvm_set_transform", "svvm_list_2d_graph_presets", "svvm_get_2d_graph_catalog",
+    "svvm_add_2d_graph", "svvm_add_2d_graph_preset", "svvm_get_2d_graph", "svvm_set_2d_graph",
+]

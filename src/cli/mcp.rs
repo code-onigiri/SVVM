@@ -37,6 +37,7 @@ fn add(list: &mut Vec<Value>, name: &str, description: &str, fields: &[&str]) {
             "audio_track_index" => json!({"type":"integer","minimum":0,"maximum":100000,"default":0,
                 "description":"0 = automatic (first audio stream); 1..audio_stream_count from svvm_media_probe."}),
             "cue_kind" => json!({"type":"string","enum":["voice","expression","cut"]}),
+            "preset" if name == "svvm_add_2d_graph_preset" => json!({"type":"string","enum":["star","orbit","grid","spectrum","path"]}),
             "offset" if name == "svvm_suggest_sfx" => json!({"type":"integer","minimum":0}),
             "limit" if name == "svvm_suggest_sfx" => json!({"type":"integer","minimum":1,"maximum":200}),
             "offset" => json!({"type":"integer","minimum":0,"default":0}),
@@ -85,7 +86,7 @@ fn add(list: &mut Vec<Value>, name: &str, description: &str, fields: &[&str]) {
             "source" if name == "svvm_synthesize_dialogue" => json!({"type":"object","required":["engine"],
                 "properties":{"engine":{"type":"string","enum":voice::Engine::ALL},"model":{"type":"string"},"voice":{"type":"string"}},
                 "additionalProperties":false}),
-            "settings" | "style" | "parameters" | "tuning" | "effect" => json!({"type":"object"}),
+            "settings" | "style" | "parameters" | "tuning" | "effect" | "graph" => json!({"type":"object"}),
             "interval" | "attenuation" | "blink_interval" | "blink_duration" => json!({"type":"number"}),
             "x" | "y" | "z" | "scale" | "opacity" | "rotation" | "volume" | "pan" | "speed" | "seconds"
             | "threshold" | "value" | "fade_in" | "fade_out" => json!({"type":"number"}),

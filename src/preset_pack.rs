@@ -79,7 +79,8 @@ fn templates(dir: &Path) -> Result<Vec<PathBuf>, String> {
 
 pub(crate) fn validate_plugin(dir: &Path) -> Result<(), String> {
     let styles = read(&dir.join("presets.json"))?;
-    if templates(dir)?.is_empty() && styles.is_empty() { return Err("空のプリセットパックです".into()); }
+    let nodes=crate::preview_position::validate_node_pack(dir)?;
+    if templates(dir)?.is_empty() && styles.is_empty() && !nodes { return Err("空のプリセットパックです".into()); }
     Ok(())
 }
 

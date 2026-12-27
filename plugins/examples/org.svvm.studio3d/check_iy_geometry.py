@@ -38,6 +38,11 @@ def _graph(nodes, links):
 
 
 def _check_parse(geo_mod, models_mod):
+    assert geo_mod._iyg_dim({"FloatParams": {"Width": 250.0}, "IntParams": {}, "BoolParams": {},
+                             "VectorParams": {}, "StringParams": {}}, "Width") == 2.5
+    assert geo_mod._iyg_dim({"FloatParams": {"Width": 250.0, "UnitScale": 50.0},
+                             "IntParams": {}, "BoolParams": {}, "VectorParams": {}, "StringParams": {}},
+                            "Width") == 5.0
     nodes = [
         _gn(1, 200, vecs={"Size": [2.0, 4.0, 6.0]}, ints={"VerticesX": 2}),
         _gn(2, 300, vecs={"Translation": [1.0, 2.0, 3.0]}),
@@ -170,11 +175,17 @@ def _coverage_graph():
         313, 314, 315, 316, 317, 318, 319, 320, 321, 322, 323, 324,
         400, 401, 402, 500, 501, 502, 503,
         600, 601, 602, 603, 604, 605, 606, 607, 608, 609, 610,
+        700, 701, 702, 703, 704, 705, 706, 707,
     ]
     nodes = []
     for index, node_type in enumerate(types, start=1):
         nodes.append(_gn(index, node_type))
     nodes.append(_gn(1000, 303, strs={"Mode": "Simple"}))
+    nodes.extend([
+        _gn(1001, 700, floats={"Width": 100, "Height": 100}, ints={"Sides": 5},
+            strs={"Shape": "Star"}),
+        _gn(1002, 701, floats={"Width": 100, "Height": 100, "Corner": 10}),
+    ])
     # Keep a valid passthrough output while the rest exercise construction.
     output_id = next(i for i, n in enumerate(nodes, start=1) if n["Type"] == 1)
     input_id = next(i for i, n in enumerate(nodes, start=1) if n["Type"] == 0)
@@ -298,11 +309,127 @@ def _check_blender(bpy, geo_mod, models_mod):
         "ShaderNodeMath", "ShaderNodeMapRange", "ShaderNodeVectorMath",
         "ShaderNodeCombineXYZ", "ShaderNodeSeparateXYZ", "FunctionNodeCompare",
         "ShaderNodeValToRGB", "ShaderNodeMix", "FunctionNodeAlignEulerToVector",
+        "GeometryNodeCurveStar", "GeometryNodeCurvePrimitiveQuadrilateral",
+        "GeometryNodeFillCurve", "GeometryNodeCurveToPoints", "GeometryNodeFilletCurve",
         "FunctionNodeBooleanMath", "GeometryNodeSwitch",
     }
     missing = sorted(required - present)
     assert not missing, missing
     assert len(mod7.node_group.nodes) >= 70
+
+    # Planar primitives, transforms and replicators produce visible meshes.
+    planar = _new_object(bpy, [(0, 0, 0)], [])
+    geo_mod.iy_geometry(planar, _graph([
+        _gn(1, "ellipse", floats={"Width": 200, "Height": 100, "UnitScale": 100}),
+        _gn(2, 1),
+    ], [_link(1, "Geometry", 2, "Geometry")]))
+    ellipse = _eval_mesh(bpy, planar)
+    assert ellipse["verts"] >= 8 and ellipse["polys"] > 0
+    lo, hi = _bounds(ellipse["coords"])
+    assert abs(lo[0] + 1) < 1e-4 and abs(hi[0] - 1) < 1e-4
+    assert abs(lo[1] + 0.5) < 1e-4 and abs(hi[1] - 0.5) < 1e-4
+    polygon = _new_object(bpy, [(0, 0, 0)], [])
+    geo_mod.iy_geometry(polygon, _graph([
+        _gn(1, 700, floats={"Width": 200, "Height": 100, "UnitScale": 100},
+            ints={"Sides": 4}, strs={"Shape": "Polygon"}),
+        _gn(2, 1),
+    ], [_link(1, "Geometry", 2, "Geometry")]))
+    polygon_mesh = _eval_mesh(bpy, polygon)
+    assert polygon_mesh["verts"] == 4 and polygon_mesh["polys"] == 2
+
+    star = _new_object(bpy, [(0, 0, 0)], [])
+    geo_mod.iy_geometry(star, _graph([
+        _gn(1, 700, floats={"Width": 200, "Height": 200, "Inner": 0.5, "UnitScale": 100},
+            ints={"Sides": 5}, strs={"Shape": "Star"}),
+        _gn(2, 1),
+    ], [_link(1, "Geometry", 2, "Geometry")]))
+    star_mesh = _eval_mesh(bpy, star)
+    assert star_mesh["verts"] == 10 and star_mesh["polys"] > 0
+
+    rectangle = _new_object(bpy, [(0, 0, 0)], [])
+    geo_mod.iy_geometry(rectangle, _graph([
+        _gn(1, 701, floats={"Width": 200, "Height": 100, "UnitScale": 100, "Corner": 10}),
+        _gn(2, 1),
+    ], [_link(1, "Geometry", 2, "Geometry")]))
+    rect = _eval_mesh(bpy, rectangle)
+    assert rect["verts"] > 4 and rect["polys"] > 0
+
+    radial = _new_object(bpy, [(0, 0, 0)], [])
+    geo_mod.iy_geometry(radial, _graph([
+        _gn(1, 200, vecs={"Size": [0.1, 0.1, 0.1]}),
+        _gn(2, 702, ints={"Count": 4}, floats={"Radius": 100, "Angle": 45, "Spin": 30,
+                                                "Scale": 2, "UnitScale": 100}),
+        _gn(3, 323), _gn(4, 1),
+    ], [_link(1, "Mesh", 2, "Geometry"), _link(2, "Geometry", 3, "Geometry"),
+        _link(3, "Geometry", 4, "Geometry")]))
+    radial_mesh = _eval_mesh(bpy, radial)
+    assert radial_mesh["verts"] == 32 and radial_mesh["polys"] == 24
+    linked_controls = _new_object(bpy, [(0, 0, 0)], [])
+    geo_mod.iy_geometry(linked_controls, _graph([
+        _gn(1, 200, vecs={"Size": [0.2, 0.1, 0.1]}),
+        _gn(2, 704),
+        _gn(3, 106, floats={"Value": 90}),
+        _gn(4, 106, floats={"Value": 2}),
+        _gn(5, 1),
+    ], [_link(1, "Mesh", 2, "Geometry"), _link(3, "Value", 2, "Angle"),
+        _link(4, "Value", 2, "Scale"), _link(2, "Geometry", 5, "Geometry")]))
+    linked_data = _eval_mesh(bpy, linked_controls)
+    linked_lo, linked_hi = _bounds(linked_data["coords"])
+    assert abs(linked_hi[0] - linked_lo[0] - 0.2) < 1e-5
+    assert abs(linked_hi[1] - linked_lo[1] - 0.4) < 1e-5
+
+
+    grid = _new_object(bpy, [(0, 0, 0)], [])
+    geo_mod.iy_geometry(grid, _graph([
+        _gn(1, 200, vecs={"Size": [0.1, 0.1, 0.1]}),
+        _gn(2, 703, ints={"Columns": 3, "Rows": 2}, floats={"StepX": 100, "StepY": 100,
+                                                               "UnitScale": 100, "Scale": 2}),
+        _gn(3, 323), _gn(4, 1),
+    ], [_link(1, "Mesh", 2, "Geometry"), _link(2, "Geometry", 3, "Geometry"),
+        _link(3, "Geometry", 4, "Geometry")]))
+    grid_mesh = _eval_mesh(bpy, grid)
+    assert grid_mesh["verts"] == 48 and grid_mesh["polys"] == 36
+    # 2D transform's scalar controls remain linkable and scene-progress easing is live.
+    dynamic = _new_object(bpy, [(0, 0, 0)], [])
+    geo_mod.iy_geometry(dynamic, _graph([
+        _gn(1, 200, vecs={"Size": [0.2, 0.2, 0.1]}),
+        _gn(2, 704, floats={"X": 100, "Scale": 1, "UnitScale": 100}),
+        _gn(3, 707),
+        _gn(4, 323), _gn(5, 1),
+    ], [_link(1, "Mesh", 2, "Geometry"), _link(3, "Value", 2, "Scale"),
+        _link(2, "Geometry", 4, "Geometry"), _link(4, "Geometry", 5, "Geometry")]))
+    scene.frame_set(10)
+    eased_mid = _eval_mesh(bpy, dynamic)
+    scene.frame_set(20)
+    eased_end = _eval_mesh(bpy, dynamic)
+    mid_width = max(c[0] for c in eased_mid["coords"]) - min(c[0] for c in eased_mid["coords"])
+    end_width = max(c[0] for c in eased_end["coords"]) - min(c[0] for c in eased_end["coords"])
+    assert 0.08 < mid_width < 0.12 and 0.19 < end_width < 0.21, (mid_width, end_width)
+
+    wave_2d = _new_object(bpy, [(0, 0, 0)], [])
+    geo_mod.iy_geometry(wave_2d, _graph([
+        _gn(1, 206, floats={"SizeX": 1, "SizeY": 1}, ints={"VerticesX": 2, "VerticesY": 2}),
+        _gn(2, 706, floats={"Period": 1, "Delay": 0.25, "Amplitude": 0.2, "Offset": 0.1}),
+        _gn(3, 603, floats={"X": 0, "Y": 0}),
+        _gn(4, 302), _gn(5, 1),
+    ], [_link(2, "Value", 3, "Z"), _link(1, "Mesh", 4, "Geometry"),
+        _link(3, "Vector", 4, "Offset"), _link(4, "Geometry", 5, "Geometry")]))
+    scene.frame_set(0)
+    wave_start = _eval_mesh(bpy, wave_2d)
+    scene.frame_set(12)
+    wave_peak = _eval_mesh(bpy, wave_2d)
+    start_z = sum(c[2] for c in wave_start["coords"]) / len(wave_start["coords"])
+    peak_z = sum(c[2] for c in wave_peak["coords"]) / len(wave_peak["coords"])
+    assert abs(start_z + 0.1) < 1e-4 and abs(peak_z - 0.3) < 1e-4, (start_z, peak_z)
+
+    path_obj = _new_object(bpy, [(0, 0, 0)], [])
+    geo_mod.iy_geometry(path_obj, _graph([
+        _gn(1, 705, strs={"Points": "[[0,0],[100,0],[100,100]]"},
+            floats={"Thickness": 10, "UnitScale": 100}),
+        _gn(2, 1),
+    ], [_link(1, "Geometry", 2, "Geometry")]))
+    path_mesh = _eval_mesh(bpy, path_obj)
+    assert path_mesh["verts"] > 0 and path_mesh["polys"] > 0
 
     # NODES modifier spec from iy_models feeds iy_geometry directly.
     stack = "IMOD1:" + json.dumps({"Items": [{"Type": 100, "GeometryNodesJson": _cube_graph()}]})
