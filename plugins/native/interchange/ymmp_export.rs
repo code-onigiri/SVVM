@@ -460,6 +460,7 @@ fn normalize_fit_images(project: &mut Project) -> Result<(), String> {
     let mut sizes = std::collections::HashMap::new();
     for clip in project.tracks.iter_mut().flat_map(|track| &mut track.clips) {
         if !matches!(clip.kind, ClipKind::Image) || clip.native_image_size || clip.shape.is_some() || clip.transition.is_some() || clip.layer_item.is_some()
+            || clip.ymmp_opaque.as_ref().is_some_and(|metadata| metadata.shape.is_some())
             || clip.source.as_deref().is_some_and(crate::svg_shape::is_source) {
             continue;
         }
@@ -486,7 +487,9 @@ fn apply_fit_image_size(
     canvas_width: u32,
     canvas_height: u32,
 ) -> Result<(), String> {
-    if !matches!(clip.kind, ClipKind::Image) || clip.native_image_size || clip.shape.is_some() || clip.transition.is_some() {
+    if !matches!(clip.kind, ClipKind::Image) || clip.native_image_size || clip.shape.is_some() || clip.transition.is_some()
+        || clip.ymmp_opaque.as_ref().is_some_and(|metadata| metadata.shape.is_some())
+    {
         return Ok(());
     }
     let (width, height) = dimensions.filter(|(width, height)| *width > 0 && *height > 0)
@@ -522,6 +525,7 @@ pub fn write(project: &Project, output: &Path) -> Result<(), String> {
     let project = if project.tracks.iter().flat_map(|track| &track.clips)
         .chain(project.additional_scenes.iter().flat_map(|scene| scene.tracks.iter().flat_map(|track| &track.clips)))
         .any(|clip| matches!(clip.kind, ClipKind::Image) && !clip.native_image_size && clip.shape.is_none() && clip.transition.is_none() && clip.layer_item.is_none()
+            && clip.ymmp_opaque.as_ref().is_none_or(|metadata| metadata.shape.is_none())
             && !clip.source.as_deref().is_some_and(crate::svg_shape::is_source))
     {
         normalized = project.clone();
@@ -766,6 +770,24 @@ fn item_with_voice_profile(
     group_id: Option<i32>, voice_profile: Option<&crate::document::VoiceProfile>,
 ) -> Result<Value, String> {
     let label = format!("clip {}", clip.id);
+    let opaque_shape = clip.ymmp_opaque.as_deref().and_then(|metadata| metadata.shape.as_deref());
+    let opaque_effects = clip.ymmp_opaque.as_deref().map_or(&[][..], |metadata| metadata.effects.as_slice());
+    if let Some(opaque) = opaque_shape {
+        if !matches!(clip.kind, ClipKind::Image) || clip.scene_ref.is_some() || clip.shape.is_some()
+            || clip.transition.is_some() || clip.layer_item.is_some() || clip.source.is_some()
+            || clip.source_start_frame != 0 || clip.portrait.is_some()
+        {
+            return Err(format!("{label}: opaque YMMP shape metadata requires a source-less shape clip"));
+        }
+        if !crate::ymmp::iyahon_type_name(&opaque.shape_type2).is_some_and(|name| name.ends_with("ShapePlugin"))
+            || !opaque.shape_parameter.is_object()
+        {
+            return Err(format!("{label}: invalid opaque YMMP shape metadata"));
+        }
+    }
+    if opaque_effects.iter().any(|entry| !crate::ymmp::is_iyahon_effect(&entry.value)) {
+        return Err(format!("{label}: invalid opaque YMMP effect metadata"));
+    }
     if clip.voice.is_some() && !matches!(clip.kind, ClipKind::Audio) {
         return Err(format!("{label}: voice metadata requires an audio clip"));
     }
@@ -790,6 +812,7 @@ fn item_with_voice_profile(
         (ClipKind::Video, Some(_), None, None, None) => ("scene", SCENE_ITEM),
         (ClipKind::Text, None, None, None, None) if clip.timer.is_some() => ("timer", TIMER_ITEM),
         (ClipKind::Text, None, None, None, None) => ("text", TEXT_ITEM),
+        (ClipKind::Image, None, None, None, None) if opaque_shape.is_some() => ("shape", SHAPE_ITEM),
         (ClipKind::Image, None, Some(_), None, None) => ("shape", SHAPE_ITEM),
         (ClipKind::Image, None, None, None, None) if clip.source.as_deref().is_some_and(crate::svg_shape::is_source) => ("svg_shape", SHAPE_ITEM),
         (ClipKind::Image, None, None, None, None) if clip.portrait.as_ref().is_some_and(|portrait| portrait.role == crate::document::PortraitRole::Base) => ("tachie", TACHIE_ITEM),
@@ -1202,11 +1225,14 @@ fn item_with_voice_profile(
             ("BeforeVideoEffects", clip.transition_before_effects.as_slice()),
             ("AfterVideoEffects", clip.transition_after_effects.as_slice()),
         ] {
-            if !effects.is_empty() {
-                value[key] = json!(encode_transition_effects(
-                    effects, &label, output, clip.start_frame, clip.duration_frames, &markers, fps,
-                )?);
+            if effects.is_empty() && !opaque_effects.iter().any(|entry| entry.field == key) {
+                continue;
             }
+            let encoded = encode_transition_effects(
+                effects, &label, output, clip.start_frame, clip.duration_frames, &markers, fps,
+            )?;
+            let merged = crate::ymmp_effects::merge_opaque_effects(encoded, opaque_effects, key);
+            if !merged.is_empty() { value[key] = json!(merged); }
         }
     }
     if matches!(kind, "video" | "audio" | "voice" | "scene") { value["IsLooped"] = json!(clip.playback.looped); }
@@ -1253,12 +1279,14 @@ fn item_with_voice_profile(
     let (audio_effects, video_effects) = crate::ymmp_effects::encode_for_clip(
         &effects, &label, clip.start_frame, clip.duration_frames, &markers, fps,
     )?;
+    let audio_effects = crate::ymmp_effects::merge_opaque_effects(audio_effects, opaque_effects, "AudioEffects");
     if !audio_effects.is_empty() { value["AudioEffects"] = json!(audio_effects); }
+    let video_field = if clip.portrait.as_ref().is_some_and(|portrait|
+        portrait.role == crate::document::PortraitRole::Expression
+    ) { "TachieFaceEffects" } else { "VideoEffects" };
+    let video_effects = crate::ymmp_effects::merge_opaque_effects(video_effects, opaque_effects, video_field);
     if !video_effects.is_empty() {
-        let field = if clip.portrait.as_ref().is_some_and(|portrait|
-            portrait.role == crate::document::PortraitRole::Expression
-        ) { "TachieFaceEffects" } else { "VideoEffects" };
-        value[field] = json!(video_effects);
+        value[video_field] = json!(video_effects);
     }
     if clip.hidden { value["IsHidden"] = json!(true); }
     if clip.preview_locked { value["IsLocked"] = json!(true); }
@@ -1399,7 +1427,13 @@ fn item_with_voice_profile(
         if clip.source_start_frame != 0 {
             return Err(format!("{label}: content offset is invalid for a shape"));
         }
-        if kind == "svg_shape" {
+        if let Some(opaque) = opaque_shape {
+            value["ShapeType2"] = json!(opaque.shape_type2);
+            if let Some(shape_type) = &opaque.shape_type {
+                value["ShapeType"] = shape_type.clone();
+            }
+            value["ShapeParameter"] = opaque.shape_parameter.clone();
+        } else if kind == "svg_shape" {
             let source = clip.source.as_deref().expect("SVG shape mapping requires source");
             write_svg_shape(&mut value, source, output, &label)?;
         } else {
@@ -1456,26 +1490,28 @@ fn item_with_voice_profile(
             }
         }
     }
-    for (name, keys, default) in [
-        ("StrokeThickness", &clip.stroke_keyframes, 4000.),
-        ("Width", &clip.width_keyframes, 100.),
-        ("Height", &clip.height_keyframes, 100.),
-        ("CenterAngle", &clip.center_angle_keyframes, 270.),
-        ("CenterAngleBase", &clip.center_angle_base_keyframes, 0.),
-        ("M", &clip.superformula_m_keyframes, 4.),
-        ("N", &clip.superformula_n_keyframes, 2.5),
-        ("Round", &clip.round_keyframes, 0.),
-        ("Dent", &clip.dent_keyframes, 30.),
-    ] {
-        if let Some(first) = keys.first() {
-            let parameter = &mut value["ShapeParameter"];
-            let target = if parameter.get("AudioSpectrumParameter").is_some() {
-                &mut parameter["AudioSpectrumParameter"]
-            } else { parameter };
-            target[name] = crate::ymmp_animation::encode(
-                keys, first.value, clip.start_frame, clip.duration_frames, &markers, fps, default,
-            ).map_err(|e| format!("{label} {name}: {e}"))?
-                .unwrap_or_else(|| json!({"Values":[{"Value":default}]}));
+    if opaque_shape.is_none() {
+        for (name, keys, default) in [
+            ("StrokeThickness", &clip.stroke_keyframes, 4000.),
+            ("Width", &clip.width_keyframes, 100.),
+            ("Height", &clip.height_keyframes, 100.),
+            ("CenterAngle", &clip.center_angle_keyframes, 270.),
+            ("CenterAngleBase", &clip.center_angle_base_keyframes, 0.),
+            ("M", &clip.superformula_m_keyframes, 4.),
+            ("N", &clip.superformula_n_keyframes, 2.5),
+            ("Round", &clip.round_keyframes, 0.),
+            ("Dent", &clip.dent_keyframes, 30.),
+        ] {
+            if let Some(first) = keys.first() {
+                let parameter = &mut value["ShapeParameter"];
+                let target = if parameter.get("AudioSpectrumParameter").is_some() {
+                    &mut parameter["AudioSpectrumParameter"]
+                } else { parameter };
+                target[name] = crate::ymmp_animation::encode(
+                    keys, first.value, clip.start_frame, clip.duration_frames, &markers, fps, default,
+                ).map_err(|e| format!("{label} {name}: {e}"))?
+                    .unwrap_or_else(|| json!({"Values":[{"Value":default}]}));
+            }
         }
     }
     if clip.supports_line() {

@@ -1167,6 +1167,32 @@ pub enum TimeAnchor {
     Speech { voice_id: u64, policy: CaptionAnchor, offset: u64, duration: u64 },
 }
 
+/// Losslessly preserved native YMMP plugin data. SVVM never renders or executes it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct YmmpOpaque {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Box<YmmpOpaqueShape>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<YmmpOpaqueEffect>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct YmmpOpaqueShape {
+    pub shape_type2: String,
+    pub shape_parameter: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape_type: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct YmmpOpaqueEffect {
+    pub field: String,
+    #[serde(default)]
+    pub normal_before: usize,
+    pub value: serde_json::Value,
+}
+
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Clip {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1325,6 +1351,9 @@ pub struct Clip {
     pub decorations: Vec<TextDecoration>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<ClipEffect>,
+    /// Native YMMP plugin metadata preserved verbatim without rendering or executing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ymmp_opaque: Option<Box<YmmpOpaque>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_effect: Option<crate::plugin::Effect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3588,6 +3617,7 @@ pub fn clip(id: u64, name: impl Into<String>, start_frame: u64, duration_frames:
     decorations: Vec::new(),
     group_id: None,
     effects: Vec::new(),
+    ymmp_opaque: None,
     plugin_effect: None,
     matte: None,
     scale_keyframes: Vec::new(),

@@ -1,4 +1,4 @@
-use crate::document::{Clip, ClipAudio, ClipFade, ClipKind, LayerItem, Project, Shape, ShapeKind, StarRoundTarget, TextDecoration, TextStyle, Track, TrackKind, DEFAULT_TRACK_COLOR};
+use crate::document::{Clip, ClipAudio, ClipFade, ClipKind, LayerItem, Project, Shape, ShapeKind, StarRoundTarget, TextDecoration, TextStyle, Track, TrackKind, YmmpOpaque, YmmpOpaqueShape, DEFAULT_TRACK_COLOR};
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}};
 mod voice_item;
@@ -315,7 +315,12 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
             tolerance: transition_tolerance_keyframes,
         } = decoded_transition.channels;
         let mut channels = ShapeChannels::default();
-        let geometry = if kind == "EffectItem" || kind == "ShapeItem" && !timer_item && svg_source.is_none() {
+        let opaque_shape = if kind == "ShapeItem" && !timer_item && svg_source.is_none() {
+            opaque_iyahon_shape(item, &label)?
+        } else { None };
+        let geometry = if kind == "EffectItem" || kind == "ShapeItem" && !timer_item
+            && svg_source.is_none() && opaque_shape.is_none()
+        {
             Some(parse_shape(item, &label, [width as u32, height as u32], &markers,
                 start, duration, fps as u32, &mut channels)?)
         } else { None };
@@ -439,7 +444,8 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
         let content_offset = content_offset(item, kind, fps as u32, &label, speed_offset)?;
         reject_unmapped_settings(item, kind, &label)?;
 
-        let mut effects = crate::ymmp_effects::decode_for_clip(item, clip_kind, &label, start, duration, fps as u32, &markers)?;
+        let (mut effects, mut opaque_effects) = crate::ymmp_effects::decode_for_clip_with_opaque(
+            item, clip_kind, &label, start, duration, fps as u32, &markers)?;
         let resolve_effects = |effects: &mut [crate::document::ClipEffect]| -> Result<(), String> {
             for effect in effects {
                 if let crate::document::ClipEffect::Standard(data) = effect.base_mut()
@@ -464,11 +470,12 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
                         "$type":"YukkuriMovieMaker.Project.Items.TachieFaceItem, YukkuriMovieMaker",
                         "TachieFaceEffects":face_effects
                     });
-                    let mut effects = crate::ymmp_effects::decode_for_clip(
+                    let (mut effects, face_opaque) = crate::ymmp_effects::decode_for_clip_with_opaque(
                         &wrapper, ClipKind::Image, &format!("{label} TachieFaceEffects"),
                         start, duration, fps as u32, &markers,
                     )?;
                     resolve_effects(&mut effects)?;
+                    opaque_effects.extend(face_opaque);
                     effects
                 } else {
                     Vec::new()
@@ -493,10 +500,13 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
                         return Err(format!("{label}: invalid {key}"));
                     }
                     let wrapped = json!({"VideoEffects":value});
-                    *decoded = crate::ymmp_effects::decode_for_clip(
+                    let (mut decoded_effects, mut transition_opaque) = crate::ymmp_effects::decode_for_clip_with_opaque(
                         &wrapped, clip_kind, &format!("{label} {key}"), start, duration, fps as u32, &markers,
                     )?;
-                    resolve_effects(decoded)?;
+                    resolve_effects(&mut decoded_effects)?;
+                    for entry in &mut transition_opaque { entry.field = key.to_owned(); }
+                    opaque_effects.extend(transition_opaque);
+                    *decoded = decoded_effects;
                 }
             }
         }
@@ -745,6 +755,10 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
         }
         let mut clip = Clip {
             item_color,
+            ymmp_opaque: (!opaque_effects.is_empty() || opaque_shape.is_some()).then(|| Box::new(YmmpOpaque {
+                shape: opaque_shape.map(Box::new),
+                effects: opaque_effects,
+            })),
             plugin_effect: None,
             matte: None,
             timer,
@@ -1577,6 +1591,52 @@ fn plugin_name<'a>(value: &'a Value, namespace: &str) -> Option<&'a str> {
     Some(name)
 }
 
+pub(super) fn iyahon_type_name(raw: &str) -> Option<&str> {
+    let mut fields = raw.split(',').map(str::trim);
+    let full = fields.next()?;
+    if let Some(assembly) = fields.next() {
+        if assembly != "Iyahon_D3D11Renderer_Core"
+            || fields.any(|field| !["Version=", "Culture=", "PublicKeyToken="]
+                .iter().any(|prefix| field.starts_with(prefix)))
+        {
+            return None;
+        }
+    }
+    full.strip_prefix("Iyahon_D3D11Renderer_Core.")
+}
+
+pub(crate) fn is_iyahon_shape_plugin(value: &Value) -> bool {
+    value.as_str().and_then(iyahon_type_name)
+        .is_some_and(|name| name.ends_with("ShapePlugin"))
+}
+
+pub(crate) fn is_iyahon_effect(effect: &Value) -> bool {
+    effect.is_object()
+        && effect.get("$type").and_then(Value::as_str).and_then(iyahon_type_name)
+            .is_some_and(|name| name.ends_with("VideoEffect"))
+}
+
+fn opaque_iyahon_shape(item: &Value, label: &str) -> Result<Option<YmmpOpaqueShape>, String> {
+    let Some(shape_type2) = item.get("ShapeType2").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    if !is_iyahon_shape_plugin(shape_type2) {
+        return Ok(None);
+    }
+    let shape_type2 = shape_type2.as_str()
+        .ok_or_else(|| format!("{label}: invalid ShapeType2"))?.to_owned();
+    let shape_parameter = item.get("ShapeParameter").filter(|value| !value.is_null())
+        .ok_or_else(|| format!("{label}: ShapeParameter is missing or invalid"))?;
+    if !shape_parameter.is_object() {
+        return Err(format!("{label}: ShapeParameter is missing or invalid"));
+    }
+    Ok(Some(YmmpOpaqueShape {
+        shape_type2,
+        shape_parameter: shape_parameter.clone(),
+        shape_type: item.get("ShapeType").filter(|value| !value.is_null()).cloned(),
+    }))
+}
+
 pub(crate) fn solid_brush_parameter(brush: &Value) -> Result<&Value, &'static str> {
     let namespace = "YukkuriMovieMaker.Plugin.Brush.";
     if plugin_name(&brush["Type"], namespace) != Some("SolidColorBrushPlugin") {
@@ -1844,6 +1904,7 @@ fn legacy_shape_plugin(value: &Value) -> Option<&'static str> {
 }
 
 fn timer_parameter(item: &Value, label: &str) -> Result<Option<Value>, String> {
+    if item.get("ShapeType2").is_some_and(is_iyahon_shape_plugin) { return Ok(None); }
     let legacy = item.get("ShapeType").filter(|value| !value.is_null())
         .map(|value| legacy_shape_plugin(value).ok_or_else(|| format!("{label}: unsupported ShapeType {value}"))).transpose()?;
     let current = match item.get("ShapeType2").filter(|value| !value.is_null()) {
@@ -2467,9 +2528,10 @@ fn inspect_effects(item: &Value, fps: u32) -> Result<usize, String> {
         for key in ["BeforeVideoEffects", "AfterVideoEffects"] {
             if let Some(effects) = item.get(key).filter(|value| !value.is_null()) {
                 let wrapped = json!({"VideoEffects":effects});
-                count += crate::ymmp_effects::decode_for_clip(
+                let (decoded, opaque) = crate::ymmp_effects::decode_for_clip_with_opaque(
                     &wrapped, clip_kind, "inspection", start, duration, fps, &markers,
-                )?.len();
+                )?;
+                count += decoded.len() + opaque.len();
             }
         }
         if ["VideoEffects", "AudioEffects"].iter().any(|key| {
@@ -2479,7 +2541,10 @@ fn inspect_effects(item: &Value, fps: u32) -> Result<usize, String> {
         }
         Ok(count)
     } else {
-        Ok(crate::ymmp_effects::decode_for_clip(item, clip_kind, "inspection", start, duration, fps, &markers)?.len())
+        let (decoded, opaque) = crate::ymmp_effects::decode_for_clip_with_opaque(
+            item, clip_kind, "inspection", start, duration, fps, &markers,
+        )?;
+        Ok(decoded.len() + opaque.len())
     }
 }
 
@@ -5201,7 +5266,14 @@ fn inspect_value(root: &Value) -> Result<Value, String> {
                     let markers = crate::ymmp_animation::parse_markers(item.get("KeyFrames"), duration)?;
                     let canvas = [("Width", 1920), ("Height", 1080)].map(|(key, default)|
                         timeline["VideoInfo"][key].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(default));
-                    parse_shape(item, &label, canvas, &markers, start, duration, fps, &mut ShapeChannels::default())
+                    if type_name(item) == Some("ShapeItem")
+                        && is_iyahon_shape_plugin(item.get("ShapeType2").unwrap_or(&Value::Null))
+                    {
+                        opaque_iyahon_shape(item, &label).map(|_| ())
+                    } else {
+                        parse_shape(item, &label, canvas, &markers, start, duration, fps, &mut ShapeChannels::default())
+                            .map(|_| ())
+                    }
                 })();
                 if let Err(error) = result {
                     let loc = json!({"timeline":scene_index,"item":item_index,"type":kind,"classification":"unsupported","error":error});
@@ -5672,6 +5744,100 @@ mod tests {
         let item = explicit.tracks.iter().flat_map(|track| &track.clips).find_map(|c| c.voice.as_ref()).unwrap();
         assert_eq!(item.custom_tuning.speed, Some(1.));
         project.validate().unwrap();
+    }
+
+    #[test]
+    fn roundtrips_iyahon_shape_parameters_with_unknown_nested_fields() {
+        let shape_type = "Iyahon_D3D11Renderer_Core.Lighting.D3DEnvironmentShapePlugin, Iyahon_D3D11Renderer_Core, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null";
+        let parameter = json!({
+            "$type":"Iyahon_D3D11Renderer_Core.Lighting.D3DEnvironmentShapeParameter, Iyahon_D3D11Renderer_Core",
+            "UseBlenderAxis":true,
+            "EnvironmentRotation":{"AnimationType":"直線移動","Values":[{"Value":0.0},{"Value":45.0}]},
+            "UnknownNested":{"Keep":[1,{"$type":"Nested.Type, Plugin","Flag":true}],"Text":"a"},
+            "FutureField":null
+        });
+        let source = json!({
+            "$type":"YukkuriMovieMaker.Project.Items.ShapeItem, YukkuriMovieMaker",
+            "ShapeType2":shape_type,
+            "ShapeParameter":parameter.clone(),
+            "Layer":0,"Frame":3,"Length":10,"X":25.0,"Zoom":150.0,"Opacity":80.0,
+            "Remark":"controls"
+        });
+        let (dir, input, output) = super::import_tests::fixture(doc(json!([source])), false);
+        let project = import(&input, &output).unwrap();
+        let clip = &project.tracks[0].clips[0];
+        assert!(clip.shape.is_none(), "Iyahon shapes must stay opaque and unrendered");
+        let opaque = clip.ymmp_opaque.as_ref().unwrap();
+        let shape = opaque.shape.as_ref().unwrap();
+        assert_eq!(shape.shape_type2, shape_type);
+        assert_eq!(shape.shape_parameter, parameter);
+        assert_eq!((clip.position_x, clip.scale, clip.opacity), (25.0, 150.0, 80.0));
+        let report = inspect(&input).unwrap();
+        assert!(report["unsupported_or_unknown"].as_array().unwrap().is_empty());
+        let exported = dir.join("shape.ymmp");
+        crate::ymmp_export::write(&project, &exported).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&exported).unwrap()).unwrap();
+        let saved_item = &saved["Timelines"][0]["Items"][0];
+        assert_eq!(saved_item["ShapeType2"], shape_type);
+        assert_eq!(saved_item["ShapeParameter"], parameter);
+        let restored = import(&exported, &output).unwrap();
+        let restored_clip = &restored.tracks[0].clips[0];
+        assert_eq!(restored_clip.ymmp_opaque, clip.ymmp_opaque);
+        assert_eq!((restored_clip.position_x, restored_clip.scale, restored_clip.opacity),
+            (25.0, 150.0, 80.0));
+        assert_eq!(restored_clip.remark, "controls");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn roundtrips_iyahon_video_effects_in_order_with_normal_controls() {
+        let iyahon_a = json!({
+            "$type":"Iyahon_D3D11Renderer_Core.D3DEffect.Effects.CubeD3DVideoEffect, Iyahon_D3D11Renderer_Core",
+            "DepthScale":{"AnimationType":"直線移動","Values":[{"Value":100.0},{"Value":250.0}]},
+            "LightIntensity":{"AnimationType":"なし","Values":[{"Value":0.75}],"Span":0},
+            "Modifiers":[{"$type":"Iyahon_D3D11Renderer_Core.D3DEffect.Modifiers.TwistModifier, Iyahon_D3D11Renderer_Core","UnknownNested":{"Angle":45.0}}],
+            "IsEnabled":false,"Remark":"native one"
+        });
+        let iyahon_b = json!({
+            "$type":"Iyahon_D3D11Renderer_Core.CameraPath.D3DCameraPathVideoEffect, Iyahon_D3D11Renderer_Core",
+            "Keyframes":[{"Frame":0,"UnknownField":[1,2,3]}],
+            "FutureNested":{"$type":"Nested, Plugin","Flag":true}
+        });
+        let normal_gamma = json!({
+            "$type":"YukkuriMovieMaker.Project.Effects.GammaCorrectionEffect, YukkuriMovieMaker",
+            "Gamma":{"AnimationType":"なし","Values":[{"Value":1.5}]},
+            "Red":{"AnimationType":"なし","Values":[{"Value":0.8_f32}]},
+            "Green":{"AnimationType":"なし","Values":[{"Value":1.0}]},
+            "Blue":{"AnimationType":"なし","Values":[{"Value":1.0}]},
+            "IsEnabled":false,"Remark":"normal control"
+        });
+        let normal_invert = json!({"$type":"YukkuriMovieMaker.Project.Effects.InvertEffect, YukkuriMovieMaker"});
+        let source = json!({
+            "$type":"YukkuriMovieMaker.Project.Items.ImageItem, YukkuriMovieMaker",
+            "FilePath":"still.png",
+            "VideoEffects":[iyahon_a.clone(), normal_gamma.clone(), iyahon_b.clone(), normal_invert.clone()]
+        });
+        let (dir, input, output) = super::import_tests::fixture(doc(json!([source])), true);
+        let project = import(&input, &output).unwrap();
+        let clip = &project.tracks[0].clips[0];
+        assert_eq!(clip.effects.len(), 2);
+        assert_eq!(clip.effects[0].remark(), "normal control");
+        assert!(!clip.effects[0].enabled());
+        assert_eq!(clip.effects[1], crate::document::ClipEffect::Invert);
+        let opaque = &clip.ymmp_opaque.as_ref().unwrap().effects;
+        assert_eq!(opaque.len(), 2);
+        assert_eq!((opaque[0].field.as_str(), opaque[0].normal_before), ("VideoEffects", 0));
+        assert_eq!((opaque[1].field.as_str(), opaque[1].normal_before), ("VideoEffects", 1));
+        let exported = dir.join("effects.ymmp");
+        crate::ymmp_export::write(&project, &exported).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&exported).unwrap()).unwrap();
+        assert_eq!(saved["Timelines"][0]["Items"][0]["VideoEffects"],
+            json!([iyahon_a, normal_gamma, iyahon_b, normal_invert]));
+        let restored = import(&exported, &output).unwrap();
+        let restored_clip = &restored.tracks[0].clips[0];
+        assert_eq!(restored_clip.ymmp_opaque, clip.ymmp_opaque);
+        assert_eq!(restored_clip.effects, clip.effects);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

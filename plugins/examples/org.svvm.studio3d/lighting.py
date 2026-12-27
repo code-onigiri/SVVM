@@ -11,6 +11,7 @@ _S3D_LIGHT_CAMERA_KEYS = frozenset((
 ))
 _S3D_LIGHT_DOF_KEYS = frozenset((
     "enabled", "fstop", "focus_distance", "focus_object", "blades", "ratio",
+    "rotation",
 ))
 _S3D_LIGHT_PATH_KEYS = frozenset((
     "frame", "location", "rotation", "target", "lens", "focus_distance",
@@ -19,10 +20,10 @@ _S3D_LIGHT_COMMON_KEYS = frozenset((
     "name", "type", "location", "rotation", "target", "energy", "color", "shadow",
 ))
 _S3D_LIGHT_TYPE_KEYS = {
-    "point": frozenset(("radius",)),
+    "point": frozenset(("radius", "range")),
     "sun": frozenset(("angle",)),
-    "spot": frozenset(("radius", "spot_size", "spot_blend")),
-    "area": frozenset(("shape", "size", "size_y")),
+    "spot": frozenset(("radius", "spot_size", "spot_blend", "range")),
+    "area": frozenset(("shape", "size", "size_y", "spread", "range")),
 }
 _S3D_LIGHT_AREA_SHAPES = ("SQUARE", "RECTANGLE", "DISK", "ELLIPSE")
 _S3D_LIGHT_WORLD_KEYS = frozenset(("hdri", "color", "strength", "rotation", "background"))
@@ -32,7 +33,12 @@ _S3D_LIGHT_ENV_KEYS = frozenset((
     "volumetric_tile_size", "volumetric_shadows", "ambient_occlusion",
     "ambient_occlusion_distance",
 ))
-_S3D_LIGHT_RENDER_KEYS = frozenset(("engine", "exposure", "samples", "antialias", "denoise"))
+_S3D_LIGHT_RENDER_KEYS = frozenset((
+    "engine", "exposure", "samples", "antialias", "denoise",
+    "max_bounces", "diffuse_bounces", "glossy_bounces", "transmission_bounces",
+    "transparent_bounces", "clamp_indirect", "filter_glossy", "noise_threshold",
+    "transparent_glass", "motion_blur", "motion_blur_shutter",
+))
 _S3D_LIGHT_ENGINES = ("eevee", "cycles", "workbench")
 _S3D_LIGHT_AA = ("OFF", "FXAA", "5", "8", "11", "16", "32")
 _S3D_LIGHT_TILE_SIZES = ("1", "2", "4", "8", "16")
@@ -165,6 +171,9 @@ def _s3d_light_parse_dof(spec, field):
         "focus_object": None,
         "blades": _s3d_light_int(raw.get("blades", 0), f"{field}.dof.blades", 0, 16),
         "ratio": _s3d_light_number(raw.get("ratio", 1.0), f"{field}.dof.ratio"),
+        "rotation": math.radians(
+            _s3d_light_number(raw.get("rotation", 0.0), f"{field}.dof.rotation")
+        ),
     }
     if dof["fstop"] <= 0.0:
         raise ValueError(f"{field}.dof.fstop must be > 0")
@@ -353,6 +362,14 @@ def _s3d_light_parse_light(item, idx):
         light["size_y"] = _s3d_light_number(item.get("size_y", 1.0), f"{field}.size_y")
         if light["size"] <= 0.0 or light["size_y"] <= 0.0:
             raise ValueError(f"{field}.size and size_y must be > 0")
+        if "spread" in item:
+            light["spread"] = _s3d_light_number(item["spread"], f"{field}.spread")
+            if light["spread"] < 0.0 or light["spread"] > 180.0:
+                raise ValueError(f"{field}.spread must be in 0..180 degrees")
+    if kind != "sun":
+        light["range"] = _s3d_light_number(item.get("range", 0.0), f"{field}.range")
+        if light["range"] < 0.0:
+            raise ValueError(f"{field}.range must be >= 0")
     return light
 
 
@@ -501,6 +518,28 @@ def _s3d_light_parse_render(spec):
     }
     if render["denoise"] and engine != "cycles":
         raise ValueError("render.denoise is only supported with engine 'cycles'")
+    for key, lo, hi in (
+        ("max_bounces", 1, 64),
+        ("diffuse_bounces", 0, 64),
+        ("glossy_bounces", 0, 64),
+        ("transmission_bounces", 0, 64),
+        ("transparent_bounces", 0, 128),
+    ):
+        if key in raw:
+            render[key] = _s3d_light_int(raw[key], f"render.{key}", lo, hi)
+    for key, lo, hi in (
+        ("clamp_indirect", 0.0, 100.0),
+        ("filter_glossy", 0.0, 10.0),
+        ("noise_threshold", 0.0, 1.0),
+        ("motion_blur_shutter", 0.0, 1.0),
+    ):
+        if key in raw:
+            render[key] = _s3d_light_number(raw[key], f"render.{key}")
+            if render[key] < lo or render[key] > hi:
+                raise ValueError(f"render.{key} must be in {lo}..{hi}")
+    for key in ("transparent_glass", "motion_blur"):
+        if key in raw:
+            render[key] = _s3d_light_bool(raw[key], f"render.{key}")
     return render
 
 
@@ -557,6 +596,7 @@ def _s3d_light_apply_camera(bpy, scene, cam_spec):
         cam_dof.aperture_fstop = dof["fstop"]
         cam_dof.aperture_blades = dof["blades"]
         cam_dof.aperture_ratio = dof["ratio"]
+        cam_dof.aperture_rotation = dof["rotation"]
         cam_dof.focus_object = dof["focus_object"]
         focus_distance = dof["focus_distance"]
         if focus_distance is None:
@@ -603,6 +643,9 @@ def _s3d_light_apply_lights(bpy, scene, lights):
         data.energy = light["energy"]
         data.color = light["color"]
         data.use_shadow = light["shadow"]
+        if light.get("range", 0.0) > 0.0:
+            data.use_custom_distance = True
+            data.cutoff_distance = light["range"]
         if kind == "point":
             data.shadow_soft_size = light["radius"]
         elif kind == "sun":
@@ -615,6 +658,8 @@ def _s3d_light_apply_lights(bpy, scene, lights):
             data.shape = light["shape"]
             data.size = light["size"]
             data.size_y = light["size_y"]
+            if light.get("spread") is not None:
+                data.spread = math.radians(light["spread"])
         obj = bpy.data.objects.new(light["name"], data)
         obj[_S3D_LIGHT_MARK] = True
         scene.collection.objects.link(obj)
@@ -647,7 +692,7 @@ def _s3d_light_apply_world(bpy, scene, world_spec):
         tex.image = image
         coord = tree.nodes.new("ShaderNodeTexCoord")
         mapping = tree.nodes.new("ShaderNodeMapping")
-        mapping.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(world_spec["rotation"]))
+        mapping.inputs["Rotation"].default_value = (0.0, math.radians(world_spec["rotation"]), 0.0)
         tree.links.new(coord.outputs["Generated"], mapping.inputs["Vector"])
         tree.links.new(mapping.outputs["Vector"], tex.inputs["Vector"])
         tree.links.new(tex.outputs["Color"], bg.inputs["Color"])
@@ -747,6 +792,25 @@ def _s3d_light_apply_render(bpy, scene, render, background):
             raise ValueError("Cycles render settings unavailable")
         scene.cycles.samples = render["samples"]
         scene.cycles.use_denoising = render["denoise"]
+        for key, attr in (
+            ("max_bounces", "max_bounces"),
+            ("diffuse_bounces", "diffuse_bounces"),
+            ("glossy_bounces", "glossy_bounces"),
+            ("transmission_bounces", "transmission_bounces"),
+            ("transparent_bounces", "transparent_max_bounces"),
+            ("clamp_indirect", "sample_clamp_indirect"),
+            ("filter_glossy", "blur_glossy"),
+            ("noise_threshold", "adaptive_threshold"),
+            ("transparent_glass", "film_transparent_glass"),
+        ):
+            if key in render and hasattr(scene.cycles, attr):
+                setattr(scene.cycles, attr, render[key])
+        if "noise_threshold" in render and hasattr(scene.cycles, "use_adaptive_sampling"):
+            scene.cycles.use_adaptive_sampling = True
+        if "motion_blur" in render:
+            scene.render.use_motion_blur = render["motion_blur"]
+        if "motion_blur_shutter" in render:
+            scene.render.motion_blur_shutter = render["motion_blur_shutter"]
     else:
         scene.display.render_aa = render["antialias"]
         shading = scene.display.shading

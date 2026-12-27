@@ -80,6 +80,16 @@ Python 3.11 以降で `python3 plugins/package.py --studio3d studio3d.svvmp` を
 
 `render.engine` は `eevee` / `cycles` / `workbench`。`world.hdri` に環境画像を指定できます。`effects` には `wind`、`lattice`、`soft_body`、`audio_reactive`（`wav` に PCM WAV）も指定できます。`lip_sync: {"object":"Face","shape_keys":["A","I"]}` は発話区間から簡易的に口形を切り替え、`wav: {"object":"Face","shape_key":"Open","path":"voice.wav"}` は音量に追従します。`blink: {"object":"Face","shape_key":"Blink"}` でまばたきを設定します。対象名はモデル内のメッシュ名です。PMX と `vmd: {"object":"Armature","path":"motion.vmd"}` には MMD Tools が必要です。`pose: {"armature":"Armature","video":"motion.mp4","model":"pose_landmarker_lite.task"}` には MediaPipe・OpenCV が入った Python を `SVVM_POSE_PYTHON` に指定し、モデルを別途用意します。
 
+#### Iyahon D3D11 Renderer のプロジェクト
+
+- **設定の保持**：通常の YMMP 読み込み・保存で、Iyahon の図形と映像エフェクトの独自設定を保持します。読み込みだけでは外部コードは起動しません。SVVM 側で参照先を変更したり、プロジェクトを移動した場合は別途モデルやテクスチャのパスを確認してください。
+- **表示**：元の `.ymmp` を `scene` で指定するか、変換済みプロジェクトの「読み込んだYMM4の3Dアイテムを合成」（`iyahon`）を実行してください。未選択なら表示中の独自アイテムと深度判定が有効な素材を使います。選択時は光源・環境も含めて指定します。現在位置から指定した長さを合成します。3D シーンは新しいトラックに追加されるので、元画像と重なる場合はそちらを非表示にします。編集するには `SVVM_3D_SCENE` に `.ymmp` または作成した `.blend` を指定します。
+- **深度合成**：`model`・`scene`・`iyahon` で「ライブ合成用の深度を追加」（`depth_map: true`）を有効にします。3D 映像と非表示の深度素材が追加されます。映像側に「モデルと素材を深度合成」を非破壊で適用し、深度素材と別の画像・動画を入力してください。焦点距離をカメラに合わせ、素材の距離・Y回転で交差位置を調整します。MCP の例（映像が 3、深度が 4、素材が 2 の場合）：
+  ```json
+  {"project":"studio.json","output":"mixed.json","plugin":"org.svvm.studio3d","command":"depth","selected_clips":[3],"non_destructive":true,"parameters":{"inputs":{"depth":4,"overlay":2},"distance":1000,"focal":1000,"yaw":15}}
+  ```
+- **制約**：深度はカメラから約 6400 px までの最前面のみです。映像と同じ長さ・解像度で使い、深度素材を色補正・非可逆圧縮しないでください。SVVM 内でライブ更新されるのは合成部分です。モデル、照明やカメラを変更した場合は再レンダリングが必要です。YMM4 の DLL は直接実行しません。独自ノード・物理・半透明・輪郭・パーティクル・リグ・アニメーションは一部近似または非対応で、元の描画との一致は保証されません。
+
 検証：`blender -b --factory-startup --python-exit-code 1 -P plugins/examples/org.svvm.studio3d/check.py -- studio3d.svvmp`。
 
 ## 共有ライブラリ（API 2）

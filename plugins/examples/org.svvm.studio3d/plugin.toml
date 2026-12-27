@@ -24,6 +24,31 @@ parameters = [
 ]
 
 [[commands]]
+id = "depth"
+name = "モデルと素材を深度合成（ライブ）"
+kind = "shader"
+entry = "depth.wgsl"
+expose = true
+inputs = [{id="model", name="3D映像", kind="texture"}, {id="depth", name="3D深度", kind="texture"}, {id="overlay", name="画像・動画", kind="texture"}]
+parameters = [
+ {id="distance", name="素材のカメラ距離 (px)", type="float", min=1.0, max=6399.0, default=1000.0},
+ {id="focal", name="焦点距離 (px)", type="float", min=1.0, max=100000.0, default=1000.0},
+ {id="yaw", name="素材のY回転（度）", type="float", min=-89.0, max=89.0, default=0.0},
+]
+
+[[commands]]
+id = "iyahon"
+name = "読み込んだYMM4の3Dアイテムを合成"
+kind = "external"
+entry = "render.py"
+expose = true
+parameters = [
+ {id="duration", name="長さ (フレーム)", type="int", default=1, min=1, max=100000},
+ {id="animate", name="全フレームを動画化", type="bool", default=false},
+ {id="depth_map", name="ライブ合成用の深度を追加", type="bool", default=false},
+]
+
+[[commands]]
 id = "drawing"
 name = "選択アイテムの3D描画設定"
 kind = "external"
@@ -59,6 +84,7 @@ parameters = [
  {id="scale", name="倍率", type="float", default=1.0, min=0.001, max=1000},
  {id="duration", name="長さ (フレーム)", type="int", default=90, min=1, max=100000},
  {id="spin", name="一回転させる", type="bool", default=false},
+ {id="depth_map", name="ライブ合成用の深度を追加", type="bool", default=false},
 ]
 
 [[commands]]
@@ -68,7 +94,8 @@ kind = "external"
 entry = "render.py"
 expose = true
 parameters = [
- {id="source", name="シーン (.json / .blend)", type="file", default=""},
+ {id="source", name="シーン (.json / .blend / .ymmp)", type="file", default=""},
+ {id="depth_map", name="ライブ合成用の深度を追加", type="bool", default=false},
  {id="duration", name="長さ (フレーム)", type="int", default=1, min=1, max=100000},
  {id="animate", name="全フレームを動画化", type="bool", default=false},
 ]

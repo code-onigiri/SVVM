@@ -57,13 +57,16 @@ def main():
         # The host runs the approved frontend from an isolated, single-file copy.
         script = "#!/usr/bin/env -S python3 -I\n" + "\n\n".join(
             (source / f"{module}.py").read_text(encoding="utf-8")
-            for module in ("items", "lighting", "effects", "rig", "studio")
+            for module in ("items", "lighting", "effects", "rig", "depth", "iy_curve", "iyahon",
+                           "iy_mesh", "iy_models", "iy_world", "iy_effects", "iy_rig",
+                           "iy_material", "iy_geometry", "iy_bind", "studio")
         )
         with TemporaryDirectory() as tmp:
             example = Path(tmp)
             manifest = (source / "plugin.toml").read_bytes()
             (example / "plugin.toml").write_bytes(manifest)
-            (example / "planes.wgsl").write_bytes((source / "planes.wgsl").read_bytes())
+            for shader in source.glob("*.wgsl"):
+                (example / shader.name).write_bytes(shader.read_bytes())
             for name in ("studio.py", "render.py"):
                 (example / name).write_text(script, encoding="utf-8")
                 (example / name).chmod(0o755)

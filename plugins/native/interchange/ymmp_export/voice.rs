@@ -254,7 +254,8 @@ pub(super) fn encode_face(
             .map(|source| super::portable_path(source, output, label))
             .transpose()?
     });
-    if !face.effects.is_empty() {
+    let opaque = clip.ymmp_opaque.as_deref().map_or(&[][..], |metadata| metadata.effects.as_slice());
+    if !face.effects.is_empty() || opaque.iter().any(|entry| entry.field == "TachieFaceEffects") {
         let effects = super::portable_effects(&face.effects, output, label)?;
         let (audio, video) = crate::ymmp_effects::encode_for_clip(
             &effects, label, clip.start_frame, clip.duration_frames, markers, fps,
@@ -262,7 +263,8 @@ pub(super) fn encode_face(
         if !audio.is_empty() {
             return Err(format!("{label}: voice-face effects must be video effects"));
         }
-        value["TachieFaceEffects"] = json!(video);
+        let video = crate::ymmp_effects::merge_opaque_effects(video, opaque, "TachieFaceEffects");
+        if !video.is_empty() { value["TachieFaceEffects"] = json!(video); }
     }
     Ok(value)
 }

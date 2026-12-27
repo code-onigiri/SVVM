@@ -64,6 +64,13 @@ pub(crate) fn decode(item: &Value, kind: ClipKind, label: &str) -> Result<Vec<Cl
 pub(crate) fn decode_for_clip(
     item: &Value, kind: ClipKind, label: &str, start: u64, duration: u64, fps: u32, markers: &[u64],
 ) -> Result<Vec<ClipEffect>, String> {
+    decode_for_clip_with_opaque(item, kind, label, start, duration, fps, markers)
+        .map(|(effects, _)| effects)
+}
+
+pub(crate) fn decode_for_clip_with_opaque(
+    item: &Value, kind: ClipKind, label: &str, start: u64, duration: u64, fps: u32, markers: &[u64],
+) -> Result<(Vec<ClipEffect>, Vec<crate::document::YmmpOpaqueEffect>), String> {
     let array = |key| match item.get(key) {
         None | Some(Value::Null) => Ok(&[][..]),
         Some(Value::Array(values)) => Ok(values.as_slice()),
@@ -86,7 +93,11 @@ pub(crate) fn decode_for_clip(
         return Err(format!("{label}: VideoEffects are unsupported for this item"));
     }
     let mut decoded = Vec::with_capacity(audio.len() + video.len());
+    let mut opaque = Vec::new();
     for (index, effect) in audio.iter().enumerate() {
+        if crate::ymmp::is_iyahon_effect(effect) {
+            return Err(format!("{label} AudioEffects[{index}]: visual effect in audio array"));
+        }
         let decoded_effect = decode_effect(effect, start, duration, fps, markers)
             .map_err(|error| format!("{label} AudioEffects[{index}]: {error}"))?;
         if !decoded_effect.is_audio() {
@@ -94,7 +105,16 @@ pub(crate) fn decode_for_clip(
         }
         decoded.push(decoded_effect);
     }
+    let mut video_normal = 0usize;
     for (index, effect) in video.iter().enumerate() {
+        if crate::ymmp::is_iyahon_effect(effect) {
+            opaque.push(crate::document::YmmpOpaqueEffect {
+                field: video_key.to_owned(),
+                normal_before: video_normal,
+                value: effect.clone(),
+            });
+            continue;
+        }
         let decoded_effect = decode_effect(effect, start, duration, fps, markers)
             .map_err(|error| format!("{label} {video_key}[{index}]: {error}"))?;
         if decoded_effect.is_audio() {
@@ -103,9 +123,29 @@ pub(crate) fn decode_for_clip(
         if !decoded_effect.supports_visual_kind(kind) {
             return Err(format!("{label} {video_key}[{index}]: effect is unsupported for this item"));
         }
+        video_normal += 1;
         decoded.push(decoded_effect);
     }
-    Ok(decoded)
+    Ok((decoded, opaque))
+}
+
+/// Re-insert opaque plugin effects at their original positions among decoded effects.
+pub(crate) fn merge_opaque_effects(
+    normal: Vec<Value>, opaque: &[crate::document::YmmpOpaqueEffect], field: &str,
+) -> Vec<Value> {
+    let mut entries = opaque.iter().filter(|entry| entry.field == field).peekable();
+    if entries.peek().is_none() { return normal; }
+    let mut merged = Vec::with_capacity(normal.len() + opaque.len());
+    for (index, value) in normal.into_iter().enumerate() {
+        while entries.peek().is_some_and(|entry| entry.normal_before <= index) {
+            merged.push(entries.next().expect("peeked opaque effect").value.clone());
+        }
+        merged.push(value);
+    }
+    for entry in entries {
+        merged.push(entry.value.clone());
+    }
+    merged
 }
 
 pub(crate) fn effect_color(effect: &Value, brush_key: &str, legacy_key: &str) -> Result<u32, String> {

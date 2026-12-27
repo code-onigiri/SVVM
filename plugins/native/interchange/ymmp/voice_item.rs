@@ -229,6 +229,7 @@ pub(super) fn caption(
     audio.always_on_top = false;
     audio.fade = Default::default();
     audio.effects.clear();
+    audio.ymmp_opaque = None;
     let custom = crate::ymmp_caption::custom(item);
     crate::ymmp_caption::apply(item, character, &mut audio)
         .map_err(|error| format!("VoiceItem caption: {error}"))?;
@@ -302,7 +303,7 @@ pub(super) fn caption(
     audio.fade.out_seconds =
         super::static_value(settings, "JimakuFadeOut", 0., "VoiceItem caption")? as f32;
     if let Some(effects) = settings.get("JimakuVideoEffects").filter(|v| !v.is_null()) {
-        audio.effects = crate::ymmp_effects::decode_for_clip(
+        let (decoded, opaque) = crate::ymmp_effects::decode_for_clip_with_opaque(
             &serde_json::json!({"VideoEffects":effects}),
             audio.kind,
             "VoiceItem caption",
@@ -311,6 +312,13 @@ pub(super) fn caption(
             fps,
             markers,
         )?;
+        audio.effects = decoded;
+        if !opaque.is_empty() {
+            audio.ymmp_opaque = Some(Box::new(crate::document::YmmpOpaque {
+                shape: None,
+                effects: opaque,
+            }));
+        }
     }
     if duration != audio.duration_frames {
         crate::voice_defaults::resize_caption(&mut audio, duration)?;

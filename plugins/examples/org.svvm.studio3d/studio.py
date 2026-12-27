@@ -61,7 +61,11 @@ def build_job(data, root):
     start, duration = data['frame'], p['duration']
     job = dict(width=t['width'], height=t['height'], fps=[t['frame_rate_num'], t['frame_rate_den']],
                duration=duration, animate=p.get('animate', False), ui=data['command'] == 'edit')
-    if data['command'] == 'layers':
+    job['depth_map'] = p.get('depth_map', False)
+    if data['command'] == 'iyahon' or (job['ui'] and not p.get('source') and
+            any(c.get('ymmp_opaque') for track in t['tracks'] for c in track['clips'])):
+        spec = iy_scene(_iy_native(t, set(data.get('selected_clips', []))), job, start, root)
+    elif data['command'] == 'layers':
         selected = set(data['selected_clips'])
         spec = layer_spec(t, selected, p, start)
         if len(spec['items']) != len(selected):
@@ -76,12 +80,18 @@ def build_job(data, root):
         spec = dict(items=[model], render=dict(engine='cycles', samples=4))
     elif p.get('source'):
         source = (root / p['source']).resolve(strict=True)
-        if not source.is_file() or source.suffix.lower() not in ('.json', '.blend'):
-            raise ValueError('3Dシーンは .json または .blend で指定してください。')
+        if not source.is_file() or source.suffix.lower() not in ('.json', '.blend', '.ymmp'):
+            raise ValueError('3Dシーンは .json、.blend、.ymmp で指定してください。')
         if source.suffix.lower() == '.blend':
             job['blend'] = str(source)
             return job
-        spec = json.loads(source.read_text(encoding='utf-8'))
+        spec = json.loads(source.read_text(encoding='utf-8-sig'))
+        if source.suffix.lower() == '.ymmp':
+            timelines = spec.get('Timelines') or [spec.get('Timeline')]
+            index = spec.get('SelectedTimelineIndex', 0)
+            if not 0 <= index < len(timelines) or not timelines[index]:
+                raise ValueError('YMMP のタイムラインを選択できません。')
+            spec = iy_scene(timelines[index], job, start, source.parent)
         if not isinstance(spec, dict) or not isinstance(spec.get('items'), list):
             raise ValueError('シーンには items 配列が必要です。')
     elif job['ui']:
@@ -132,15 +142,35 @@ def blender_main(folder):
         spec = job['spec']
         studio_items(scene, spec)
         studio_lighting(scene, {k: spec[k] for k in _S3D_LIGHT_TOP_KEYS if k in spec})
+        if 'workbench' in spec:
+            iy_workbench(scene,spec['workbench'])
+        if 'layers' in job:
+            iy_bind(scene,job,spec)
         for i, item in enumerate(spec['items']):
             obj = scene.objects[item.get('name', f'item_{i}')]
             if item.get('billboard'):
                 obj.constraints[-1].target = scene.camera
+            if obj.name in job.get('visibility', {}):
+                first, last = job['visibility'][obj.name]
+                for part in [obj, *obj.children_recursive]:
+                    for tick, hidden in [(0,True), (first,False), (last,True)]:
+                        part.hide_render = hidden
+                        part.keyframe_insert(data_path='hide_render', frame=tick)
+            if obj.name in job.get('rigs', {}):
+                shape, local, root, length, markers = job['rigs'][obj.name]
+                frame = _IyFrame(local,dict(Length=length,KeyFrames=dict(Frames=markers)),num/den)
+                iy_rig(scene,obj,shape,frame,root,spec.get('speech',[]))
             if item['type'] == 'plane' and obj.name in job.get('fit', {}):
-                w, h = next(n.image.size for n in obj.active_material.node_tree.nodes if n.type == 'TEX_IMAGE')
+                node = next(n for n in obj.active_material.node_tree.nodes if n.type == 'TEX_IMAGE')
+                if node.image.source == 'MOVIE':
+                    node.image_user.frame_duration = node.image.frame_duration
+                    node.image_user.frame_start = job.get('visibility',{}).get(obj.name,[0])[0]
+                    node.image_user.use_auto_refresh = True
+                w, h = node.image.size
                 fit = 1 if job['fit'][obj.name] else min(job['width'] / w, job['height'] / h)
-                obj.scale.x *= w * fit / 100
-                obj.scale.y *= h * fit / 100
+                for vertex in obj.data.vertices:
+                    vertex.co.x *= w * fit / 100
+                    vertex.co.y *= h * fit / 100
             if item['type'] == 'text' and not item['text'].isascii():
                 font = os.environ.get('SVVM_3D_FONT')
                 if not font and shutil.which('fc-match'):
@@ -150,7 +180,8 @@ def blender_main(folder):
                 obj.data.font = bpy.data.fonts.load(font, check_existing=True)
         if spec.get('effects'):
             studio_effects(scene, spec)
-        studio_rig(scene, spec)
+        if any(key in spec for key in ('lip_sync','wav','blink','vmd','pose')):
+            studio_rig(scene, spec)
     scene.frame_set(scene.frame_start)
 
     def publish():
@@ -166,6 +197,8 @@ def blender_main(folder):
         # Only publish the viewport scene, never execute compositor file outputs from input files.
         r.use_compositing = False
         r.use_sequencer = False
+        if job.get('depth_map'):
+            studio_depth(scene, folder)
         count = scene.frame_end - scene.frame_start + 1 if job['animate'] else 1
         for i in range(count):
             if job['animate']:
@@ -173,6 +206,9 @@ def blender_main(folder):
             r.filepath = str(folder / f'{i:06}.png')
             if 'FINISHED' not in bpy.ops.render.render(write_still=True):
                 raise ValueError('レンダリングを中止しました。')
+            if job.get('depth_map'):
+                depth, = folder.glob('depth_*.png')
+                depth.rename(folder / f'z{i:06}.png')
         (folder / 'count').write_text(str(count))
 
     if not job['ui']:
@@ -237,19 +273,23 @@ def render(data):
                 return None
             raise ValueError('Blender がレンダリング結果を返しませんでした。')
         count = int((folder / 'count').read_text())
-        if count == 1:
-            media = out / 'studio.png'
-            (folder / '000000.png').rename(media)
-        else:
-            media = out / 'studio.mov'
-            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-framerate', '%d/%d' % tuple(job['fps']),
-                            '-i', str(folder / '%06d.png'), '-frames:v', str(count), '-c:v', 'qtrle',
-                            '-pix_fmt', 'argb', '-n', str(media)], check=True)
-    args = dict(source=str(media.relative_to(root) if job['ui'] else media),
-                media_kind='image' if count == 1 else 'video', track_id=data['next_track_id'],
-                frame=data['frame'], duration=count if count > 1 else job['duration'])
-    steps = [dict(name='svvm_add_track', arguments={'name': '3D Studio'}),
-             dict(name='svvm_add_media', arguments=args)]
+        steps = []
+        for i, prefix in enumerate(('', 'z') if job['depth_map'] else ('',)):
+            media = out / (('depth' if i else 'studio') + ('.png' if count == 1 else '.mov'))
+            if count == 1:
+                (folder / f'{prefix}000000.png').rename(media)
+            else:
+                subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-framerate', '%d/%d' % tuple(job['fps']),
+                                '-i', str(folder / f'{prefix}%06d.png'), '-frames:v', str(count), '-c:v', 'qtrle',
+                                '-pix_fmt', 'argb', '-n', str(media)], check=True)
+            args = dict(source=str(media.relative_to(root) if job['ui'] else media),
+                        media_kind='image' if count == 1 else 'video', track_id=data['next_track_id']+i,
+                        frame=data['frame'], duration=count if count > 1 else job['duration'])
+            steps.append(dict(name='svvm_add_track', arguments={'name': '3D 深度' if i else '3D Studio'}))
+            steps.append(dict(name='svvm_add_media', arguments=args))
+            if i:
+                last_id = max((c['id'] for t in data['timeline']['tracks'] for c in t['clips']), default=0)
+                steps.append(dict(name='svvm_set_hidden', arguments=dict(clip_id=last_id+2, hidden=True)))
     if hide:
         steps.extend(dict(name='svvm_set_hidden', arguments=dict(clip_id=i, hidden=True))
                      for i in data['selected_clips'])
