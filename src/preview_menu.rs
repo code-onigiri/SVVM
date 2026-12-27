@@ -41,5 +41,5 @@ pub(crate) fn menu(view: &Gallery, palette: Palette, cx: &Context<Gallery>) -> D
             (EditorCommand::PreviewZoom { factor: None }, "プレビューをフィット", view.preview_zoom.is_some()),
         ].into_iter().map(|(action, label, enabled)| command((action, label, None, enabled))))
         .child(controls::menu_separator(theme))
-        .children(frame_image_commands(theme, cx))
+        .when(view.packages.enabled("publish"), |menu| menu.children(frame_image_commands(theme, cx)))
 }

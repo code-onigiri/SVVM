@@ -1,0 +1,10 @@
+group = "基本編集"
+order = 150
+label = "映像・音声エフェクト"
+status = "標準"
+cli = ["--list-standard-effects", "--add-effect"]
+mcp = [
+    "svvm_list_effects", "svvm_get_effects", "svvm_add_effect", "svvm_edit_effect",
+    "svvm_set_effect_parameter", "svvm_remove_effect", "svvm_reorder_effect", "svvm_enable_effect",
+    "svvm_add_transition", "svvm_set_transition", "svvm_video_scopes",
+]

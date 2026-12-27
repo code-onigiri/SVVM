@@ -1,0 +1,25 @@
+[plugin]
+id = "org.svvm.bundled.mix"
+name = "ボイスミキサー"
+version = "1.0.0"
+author = "SVVM"
+description = "左右の定位は変えず、ボイスだけを調整します。未選択なら全話者が対象です。"
+api_version = 2
+permissions = ["lua"]
+capabilities = ["timeline.edit"]
+
+[[commands]]
+id = "mix"
+name = "選択したセリフの音量を統一"
+kind = "lua"
+expose = true
+entry = "main.lua"
+description = "左右の定位は変えず、ボイスだけを調整します。未選択なら全話者が対象です。"
+
+[[commands.parameters]]
+id="volume"
+name="音量（%）"
+type="int"
+default=100
+min=0
+max=300

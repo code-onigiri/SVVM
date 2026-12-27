@@ -1,0 +1,25 @@
+[plugin]
+id = "org.svvm.bundled.layout"
+name = "字幕整列"
+version = "1.0.0"
+author = "SVVM"
+description = "手動の移動キーを保持し、選択した字幕の基準位置を揃えます。"
+api_version = 2
+permissions = ["lua"]
+capabilities = ["timeline.edit"]
+
+[[commands]]
+id = "layout"
+name = "選択字幕の高さを揃える"
+kind = "lua"
+expose = true
+entry = "main.lua"
+description = "手動の移動キーを保持し、選択した字幕の基準位置を揃えます。"
+
+[[commands.parameters]]
+id="y"
+name="Y（画面中央からの距離・px）"
+type="int"
+default=240
+min=-8192
+max=8192

@@ -1,4 +1,4 @@
-use super::{Command, Plugin, entry_path, parameters, registry, shader, valid_id};
+use super::{Command, Plugin, entry_path, parameters, registry, shader};
 use crate::{
     Clip, EditCommand, Gallery, Palette, Project,
     document::{ClipKind, ItemReplacement},
@@ -6,33 +6,12 @@ use crate::{
     selected_clip_in_project,
 };
 use gpui::{Context, ParentElement, Styled, Window, div, px};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use svvm_core::plugin::{Effect, EffectRow, bindings, references};
 use std::{
     path::{Path, PathBuf},
     sync::{Mutex, atomic::AtomicBool},
 };
-
-/// Project data references a command, never an executable path or a shader body.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Effect {
-    pub plugin: String,
-    pub command: String,
-    pub parameters: Value,
-    pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stack: Vec<EffectRow>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct EffectRow {
-    pub plugin: String,
-    pub command: String,
-    pub parameters: Value,
-    pub enabled: bool,
-}
 
 fn supported(clip: &Clip) -> bool {
     clip.playback.percent == 100. && !clip.playback.looped && !crate::speed::animated(clip)
@@ -69,26 +48,6 @@ fn effect_parameters(command: &Command, values: &Value) -> Result<Value, String>
         for (key, curve) in curves { result.insert(key, curve); }
     }
     Ok(result)
-}
-
-
-fn input_map(params: &Value) -> Option<&serde_json::Map<String, Value>> {
-    // Legacy numeric parameters named "inputs" may hold a ramp or a keyframe curve.
-    params.get("inputs")?.as_object().filter(|m| {
-        !m.get("keyframes").is_some_and(Value::is_array)
-            && !(m.len() == 2 && m.contains_key("from") && m.contains_key("to")
-                && m.values().any(|v| !v.is_u64()))
-    })
-}
-
-fn bindings(params: &Value) -> impl Iterator<Item = u64> + '_ {
-    input_map(params).into_iter()
-        .flat_map(|map| map.values().filter_map(Value::as_u64))
-}
-
-fn references(effect: &Effect) -> impl Iterator<Item = u64> + '_ {
-    std::iter::once(&effect.parameters).chain(effect.stack.iter().map(|r| &r.parameters))
-        .flat_map(bindings)
 }
 
 fn material(project: &Project, id: u64) -> Result<&Clip, String> {
@@ -152,185 +111,141 @@ fn resolve_inputs(
     Ok(sources)
 }
 
-/// A material can be replaced outside the editor without changing the undo generation.
-pub(crate) fn input_generation(project: &Project, generation: u64) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    let mut changed = false;
-    for scene in std::iter::once(project).chain(&project.additional_scenes) {
-        for clip in scene.tracks.iter().flat_map(|t| &t.clips) {
-            let Some(effect) = clip.plugin_effect.as_ref().filter(|fx| fx.has_enabled()) else { continue; };
-            changed = true;
-            let extras = references(effect).filter_map(|id| material(scene, id).ok());
-            for input in std::iter::once(clip).chain(extras) {
-                input.id.hash(&mut hash);
-                input.source_start_frame.hash(&mut hash);
-                input.source.hash(&mut hash);
-                if let Some(path) = &input.source {
-                    shader::stamp(Path::new(path)).ok().hash(&mut hash);
+/// Collect once per immutable preview snapshot. Only file stamps can change
+/// independently of the editor revision.
+#[derive(Debug)]
+pub(crate) struct PreviewInput {
+    path: String,
+    start: u64,
+    end: u64,
+}
+
+pub(crate) fn input_paths(project: &Project, active: usize) -> Vec<PreviewInput> {
+    collect_inputs(project, active, crate::plugins::preview::active())
+}
+
+fn collect_inputs(project: &Project, active: usize, external: bool) -> Vec<PreviewInput> {
+    let mut paths = std::collections::BTreeMap::new();
+    // External providers receive the entire project. Native rendering follows
+    // scene_ref in canonical (not editor-swapped) scene order.
+    let mut remaining = Vec::new();
+    let mut seen = Vec::new();
+    let count = project.additional_scenes.len() + 1;
+    if external {
+        remaining.extend((0..count).filter(|&i| i != active));
+    } else if count > 1 {
+        seen.resize(count, false);
+    }
+    let mut next = Some(active);
+    while let Some(index) = next {
+        let Some(scene) = project.scene(index) else { break };
+        if !seen.is_empty() { seen[index] = true; }
+        let clips = scene.tracks.iter().flat_map(|t| &t.clips);
+        let mut pending = std::collections::HashSet::new();
+        for clip in clips.clone() {
+            if let Some(child) = clip.scene_ref
+                && let Some(visited) = seen.get_mut(child)
+                && !std::mem::replace(visited, true)
+            {
+                remaining.push(child);
+            }
+            if let Some(effect) = clip.plugin_effect.as_ref().filter(|fx| fx.has_enabled()) {
+                pending.extend(references(effect));
+                if let Some(path) = &clip.source { paths.insert(path, 0..u64::MAX); }
+            } else if let Some(path) = &clip.source
+                && (crate::export::background_source(clip).is_some()
+                    || matches!(clip.kind, ClipKind::Video) && clip.playback.percent == 0. && clip.speed_keyframes.is_empty())
+            {
+                // Nested scene clocks and shader references need not follow the playhead.
+                // Repeated placements share one stamp from first appearance to last exit.
+                if index != active {
+                    paths.insert(path, 0..u64::MAX);
+                } else {
+                    let span = paths.entry(path).or_insert(clip.start_frame..clip.start_frame);
+                    span.start = span.start.min(clip.start_frame);
+                    span.end = span.end.max(clip.start_frame.saturating_add(clip.duration_frames));
                 }
             }
         }
+        next = remaining.pop();
+        if pending.is_empty() { continue; }
+        for clip in clips {
+            if pending.remove(&clip.id) {
+                if let Some(path) = &clip.source { paths.insert(path, 0..u64::MAX); }
+                if pending.is_empty() { break; }
+            }
+        }
     }
-    if changed { generation ^ hash.finish() } else { generation }
+    paths.into_iter().map(|(path, span)| PreviewInput {
+        path: path.clone(), start: span.start, end: span.end,
+    }).collect()
 }
 
-fn valid_values(values: &Value) -> bool {
-    values.as_object().is_some_and(|p| {
-        let inputs = input_map(values);
-        p.len() <= 64 + usize::from(inputs.is_some())
-            && inputs.is_none_or(|slots| slots.len() <= 7 && slots.values().all(Value::is_u64))
+pub(crate) fn input_generation(paths: &[PreviewInput], frame: u64, ahead: u64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if paths.is_empty() { return 0; }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let last = frame.saturating_add(ahead);
+    for input in paths {
+        if input.end <= frame || input.start > last { continue; }
+        input.path.hash(&mut hash);
+        shader::stamp(Path::new(&input.path)).ok().hash(&mut hash);
+    }
+    hash.finish()
+}
+
+pub(crate) fn new_effect(plugin: &Plugin, cmd: &Command, values: Value) -> Result<Effect, String> {
+    registry::ensure_active(plugin)?;
+    if cmd.kind != "shader" || cmd.generator || !plugin.manifest.commands.contains(cmd) {
+        return Err("素材用のシェーダーを選択してください。".into());
+    }
+    Ok(Effect {
+        plugin: plugin.manifest.plugin.id.clone(),
+        command: cmd.id.clone(),
+        parameters: effect_parameters(cmd, &values)?,
+        enabled: true,
+        stack: Vec::new(),
     })
 }
 
-impl Effect {
-    pub(crate) fn new(plugin: &Plugin, cmd: &Command, values: Value) -> Result<Self, String> {
-        if cmd.kind != "shader" || cmd.generator || !plugin.enabled {
-            return Err("素材用のシェーダーを選択してください。".into());
-        }
-        Ok(Self {
-            plugin: plugin.manifest.plugin.id.clone(),
-            command: cmd.id.clone(),
-            parameters: effect_parameters(cmd, &values)?,
-            enabled: true,
-            stack: Vec::new(),
-        })
-    }
+fn resolve_row(row: &EffectRow) -> Result<(Plugin, Command), String> {
+    let plugin = registry::enabled(&row.plugin)?;
+    let command = plugin
+        .manifest
+        .commands
+        .iter()
+        .find(|command| command.id == row.command && command.kind == "shader" && !command.generator)
+        .ok_or_else(|| format!("映像エフェクトがありません: {} / {}", row.plugin, row.command))?
+        .clone();
+    Ok((plugin, command))
+}
 
-    pub(crate) fn row(&self, index: usize) -> Option<EffectRow> {
-        if index == 0 {
-            Some(EffectRow {
-                plugin: self.plugin.clone(),
-                command: self.command.clone(),
-                parameters: self.parameters.clone(),
-                enabled: self.enabled,
-            })
-        } else {
-            self.stack.get(index - 1).cloned()
-        }
+pub(crate) fn attach(effect: Effect, project: &Project, id: u64) -> Result<EditCommand, String> {
+    let clip = project
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .find(|c| c.id == id)
+        .ok_or("画像または動画を選択してください。")?;
+    if !effect.valid_for(clip) || !supported(clip) {
+        return Err("通常速度でループしない画像または動画ファイルを選択してください。".into());
     }
-
-    pub(crate) fn rows(&self) -> impl Iterator<Item = EffectRow> + '_ {
-        (0..=self.stack.len()).filter_map(|index| self.row(index))
+    if bindings(&effect.parameters).next().is_some() {
+        let (_, command) = resolve_row(&effect.row(0).ok_or("missing effect row")?)?;
+        resolve_inputs(project, clip, &command, &effect.parameters)?;
     }
-
-    pub(crate) fn set_row(&mut self, index: usize, row: EffectRow) -> bool {
-        if index == 0 {
-            self.plugin = row.plugin;
-            self.command = row.command;
-            self.parameters = row.parameters;
-            self.enabled = row.enabled;
-            true
-        } else if let Some(target) = self.stack.get_mut(index - 1) {
-            *target = row;
-            true
-        } else {
-            false
-        }
+    let Some(mut current) = clip.plugin_effect.clone() else {
+        return Ok(replace(id, Some(effect)));
+    };
+    if !current.push_row(EffectRow {
+        plugin: effect.plugin,
+        command: effect.command,
+        parameters: effect.parameters,
+        enabled: effect.enabled,
+    }) {
+        return Err("エフェクトは64件までです。".into());
     }
-
-    pub(crate) fn push_row(&mut self, row: EffectRow) -> bool {
-        if self.stack.len() >= 63 {
-            return false;
-        }
-        self.stack.push(row);
-        true
-    }
-
-    pub(crate) fn remove_row(&mut self, index: usize) -> bool {
-        if index > self.stack.len() {
-            return false;
-        }
-        if index == 0 {
-            if self.stack.is_empty() {
-                return false;
-            }
-            let first = self.stack.remove(0);
-            self.plugin = first.plugin;
-            self.command = first.command;
-            self.parameters = first.parameters;
-            self.enabled = first.enabled;
-        } else {
-            self.stack.remove(index - 1);
-        }
-        true
-    }
-
-    pub(crate) fn move_row(&mut self, index: usize, direction: isize) -> bool {
-        let target = index as isize + direction;
-        if target < 0 || target > self.stack.len() as isize || index > self.stack.len() {
-            return false;
-        }
-        if target == index as isize {
-            return true;
-        }
-        let mut rows: Vec<_> = self.rows().collect();
-        rows.swap(index, target as usize);
-        let first = rows.remove(0);
-        self.plugin = first.plugin;
-        self.command = first.command;
-        self.parameters = first.parameters;
-        self.enabled = first.enabled;
-        self.stack = rows;
-        true
-    }
-
-    pub(crate) fn has_enabled(&self) -> bool {
-        self.enabled || self.stack.iter().any(|row| row.enabled)
-    }
-
-    pub(crate) fn valid_for(&self, clip: &Clip) -> bool {
-        matches!(clip.kind, ClipKind::Image | ClipKind::Video)
-            && clip.source.is_some()
-            && clip.scene_ref.is_none()
-            && clip.shape.is_none()
-            && clip.portrait.is_none()
-            && valid_id(&self.plugin)
-            && valid_id(&self.command)
-            && valid_values(&self.parameters)
-            && self.stack.len() <= 63
-            && self.stack.iter().all(|row| {
-                valid_id(&row.plugin)
-                    && valid_id(&row.command)
-                    && valid_values(&row.parameters)
-            })
-    }
-
-    fn resolve_row(row: &EffectRow) -> Result<(Plugin, Command), String> {
-        let plugin = registry::enabled(&row.plugin)?;
-        let command = plugin
-            .manifest
-            .commands
-            .iter()
-            .find(|command| command.id == row.command && command.kind == "shader" && !command.generator)
-            .ok_or_else(|| format!("映像エフェクトがありません: {} / {}", row.plugin, row.command))?
-            .clone();
-        Ok((plugin, command))
-    }
-
-
-    pub(crate) fn attach(self, project: &Project, id: u64) -> Result<EditCommand, String> {
-        let clip = project
-            .tracks
-            .iter()
-            .flat_map(|t| &t.clips)
-            .find(|c| c.id == id)
-            .ok_or("画像または動画を選択してください。")?;
-        if !self.valid_for(clip) || !supported(clip) {
-            return Err("通常速度でループしない画像または動画ファイルを選択してください。".into());
-        }
-        if bindings(&self.parameters).next().is_some() {
-            let (_, command) = Self::resolve_row(&self.row(0).ok_or("missing effect row")?)?;
-            resolve_inputs(project, clip, &command, &self.parameters)?;
-        }
-        let Some(mut effect) = clip.plugin_effect.clone() else {
-            return Ok(replace(id, Some(self)));
-        };
-        if !effect.push_row(self.row(0).ok_or("映像エフェクトがありません。")?) {
-            return Err("エフェクトは64件までです。".into());
-        }
-        Ok(replace(id, Some(effect)))
-    }
+    Ok(replace(id, Some(current)))
 }
 
 fn replace(id: u64, effect: Option<Effect>) -> EditCommand {
@@ -339,12 +254,19 @@ fn replace(id: u64, effect: Option<Effect>) -> EditCommand {
     }
 }
 
-fn source_size(path: &Path) -> Result<[u32; 2], String> {
+type SizeEntry = (PathBuf, shader::Stamp, [u32; 2]);
+static SIZES: Mutex<Vec<SizeEntry>> = Mutex::new(Vec::new());
+
+pub(crate) fn invalidate() {
+    shader::invalidate();
+    SIZES.lock().unwrap().clear();
+}
+
+fn source_size(path: &Path, generation: shader::Generation) -> Result<[u32; 2], String> {
     // Avoid spawning ffprobe for every scrub or slider event. Bound the cache to recent sources.
-    type Entry = (PathBuf, shader::Stamp, [u32; 2]);
-    static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    generation.check()?;
     let stamp = shader::stamp(path).map_err(|e| e.to_string())?;
-    if let Some((_, _, size)) = CACHE
+    if let Some((_, _, size)) = SIZES
         .lock()
         .unwrap()
         .iter()
@@ -352,10 +274,11 @@ fn source_size(path: &Path) -> Result<[u32; 2], String> {
     {
         return Ok(*size);
     }
-    let (_, _, dimensions) = crate::media_import::probe_import_media(path)?;
+    let (_, _, dimensions) = crate::probe_import_media(path)?;
     let (w, h) = dimensions.ok_or("素材サイズを取得できません。")?;
     let size = [w as u32, h as u32];
-    let mut cache = CACHE.lock().unwrap();
+    let mut cache = SIZES.lock().unwrap();
+    generation.check()?;
     if cache.len() >= 32 {
         cache.remove(0);
     }
@@ -376,9 +299,10 @@ pub(crate) fn render_effect(
     let Some(effect) = clip.plugin_effect.as_ref().filter(|effect| effect.has_enabled()) else {
         return Ok(None);
     };
+    let generation = shader::Generation::current();
     let mut passes = Vec::new();
     for row in effect.rows().filter(|row| row.enabled) {
-        let (plugin, command) = match Effect::resolve_row(&row) {
+        let (plugin, command) = match resolve_row(&row) {
             Ok(pair) => pair,
             Err(_) if !required => return Ok(None),
             Err(error) => return Err(error),
@@ -400,10 +324,11 @@ pub(crate) fn render_effect(
         clip.source_start_frame.saturating_add(first) as f64 * f64::from(fps[1]) / f64::from(fps[0]);
     let output = assets.join(format!("plugin-{}.{}", clip.id, if preview { "pam" } else { "mov" }));
     shader::render_stack_span(
+        generation,
         &passes,
         Some(source),
         &output,
-        source_size(source)?,
+        source_size(source, generation)?,
         fps,
         frames,
         source_offset,
@@ -426,7 +351,8 @@ pub(crate) fn preview_plugin_effect(
         return;
     };
     let index = view.plugin_effect_index.unwrap_or(0);
-    let Ok(row_effect) = Effect::new(plugin, command, params) else {
+    let Ok(row_effect) = new_effect(plugin, command, params) else {
+        clear_plugin_preview(view, cx);
         return;
     };
     if resolve_inputs(&view.project, clip, command, &row_effect.parameters).is_err() {
@@ -481,11 +407,7 @@ pub(crate) fn apply_row(
 ) {
     let result = (|| {
         let id = view.selected_clip.ok_or("画像または動画を選択してください。")?;
-        let row = Effect::new(plugin, command, params)?;
-        let (active, current) = Effect::resolve_row(&row.row(0).ok_or("missing effect row")?)?;
-        if active.manifest != plugin.manifest || &current != command {
-            return Err("プラグインが変更されました。メニューを開き直してください。".into());
-        }
+        let row = new_effect(plugin, command, params)?;
         let (_, clip) = selected_clip_in_project(view).ok_or("画像または動画を選択してください。")?;
         if !row.valid_for(clip) || !supported(clip) {
             return Err("通常速度でループしない画像または動画ファイルを選択してください。".into());
@@ -544,7 +466,7 @@ pub(crate) fn inspector(view: &Gallery, palette: Palette, cx: &mut Context<Galle
                     cx.listener(move |view, _, window, cx| {
                         view.plugin_effect_index = Some(index);
                         let Some(row) = selected_row(view) else { return; };
-                        match Effect::resolve_row(&row) {
+                        match resolve_row(&row) {
                             Ok((plugin, command)) => plugin_editor::configure(view, plugin, command, window, cx),
                             Err(error) => { report_project_error(view, "映像エフェクトを開けませんでした", error); cx.notify(); }
                         }
@@ -647,11 +569,10 @@ mod tests {
     use crate::document::{History, clip};
 
     #[test]
-    fn material_ids_reject_paths_missing_clips_and_indirect_cycles() {
+    fn material_ids_reject_missing_clips_and_indirect_cycles() {
         let mut project = crate::empty_timeline("test".into(), [64, 64], [30, 1], 0, 48000);
         let mut second = clip(2, "second", 0, 10, ClipKind::Image);
         let params = serde_json::json!({"inputs":{"mask":2}});
-        assert!(!valid_values(&serde_json::json!({"inputs":{"mask":"/tmp/input.png"}})));
         assert!(check_cycle(&project, 1, &params).is_err());
         second.plugin_effect = Some(Effect {
             plugin: "test.plugin".into(), command: "blend".into(), enabled: true,
@@ -661,6 +582,71 @@ mod tests {
         assert!(check_cycle(&project, 1, &params).unwrap_err().contains("循環"));
         project.tracks[0].clips[0].plugin_effect = None;
         check_cycle(&project, 1, &params).unwrap();
+    }
+
+    #[test]
+    fn input_paths_resolve_active_stacks_per_scene_and_sort_unique_sources() {
+        let mut project = crate::empty_timeline("test".into(), [64, 64], [30, 1], 0, 48000);
+        let image = |id, path: &str| {
+            let mut item = clip(id, "image", 0, 10, ClipKind::Image);
+            item.source = Some(path.into());
+            item
+        };
+        let mut primary = image(1, "z.png");
+        primary.plugin_effect = Some(Effect {
+            plugin: "test.plugin".into(), command: "blend".into(), enabled: false,
+            parameters: serde_json::json!({"inputs":{"mask":2}}),
+            stack: vec![EffectRow {
+                plugin: "test.plugin".into(), command: "blend".into(), enabled: true,
+                parameters: serde_json::json!({"inputs":{"mask":2,"overlay":3,"missing":4}}),
+            }],
+        });
+        let mut disabled = image(5, "disabled.gif");
+        disabled.plugin_effect = Some(Effect {
+            plugin: "test.plugin".into(), command: "blend".into(), enabled: false,
+            parameters: serde_json::json!({"inputs":{"mask":6}}), stack: vec![],
+        });
+        project.tracks[0].clips.extend([
+            image(2, "b.gif"), primary, image(3, "a.gif"), disabled, image(6, "unused.gif"),
+        ]);
+        let mut other = project.clone();
+        other.tracks[0].clips[0].source = Some("c.gif".into());
+        other.tracks[0].clips[1].plugin_effect.as_mut().unwrap().stack[0].parameters =
+            serde_json::json!({"inputs":{"overlay":3}});
+        other.tracks[0].clips.push(image(4, "unrelated.gif"));
+        other.tracks[0].clips.push(image(7, "background.png"));
+        let mut detached = crate::empty_timeline("unused".into(), [64, 64], [30, 1], 0, 48000);
+        detached.tracks[0].clips.push(image(1, "unused.png"));
+        let mut nested = detached.clone();
+        nested.tracks[0].clips[0].source = Some("nested.png".into());
+        let reference = |id, index| {
+            let mut item = clip(id, "scene", 0, 10, ClipKind::Video);
+            item.scene_ref = Some(index);
+            item
+        };
+        project.tracks[0].clips.extend([reference(8, 1), reference(9, 1)]);
+        other.tracks[0].clips.push(reference(8, 3));
+        project.additional_scenes.extend([other, detached, nested]);
+        let names = |active| collect_inputs(&project, active, false).into_iter().map(|p| p.path).collect::<Vec<_>>();
+        assert_eq!(names(0), ["a.gif", "b.gif", "background.png", "c.gif", "nested.png", "z.png"]);
+        assert_eq!(names(1), ["a.gif", "background.png", "c.gif", "nested.png", "z.png"]);
+        assert_eq!(names(2), ["unused.png"]);
+        assert!(collect_inputs(&project, 0, true).iter().any(|p| p.path == "unused.png"));
+    }
+
+    #[test]
+    fn background_stamps_cover_lookahead_and_repeated_placements_only() {
+        let mut project = crate::empty_timeline("test".into(), [64, 64], [30, 1], 0, 48000);
+        for (id, start) in [(1, 30), (2, 10)] {
+            let mut image = clip(id, "background", start, 10, ClipKind::Image);
+            image.source = Some("background.png".into());
+            project.tracks[0].clips.push(image);
+        }
+        let paths = input_paths(&project, 0);
+        let key = |frame, ahead| input_generation(&paths, frame, ahead);
+        assert_eq!(key(6, 3), key(40, 0));
+        assert_ne!(key(6, 3), key(7, 3));
+        assert_eq!(key(7, 3), key(39, 0));
     }
 
     #[test]
@@ -676,10 +662,33 @@ mod tests {
         std::fs::write(&path, b"old").unwrap();
         second.source = Some(path.to_string_lossy().into_owned());
         project.tracks[0].clips.extend([first, second]);
-        let before = input_generation(&project, 8);
+        let paths = input_paths(&project, 0);
+        let before = input_generation(&paths, 20, 0);
         std::fs::write(&path, b"changed").unwrap();
-        assert_ne!(before, input_generation(&project, 8));
+        assert_ne!(before, input_generation(&paths, 20, 0));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn disabling_shader_revokes_open_editor_and_pending_render() {
+        if !registry::isolated() { return; }
+        let id = "org.svvm.glow";
+        registry::install_bytes(include_bytes!("../../plugins/dist/org.svvm.glow.svvmp"), None).unwrap();
+        registry::set_enabled(id, true).unwrap();
+        let plugin = registry::enabled(id).unwrap();
+        let command = &plugin.manifest.commands[0];
+        let create = || new_effect(&plugin, command, serde_json::json!({}));
+        create().unwrap();
+        let generation = shader::Generation::current();
+        registry::set_enabled(id, false).unwrap();
+        assert!(create().is_err());
+        assert!(generation.check().is_err());
+        let output = plugin.dir.join("stale.mov");
+        assert!(shader::render_sources(
+            Some(&plugin), &plugin.dir.join(&command.entry), &Value::Null, &[], &output,
+            [4, 4], [24, 1], 1,
+        ).is_err());
+        assert!(!output.exists());
     }
 
     #[test]
@@ -697,7 +706,7 @@ mod tests {
             stack: Vec::new(),
         };
         let mut history = History::default();
-        let edit = effect.clone().attach(&project, 1).unwrap();
+        let edit = attach(effect.clone(), &project, 1).unwrap();
         history.execute(&mut project, edit).unwrap();
         let restored: Project = serde_json::from_value(serde_json::to_value(&project).unwrap()).unwrap();
         let image = &restored.tracks[0].clips[0];
@@ -718,25 +727,6 @@ mod tests {
         assert!(render(true).is_err());
         history.undo(&mut project).unwrap();
         assert_eq!(serde_json::to_value(project).unwrap(), original);
-    }
-    #[test]
-    fn effect_stack_reorders_removes_and_reads_legacy_data() {
-        let mut effect: Effect = serde_json::from_value(serde_json::json!({
-            "plugin":"first.plugin", "command":"first", "parameters":{}, "enabled":true
-        })).unwrap();
-        assert!(effect.push_row(EffectRow {
-            plugin: "second.plugin".into(), command: "second".into(),
-            parameters: serde_json::json!({}), enabled: true,
-        }));
-        assert!(effect.move_row(1, -1));
-        let saved = serde_json::to_value(&effect).unwrap();
-        assert_eq!(saved["stack"][0]["plugin"], "first.plugin");
-        let mut effect: Effect = serde_json::from_value(saved).unwrap();
-        assert_eq!(effect.plugin, "second.plugin");
-        assert!(effect.remove_row(0));
-        assert_eq!(effect.plugin, "first.plugin");
-        assert!(effect.has_enabled());
-        assert!(serde_json::to_value(effect).unwrap().get("stack").is_none());
     }
 
     #[test]

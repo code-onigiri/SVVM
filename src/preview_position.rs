@@ -1,6 +1,7 @@
 use super::{Gallery, schedule_preview};
 mod motion;
-use crate::document::{ClipKind, EditCommand, ItemReplacement, Keyframe, PositionValue, Project, TransformProperty};
+use crate::document::{ClipKind, EditCommand, ItemReplacement, PositionValue, Project, TransformProperty};
+use svvm_core::animation::Keyframe;
 use gpui::{Context, DispatchPhase, HitboxBehavior, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, div, point, prelude::*, px, rgb, rgba};
 
 const AXES: [TransformProperty; 2] = [TransformProperty::PositionX, TransformProperty::PositionY];
@@ -126,7 +127,7 @@ impl Drag {
                 PositionValue::Static(value)
             } else {
                 let interpolation = keys.iter().find(|key| key.frame == self.frame)
-                    .or_else(|| keys.first().filter(|key| matches!(key.interpolation, crate::document::InterpolationMode::GlobalEasing(_))))
+                    .or_else(|| keys.first().filter(|key| matches!(key.interpolation, svvm_core::animation::InterpolationMode::GlobalEasing(_))))
                     .map_or_else(Default::default, |key| key.interpolation);
                 PositionValue::Animated(Some(Keyframe { frame: self.frame, value, interpolation }))
             })
@@ -204,9 +205,7 @@ fn projection_at(project: &Project, clip: &crate::document::Clip, frame: u64) ->
             || camera.target_layer_end.is_some_and(|n| i > n)) && t.clips.iter().any(|c| c.id == clip.id)) {
         return Some((depth.projection()?, [0., 0.]));
     }
-    let ([x, y, z], focal) = camera.view_at(frame, project.width);
-    let distance = focal - (depth.z - z);
-    (distance > 1.).then(|| (focal / distance, [x, y]))
+    svvm_core::camera::CameraView::new(camera, frame, project.width).perspective(depth.z)
 }
 
 fn has_preview_item(project: &Project, clip: &crate::document::Clip, frame: u64) -> bool {
@@ -268,7 +267,8 @@ pub(super) fn handle(view: &Gallery, canvas: [f32; 2], zoom: f32, cx: &mut Conte
             let (w, h) = crate::export::shape_size(clip, shape, &view.project, frame);
             Some([w, h])
         } else if let Some(path) = &clip.source && matches!(clip.kind, ClipKind::Video | ClipKind::Image) {
-            let [w, h] = view.mesh_source_size.as_ref().filter(|(p, _, _)| p == path)?.1?;
+            let (width, height) = view.media_info(path)?.dimensions?;
+            let [w, h] = [width as f32, height as f32];
             let fit = if clip.native_image_size { 1. } else { (full[0]/w).min(full[1]/h) };
             Some([w*fit, h*fit])
         } else {
@@ -289,7 +289,7 @@ pub(super) fn handle(view: &Gallery, canvas: [f32; 2], zoom: f32, cx: &mut Conte
             let offset = |axis: usize| {
                 let p = 1 + 2*node + axis;
                 let keys = effect.channel(p);
-                if keys.is_empty() { data.values[p] } else { crate::document::sample_keys(keys, frame) }
+                if keys.is_empty() { data.values[p] } else { svvm_core::animation::sample_keys(keys, frame) }
             };
             let original = [offset(0), offset(1), 0., 0.];
             let target = view.preview_position_drag.as_ref().filter(|drag| matches!(drag.gesture,
@@ -478,8 +478,8 @@ pub(super) fn finish(view: &mut Gallery, event: &MouseUpEvent, cx: &mut Context<
         match result {
             Ok(summary) => {
                 super::schedule_autosave(view, cx);
-                view.motion_report = summary;
                 view.status = "軌跡を記録しました";
+                view.motion_report = format!("{}　{summary}", view.status).into();
             }
             Err(error) => {
                 super::report_project_error(view, "軌跡を記録できませんでした", error);
@@ -511,7 +511,8 @@ pub(super) fn finish(view: &mut Gallery, event: &MouseUpEvent, cx: &mut Context<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{History, InterpolationMode};
+    use crate::document::History;
+    use svvm_core::animation::InterpolationMode;
 
     #[test]
     fn handles_follow_visible_speech_and_never_target_expression_images() {
@@ -618,7 +619,7 @@ mod tests {
     #[test]
     fn preview_handles_snap_to_the_camera_center_and_ignore_hidden_depths() {
         let mut project = Project::sample();
-        project.camera = Some(crate::document::CameraSettings {
+        project.camera = Some(svvm_core::camera::CameraSettings {
             position: [50., -20., 100.], focal_length: 500., ..Default::default()
         });
         let mut clip = crate::document::clip(12, "target", 0, 10, ClipKind::Image);

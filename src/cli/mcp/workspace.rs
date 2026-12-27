@@ -45,6 +45,10 @@ pub(super) fn input(root: &Path, name: &str) -> Result<PathBuf, String> {
     scoped(root, Path::new(name), false, false)
 }
 
+pub(super) fn directory(root: &Path, name: &str) -> Result<PathBuf, String> {
+    scoped(root, Path::new(name), true, false)
+}
+
 pub(super) fn check_media(root: &Path, project: &mut Project) -> Result<(), String> {
     let check = |path: &str| scoped(root, Path::new(path), false, true).map(|_| ());
     for profile in project.voice_characters.values_mut() {
@@ -96,7 +100,7 @@ pub(super) fn check_media(root: &Path, project: &mut Project) -> Result<(), Stri
 
 pub(super) fn files(root: &Path, args: &Value) -> Result<Value, String> {
     let folder = match args["folder"].as_str() {
-        Some(name) => scoped(root, Path::new(name), true, false)?,
+        Some(name) => directory(root, name)?,
         None => root.to_owned(),
     };
     let mut files = Vec::new();

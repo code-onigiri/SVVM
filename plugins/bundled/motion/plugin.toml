@@ -1,0 +1,32 @@
+[plugin]
+id = "org.svvm.bundled.motion"
+name = "モーションレシピ"
+version = "1.0.0"
+author = "SVVM"
+description = "選択した字幕・図形に、個別に調整できる演出を重ねます。"
+api_version = 2
+permissions = ["lua"]
+capabilities = ["timeline.edit"]
+
+[[commands]]
+id = "apply"
+name = "モーションレシピを適用"
+kind = "lua"
+expose = true
+entry = "main.lua"
+description = "字幕または図形を１つ選択。既存のキーを上書きせず、同じアイテムに効果を追加します。"
+
+[[commands.parameters]]
+id = "recipe"
+name = "演出"
+type = "choice"
+choices = ["漫画ツッコミ", "一文字ずつ弾む", "残像スライド", "ネオン字幕", "縞抜き", "円周リピート"]
+default = "漫画ツッコミ"
+
+[[commands.parameters]]
+id = "frames"
+name = "動きの長さ（フレーム）"
+type = "int"
+min = 1
+max = 600
+default = 18

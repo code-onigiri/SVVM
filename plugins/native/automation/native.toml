@@ -1,0 +1,9 @@
+group = "MV・映像演出"
+order = 320
+label = "自動化・一括処理"
+status = "標準"
+cli = ["--bake-motion", "--detect-cuts", "--suggest-sfx", "--apply-sfx"]
+mcp = [
+    "svvm_detect_image", "svvm_detect_silence", "svvm_cut_silence", "svvm_dialogue_images",
+    "svvm_item_affine", "svvm_suggest_sfx", "svvm_live_suggest_sfx", "svvm_apply_sfx",
+]

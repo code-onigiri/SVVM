@@ -15,7 +15,7 @@ for filter in drawtext ass; do
     grep -qw "$filter" <<< "$filters" || { echo "Missing FFmpeg filter: $filter" >&2; exit 1; }
 done
 cargo build --locked -p svvm
-cargo test --locked -p svvm --bin svvm -- hardware::tests encoder_option_tests renders_gpu_alpha_media typewriter_uses_rounded_frame_times
+cargo test --locked --workspace -- hardware::tests encoder_option_tests renders_gpu_alpha_media typewriter_uses_rounded_frame_times
 svvm=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')/debug/svvm
 d=$(mktemp -d "${TMPDIR:-/tmp}/svvm-check.XXXXXXXX")
 trap 'rm -rf "$d"' EXIT

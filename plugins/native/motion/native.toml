@@ -1,0 +1,11 @@
+group = "基本編集"
+order = 130
+label = "キーフレーム・グラフ"
+status = "標準"
+cli = ["--set-keyframe-mode"]
+mcp = ["svvm_set_keyframe", "svvm_remove_keyframe"]
+
+[[editors]]
+order = 10
+label = "グラフエディター…"
+run = "curves::open"

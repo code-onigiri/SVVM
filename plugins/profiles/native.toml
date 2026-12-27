@@ -1,0 +1,8 @@
+id = "native"
+order = 0
+label = "SVVM"
+layout = "native"
+top_left = false
+key_navigation = true
+key_edit = true
+properties = ["x", "y", "z", "opacity", "scale", "rotation"]

@@ -1,0 +1,9 @@
+group = "基本編集"
+order = 120
+label = "字幕・文字演出"
+status = "標準"
+cli = ["--import-srt", "--export-srt", "--letter-motion", "--set-text-style", "--clear-text-style"]
+mcp = [
+    "svvm_add_text", "svvm_set_text", "svvm_set_text_style", "svvm_clear_text_style",
+    "svvm_import_subtitles", "svvm_export_subtitles", "svvm_align_captions",
+]

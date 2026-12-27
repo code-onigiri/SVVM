@@ -1,0 +1,7 @@
+id = "ae"
+order = 3
+label = "After Effects"
+layout = "keys"
+top_left = true
+key_navigation = true
+key_edit = true

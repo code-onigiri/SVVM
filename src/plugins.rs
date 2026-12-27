@@ -1,16 +1,22 @@
-//! Unified plugin API v1/v2 registration and validation. Commands produce regular, undoable timeline edits, never executable project data.
+//! Unified plugin API v1/v2/v3 registration and validation. Commands produce regular, undoable timeline edits, never executable project data.
 pub(crate) mod catalog;
 pub(crate) mod dev;
 mod external;
+mod runtime;
+pub(crate) mod worker;
 mod host;
+pub(crate) mod inspector;
 pub(crate) mod live;
 mod lua;
-pub(crate) use live::{Effect, render_effect};
+pub(crate) mod native;
+pub(crate) mod preview;
+pub(crate) use live::render_effect;
 pub(crate) mod registry;
 mod shader;
 mod wasm;
 pub(crate) use host::{apply_timeline, launch_plugin, launch_with_inputs};
 mod extensions;
+mod bundled;
 
 use crate::{
     Project,
@@ -18,6 +24,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use svvm_core::plugin::valid_id;
 use std::{
     collections::HashSet,
     fs,
@@ -35,6 +42,8 @@ pub(crate) struct Plugin {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest {
     pub plugin: Info,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspector: Option<inspector::Profile>,
     #[serde(default)]
     pub commands: Vec<Command>,
     #[serde(default)]
@@ -48,6 +57,12 @@ pub(crate) struct Info {
     pub name: String,
     pub version: String,
     pub api_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview_static: bool,
     #[serde(default)]
     pub author: String,
     #[serde(default)]
@@ -71,6 +86,8 @@ pub(crate) struct Command {
     pub entry: String,
     #[serde(default)]
     pub generator: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voice_report: bool,
     #[serde(default)]
     pub inputs: Vec<Input>,
     #[serde(default)]
@@ -112,19 +129,17 @@ pub(crate) struct Parameter {
     pub choices: Vec<String>,
 }
 
+pub(crate) fn assets() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut dir = exe.parent().ok_or("実行ファイルの場所が不明です。")?.to_owned();
+    if cfg!(test) && dir.ends_with("deps") { dir.pop(); }
+    if cfg!(target_os = "macos") && dir.ends_with("MacOS") { dir.pop(); dir.push("Resources"); }
+    Ok(dir.join("svvm-plugins"))
+}
+
 /// Safe mode disables third-party extension execution/discovery without changing installed state.
 pub(crate) fn safe_mode() -> bool {
     std::env::var_os("SVVM_SAFE_MODE").is_some_and(|value| value == "1")
-}
-
-pub(crate) fn valid_id(id: &str) -> bool {
-    id.len() <= 128
-        && id.split('.').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
-        })
 }
 
 fn label(s: &str) -> bool {
@@ -134,8 +149,41 @@ fn label(s: &str) -> bool {
 pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let manifest: Manifest = toml::from_str(text).map_err(|e| format!("plugin.toml: {e}"))?;
     let info = &manifest.plugin;
-    if !matches!(info.api_version, 1 | 2) {
+    if !matches!(info.api_version, 1..=3) {
         return Err(format!("未対応のプラグイン API: {}", info.api_version));
+    }
+    let standalone = |entry: &str, permission: &str| {
+        info.api_version == 3 && info.permissions.iter().any(|p| p == permission)
+            && label(entry) && !entry.starts_with('.') && !entry.contains(['/', '\\', ':'])
+            && !manifest.commands.iter().any(|c| c.entry == entry)
+    };
+    let frontend = info.capabilities.iter().any(|cap| cap == "ui.frontend");
+    if frontend != info.frontend.is_some() || info.frontend.as_ref().is_some_and(|entry| !standalone(entry, "process")) {
+        return Err("A UI frontend requires API 3, ui.frontend, process and its own executable".into());
+    }
+    let preview = info.capabilities.iter().any(|cap| cap == "preview.render");
+    if preview != info.preview.is_some() || info.preview.as_ref().is_some_and(|entry| {
+        !standalone(entry, "native") || entry == "plugin.toml" || Some(entry) == info.frontend.as_ref()
+    }) {
+        return Err("A preview engine requires API 3, preview.render, native and its own library".into());
+    }
+    if info.preview_static && !preview {
+        return Err("preview_static requires a preview engine".into());
+    }
+    let ui = info.capabilities.iter().any(|cap| cap == "ui.inspector");
+    if ui != manifest.inspector.is_some() || (ui && info.api_version < 3) {
+        return Err("[inspector] requires API 3 and ui.inspector".into());
+    }
+    if let Some(profile) = &manifest.inspector {
+        profile.validate()?;
+        if profile.id != info.id || !info.id.contains('.') || profile.actions.len() > 8
+            || profile.actions.iter().enumerate().any(|(i, action)| {
+                profile.actions[..i].contains(action) || (manifest.voice && action == "voice")
+                    || !manifest.commands.iter().any(|c| c.id == *action)
+            })
+        {
+            return Err("Invalid inspector owner or command binding".into());
+        }
     }
     if info.api_version == 1
         && (!info.capabilities.is_empty() || !info.dependencies.is_empty()
@@ -143,8 +191,8 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
     {
         return Err("SDK v1 manifests cannot declare SDK v2 fields".into());
     }
-    if info.api_version == 2 {
-        let known_permissions = ["process", "wasm", "lua", "shader", "audio.read", "asset.read", "file.read", "file.write"];
+    if info.api_version >= 2 {
+        let known_permissions = ["native", "process", "wasm", "lua", "shader", "audio.read", "asset.read", "file.read", "file.write"];
         if info.capabilities.iter().any(|v| !extensions::known(v))
             || info.permissions.iter().any(|v| !known_permissions.contains(&v.as_str()))
             || info.dependencies.iter().any(|v| !valid_id(v) || v == &info.id)
@@ -154,7 +202,7 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
             || info.platforms.iter().collect::<HashSet<_>>().len() != info.platforms.len()
             || info.permissions.iter().collect::<HashSet<_>>().len() != info.permissions.len()
         {
-            return Err("invalid SDK v2 capability, dependency, platform, or permission declaration".into());
+            return Err("invalid SDK capability, dependency, platform, or permission declaration".into());
         }
         if !info.platforms.is_empty() && !info.platforms.iter().any(|v| v == "any" || v == std::env::consts::OS) {
             return Err("plugin is not supported on this platform".into());
@@ -164,7 +212,7 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
         || !label(&info.name)
         || !label(&info.version)
         || manifest.commands.len() > 64
-        || (manifest.commands.is_empty() && !(info.api_version == 2 && info.capabilities.iter().any(|cap| cap == "presets")))
+        || (manifest.commands.is_empty() && !frontend && !preview && !ui && !(info.api_version >= 2 && info.capabilities.iter().any(|cap| cap == "presets")))
     {
         return Err("プラグインの ID・名前・バージョン・コマンド数を確認してください。".into());
     }
@@ -178,12 +226,13 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
             || cmd.entry.contains(['/', '\\'])
             || cmd.parameters.len() > 64
             || (cmd.generator && cmd.kind != "shader")
+            || (cmd.voice_report && (info.api_version < 2 || cmd.kind != "lua"))
             || (info.api_version == 1 && (!matches!(cmd.kind.as_str(), "external" | "wasm" | "lua" | "shader")
                 || !cmd.layout.is_empty() || cmd.expose))
         {
             return Err(format!("無効なコマンド: {}", cmd.id));
         }
-        if info.api_version == 2 {
+        if info.api_version >= 2 {
             extensions::validate(cmd, info, manifest.voice)?;
         }
         let mut input_ids = HashSet::new();
@@ -208,6 +257,7 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
         let mut fields = HashSet::new();
         for p in &cmd.parameters {
             let number = matches!(p.kind.as_str(), "int" | "float");
+            let mut choices = HashSet::new();
             if !valid_id(&p.id)
                 || !fields.insert(&p.id)
                 || !label(&p.name)
@@ -215,8 +265,8 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
                 || (p.kind == "file" && !matches!(cmd.kind.as_str(), "external" | "importer"))
                 || (!cmd.inputs.is_empty() && p.id == "inputs")
                 || [p.min, p.max].into_iter().flatten().any(|n| !number || !n.is_finite())
-                || p.choices.iter().any(|s| !label(s))
                 || (p.kind == "choice") == p.choices.is_empty()
+                || p.choices.iter().any(|s| !label(s) || !choices.insert(s))
                 || !p.accepts(&p.default)
             {
                 return Err(format!("無効なパラメーター: {}.{}", cmd.id, p.id));
@@ -339,6 +389,9 @@ fn entry_path(plugin: &Plugin, command: &Command) -> Result<PathBuf, String> {
     if !plugin.enabled || !plugin.manifest.commands.contains(command) {
         return Err("プラグインが無効です。".into());
     }
+    if plugin.dir.as_os_str().is_empty() {
+        return Ok(PathBuf::from(&command.entry));
+    }
     let entry = plugin.dir.join(&command.entry);
     if !entry.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return Err(format!("実行ファイルがありません: {}", entry.display()));
@@ -346,17 +399,126 @@ fn entry_path(plugin: &Plugin, command: &Command) -> Result<PathBuf, String> {
     Ok(entry)
 }
 
+// Lua only needs the size check. Other runners need the encoded bytes, but
+// must stop before buffering an oversized timeline.
+fn limited_input<W: std::io::Write>(input: &impl Serialize, output: W, runner: &str) -> Result<W, String> {
+    struct Budget<W>(usize, W);
+    impl<W: std::io::Write> std::io::Write for Budget<W> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.checked_sub(bytes.len()).ok_or(std::io::ErrorKind::InvalidData)?;
+            self.1.write_all(bytes)?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { self.1.flush() }
+    }
+    let mut writer = Budget(16 * 1024 * 1024, output);
+    serde_json::to_writer(&mut writer, input).map_err(|_| format!("{runner} input exceeds 16 MiB"))?;
+    Ok(writer.1)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReportTarget {
+    pub label: String,
+    pub frame: u64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Report {
+    pub message: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<ReportTarget>,
+}
+
+#[derive(Serialize)]
+struct VoiceTiming {
+    id: u64,
+    start_frame: u64,
+    duration_frames: u64,
+    character: String,
+}
+
+#[derive(Serialize)]
+struct VoiceReport {
+    frame_rate_num: u32,
+    frame_rate_den: u32,
+    voices: Vec<VoiceTiming>,
+}
+
+impl VoiceReport {
+    fn capture(scene: &Project, selected: &[u64]) -> Self {
+        let ids: HashSet<_> = selected.iter().copied().collect();
+        let voices = scene.tracks.iter().flat_map(|t| &t.clips).filter_map(|clip| {
+            let voice = clip.voice.as_ref()?;
+            if !ids.is_empty() && !ids.contains(&clip.id) { return None; }
+            Some(VoiceTiming {
+                id: clip.id, start_frame: clip.start_frame, duration_frames: clip.duration_frames,
+                character: voice.character.clone(),
+            })
+        }).collect();
+        Self { frame_rate_num: scene.frame_rate_num, frame_rate_den: scene.frame_rate_den, voices }
+    }
+
+    fn run(self, plugin: &Plugin, command: &Command, values: &Value, frame: u64) -> Result<Report, String> {
+        #[derive(Serialize)]
+        struct Input<'a> {
+            api_version: u32,
+            command: &'a str,
+            parameters: Value,
+            frame: u64,
+            timeline: VoiceReport,
+        }
+        if safe_mode() { return Err("プラグインはセーフモードでは実行できません。".into()); }
+        let lease = runtime::Lease::start(plugin)?;
+        let entry = entry_path(plugin, command)?;
+        let input = Input {
+            api_version: plugin.manifest.plugin.api_version, command: &command.id,
+            parameters: parameters(command, values)?, frame, timeline: self,
+        };
+        let reply = run_lua(plugin, command, &entry, &input, &lease)?;
+        lease.check(plugin)?;
+        if reply.get("steps").is_some() { return Err("発話集計から編集操作は実行できません。".into()); }
+        let message = reply["message"].as_str().filter(|s| !s.is_empty()).ok_or("集計結果がありません。")?
+            .chars().take(2000).collect();
+        let mut targets = Vec::new();
+        if let Some(raw) = reply.get("targets") {
+            let invalid = "発話集計の移動先が不正です。";
+            let list = raw.as_array().filter(|a| a.len() <= 2).ok_or(invalid)?;
+            let end = input.timeline.voices.iter().map(|v| v.start_frame.saturating_add(v.duration_frames)).max().unwrap_or(0);
+            for item in list {
+                let target = ReportTarget::deserialize(item).map_err(|_| invalid)?;
+                if !label(&target.label) || target.label.chars().count() > 12 || target.frame >= end {
+                    return Err(invalid.into());
+                }
+                targets.push(target);
+            }
+        }
+        Ok(Report { message, targets })
+    }
+}
+
+fn run_lua(plugin: &Plugin, command: &Command, entry: &Path, input: &impl Serialize, lease: &runtime::Lease) -> Result<Value, String> {
+    let source = if plugin.dir.as_os_str().is_empty() {
+        bundled::source(plugin, command)?
+    } else { lua::read(entry)? };
+    lua::evaluate(entry, &source, input, Some(lease.clone()))
+}
+
 pub(crate) fn run(plugin: &Plugin, command: &Command, input: &Value) -> Result<Value, String> {
     if safe_mode() {
         return Err("プラグインはセーフモードでは実行できません。".into());
     }
+    let lease = runtime::Lease::start(plugin)?;
     let entry = entry_path(plugin, command)?;
-    match command.kind.as_str() {
-        "external" => external::run(&entry, input),
+    let result = match command.kind.as_str() {
+        "native" => worker::call(plugin, command, input, &lease),
+        "external" => external::run(&entry, input, || lease.cancelled()),
         "wasm" => wasm::run(&entry, input),
-        kind if kind == "lua" || extensions::lua_kind(kind) => lua::run(&entry, input),
+        kind if kind == "lua" || extensions::lua_kind(kind) => run_lua(plugin, command, &entry, input, &lease),
         _ => Err("このコマンドは映像素材として実行してください。".into()),
-    }
+    }?;
+    lease.check(plugin)?;
+    Ok(result)
 }
 
 fn shader_clip(
@@ -395,7 +557,7 @@ fn shader_clip(
             ids.extend(selected.iter().skip(1).copied());
         }
         if (!cmd.inputs.is_empty() && ids.len() != cmd.inputs.len())
-            || (plugin.manifest.plugin.api_version == 2 && ids.is_empty())
+            || (plugin.manifest.plugin.api_version >= 2 && ids.is_empty())
             || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
             return Err("入力スロットごとに別の画像か動画を選択してください。".into());
         }
@@ -450,7 +612,7 @@ fn shader_clip(
     } else {
         params
     };
-    shader::render_sources(&entry_path(plugin, cmd)?, params, &sources, &output,
+    shader::render_sources(Some(plugin), &entry_path(plugin, cmd)?, params, &sources, &output,
         [scene.width, scene.height], fps, frames)?;
     let id = crate::cli::next_clip_id(scene)?;
     let mut clip = document::clip(id, &cmd.name, start, frames, ClipKind::Video);
@@ -467,13 +629,18 @@ pub(crate) fn execute(
     index: usize,
     frame: u64,
     selected: &[u64],
-) -> Result<(bool, String), String> {
+) -> Result<(bool, Report), String> {
     if safe_mode() {
         return Err("プラグインはセーフモードでは実行できません。".into());
     }
     if plugin.manifest.voice && command.id == "voice" {
         return Err("音声合成はキャラクター設定から使用してください。".into());
     }
+    if command.voice_report {
+        let scene = project.scene(index).ok_or("シーンがありません。")?;
+        return VoiceReport::capture(scene, selected).run(plugin, command, values, frame).map(|s| (false, s));
+    }
+    let lease = runtime::Lease::start(plugin)?;
     entry_path(plugin, command)?;
     let params = parameters(command, values)?;
     let dir = root.join(format!("generated-plugin-{}", crate::recovery::new_session_key()));
@@ -492,15 +659,16 @@ pub(crate) fn execute(
             project.validate()?;
             return Ok((true, String::new()));
         }
+        let mut input = json!({"api_version":plugin.manifest.plugin.api_version,"command":command.id,"parameters":params,"frame":frame,"selected_clip":selected.first(),"selected_clips":selected,"output_dir":dir});
+        extensions::prepare(command, &mut input, scene, selected, root)?;
         // Exclude unrelated scenes without cloning their tracks into the request.
         let others = std::mem::take(&mut scene.additional_scenes);
         let timeline = serde_json::to_value(&*scene);
         scene.additional_scenes = others;
-        let mut input = json!({"api_version":plugin.manifest.plugin.api_version,"command":command.id,"parameters":params,"frame":frame,"selected_clip":selected.first(),"selected_clips":selected,"output_dir":dir});
-        extensions::prepare(command, &mut input, scene, selected, root)?;
         input["timeline"] = timeline.map_err(|e| e.to_string())?;
         input["next_track_id"] = json!(crate::cli::next_track_id(scene).ok());
         let mut reply = run(plugin, command, &input)?;
+        drop(input);
         let message = reply["message"]
             .as_str()
             .unwrap_or_default()
@@ -531,16 +699,24 @@ pub(crate) fn execute(
             if !extensions::accepts_step(&command.kind, name, &step["arguments"], selected) {
                 return Err(format!("{} から許可されていない操作: {name}", command.kind));
             }
-            if command.kind != "external"
+            // Arbitrary effects can reference files and shaders. Only digest-checked
+            // built-ins may request these extra operations from the Lua sandbox.
+            let bundled_edit = plugin.dir.as_os_str().is_empty()
+                && matches!(name, "svvm_add_effect" | "svvm_set_text_style")
+                && step["arguments"]["clip_id"].as_u64().is_some_and(|id| selected.contains(&id));
+            if command.kind != "external" && !bundled_edit
                 && !matches!(
                     name,
                     "svvm_add_text"
+                        | "svvm_add_track"
                         | "svvm_add_shape"
                         | "svvm_set_transform"
                         | "svvm_set_keyframe"
                         | "svvm_remove_keyframe"
                         | "svvm_set_clip_remark"
                         | "svvm_set_clip_audio"
+                        | "svvm_set_voice_volume"
+                        | "svvm_align_captions"
                         | "svvm_set_clip_fade"
                         | "svvm_set_clip_echo"
                         | "svvm_set_track_flags"
@@ -565,7 +741,7 @@ pub(crate) fn execute(
         }
         crate::cli::plugin_edit(root, project, index, &reply["steps"])?;
         Ok((true, message))
-    })();
+    })().and_then(|reply| { lease.check(plugin)?; Ok(reply) });
     if files {
         if result.is_err() {
             let _ = fs::remove_dir_all(&dir);
@@ -573,7 +749,7 @@ pub(crate) fn execute(
             let _ = fs::remove_dir(&dir);
         }
     }
-    result
+    result.map(|(changed, message)| (changed, Report { message, targets: Vec::new() }))
 }
 
 #[cfg(test)]
@@ -598,19 +774,36 @@ min=0
 max=1
 "##;
     #[test]
+    fn plugin_input_budget_counts_escaped_json_and_stops_before_overflow() {
+        let limit = 16 * 1024 * 1024;
+        let mut text = "x".repeat(limit - 4);
+        text.push('\n');
+        let mut input = Value::String(text);
+        let bytes = limited_input(&input, Vec::new(), "plugin").unwrap();
+        assert_eq!(bytes.len(), limit);
+        assert!(bytes.ends_with(b"\\n\""));
+        drop(bytes);
+        let Value::String(text) = &mut input else { unreachable!() };
+        text.push('a');
+        let mut output = Vec::new();
+        assert_eq!(limited_input(&input, &mut output, "Wasm").unwrap_err(), "Wasm input exceeds 16 MiB");
+        assert!(output.len() <= limit);
+        assert!(limited_input(&input, std::io::sink(), "Lua").is_err());
+    }
+
+    #[test]
     fn example_commands_edit_only_the_active_scene() {
+        if !registry::isolated() { return; }
         let root = std::env::temp_dir().join(crate::recovery::new_session_key());
         fs::create_dir(&root).unwrap();
         for example in ["org.svvm.quickstart", "org.svvm.wasm-title", "org.svvm.lua-captions"] {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("plugins/examples")
                 .join(example);
-            let manifest = parse_manifest(&fs::read_to_string(dir.join("plugin.toml")).unwrap()).unwrap();
-            let mut plugin = Plugin {
-                dir,
-                manifest,
-                enabled: false,
-            };
+            let mut plugin = registry::fixture(&fs::read_to_string(dir.join("plugin.toml")).unwrap());
+            let entry = &plugin.manifest.commands[0].entry;
+            fs::copy(dir.join(entry), plugin.dir.join(entry)).unwrap();
+            plugin.enabled = false;
             let mut project = crate::empty_timeline("root".into(), [64, 64], [30, 1], 0, 48000);
             project.additional_scenes.push(project.clone());
             let args = json!({"text":"テスト字幕"});
@@ -658,6 +851,35 @@ permissions=["shader"]"#);
     }
 
     #[test]
+    fn inspector_is_owned_by_its_v3_plugin_and_requires_declared_actions() {
+        let text = r#"[plugin]
+id="org.example.inspector"
+name="Inspector"
+version="1"
+api_version=3
+capabilities=["ui.inspector"]
+[inspector]
+id="org.example.inspector"
+label="字幕"
+layout="stacked"
+top_left=false
+properties=["x","y"]
+rows=[{property="x",layout="paired"}]
+"#;
+        let manifest = parse_manifest(text).unwrap();
+        let plugin = Plugin { manifest, dir: Default::default(), enabled: true };
+        let catalog = crate::profiles::Catalog::from_plugins(std::slice::from_ref(&plugin));
+        assert_ne!(catalog.index("org.example.inspector"), 0);
+        let disabled = Plugin { enabled: false, ..plugin };
+        assert_eq!(crate::profiles::Catalog::from_plugins(&[disabled]).index("org.example.inspector"), 0);
+        for invalid in [text.replace("version=3", "version=2"), text.replace("ui.inspector", "presets"),
+            text.replacen("org.example.inspector", "org.example.other", 1), text.replace("property=\"x\"", "property=\"z\""),
+            format!("{text}actions=['undeclared']"), format!("{text}script='anything'")] {
+            assert!(parse_manifest(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn permissionless_presets_pack_can_have_no_commands() {
         let manifest = r#"[plugin]
 id="org.example.presets"
@@ -686,6 +908,37 @@ platforms=["linux","macos"]"#);
 dependencies=["org.example.test"]"#),
         ] {
             assert!(parse_manifest(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn choice_values_must_be_unique_across_sdk_versions() {
+        for version in 1..=3 {
+            let declarations = if version == 1 { "" } else {
+                "capabilities=['timeline.edit']\npermissions=['lua']"
+            };
+            let text = format!(r#"
+                [plugin]
+                id = "org.example.choice"
+                name = "Demo"
+                version = "1"
+                api_version = {version}
+                {declarations}
+                [[commands]]
+                id = "draw"
+                name = "Draw"
+                kind = "lua"
+                entry = "draw.lua"
+                [[commands.parameters]]
+                id = "mode"
+                name = "Mode"
+                type = "choice"
+                default = "fade"
+                choices = ["cut", "fade", "zoom"]
+            "#);
+            let manifest = parse_manifest(&text).unwrap();
+            assert_eq!(parameters(&manifest.commands[0], &json!({})).unwrap(), json!({"mode":"fade"}));
+            assert!(parse_manifest(&text.replace("zoom", "cut")).is_err());
         }
     }
 

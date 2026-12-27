@@ -1,0 +1,18 @@
+[plugin]
+id = "org.svvm.bundled.commentary"
+name = "ゆっくり実況"
+version = "1.4.0"
+author = "SVVM"
+description = "話者別の発話時間・比率と、セリフ間の空白・重なりを集計します。未選択ならシーン全体が対象です。"
+api_version = 2
+permissions = ["lua"]
+capabilities = ["timeline.edit"]
+
+[[commands]]
+id = "commentary"
+name = "話者別の発話時間・比率"
+kind = "lua"
+voice_report = true
+expose = true
+entry = "main.lua"
+description = "話者別の発話時間・比率と、セリフ間の空白・重なりを集計します。未選択ならシーン全体が対象です。"

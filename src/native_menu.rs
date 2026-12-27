@@ -31,7 +31,7 @@ type Run = Rc<dyn Fn(&mut Gallery, &mut Window, &mut Context<Gallery>)>;
 
 #[derive(Default)]
 pub(crate) struct NativeMenus {
-    key: Option<u64>,
+    pub(crate) key: Option<u64>,
     commands: Vec<Run>,
     /// Command index, and whether the editor already handles the keystroke itself.
     shortcuts: HashMap<SharedString, (usize, bool)>,
@@ -234,19 +234,27 @@ pub(crate) fn run(view: &mut Gallery, &NativeCommand(index): &NativeCommand, win
     let Some(run) = view.native_menus.commands.get(index).cloned() else { return };
     view.open_menu = None;
     run(view, window, cx);
+    // Playback skips menu sync unless a command invalidates the cached checkmarks.
+    if view.is_playing {
+        view.native_menus.key = None;
+    }
     cx.notify();
 }
 
 fn menus(view: &Gallery) -> Vec<(&'static str, Builder)> {
-    vec![
-        ("SVVM", app_menu()),
-        ("ファイル", file_menu(view)),
-        ("編集", edit_menu(view)),
-        ("レイアウト", layout_menu(view)),
-        ("ツール", tools_menu(view)),
-        (WINDOW_MENU, window_menu()),
-        ("ヘルプ", help_menu(view)),
-    ]
+    use menu_ui::Header::*;
+    let mut menus = vec![("SVVM", app_menu())];
+    for header in view.inspector_profile().menus {
+        if header == Help { menus.push((WINDOW_MENU, window_menu())); }
+        menus.push(match header {
+            File => ("ファイル", file_menu(view)),
+            Edit => ("編集", edit_menu(view)),
+            Layout => ("レイアウト", layout_menu(view)),
+            Tools => ("ツール", tools_menu(view)),
+            Help => ("ヘルプ", help_menu(view)),
+        });
+    }
+    menus
 }
 
 fn app_menu() -> Builder {
@@ -263,43 +271,45 @@ fn app_menu() -> Builder {
 }
 
 fn file_menu(view: &Gallery) -> Builder {
-    let selected = view.selected_clip.is_some();
+    let enabled = |package| view.packages.enabled(package);
+    let selected = enabled("library") && view.selected_clip.is_some();
     let scenes = std::iter::once(view.project.title.clone())
         .chain(view.project.additional_scenes.iter().map(|scene| scene.title.clone()))
         .enumerate();
     Builder::default()
         .keyed("新規プロジェクト…", Some("Ctrl+N"), true, project_open::create)
         .keyed("プロジェクトを開く…", view.open_shortcut().then_some("Ctrl+O"), true, project_open::open)
-        .item("PSD・OBS・AviUtl・音声合成を変換…", true, project_open::convert)
+        .item("PSD・OBS・AviUtl・音声合成を変換…", file_menu::can_convert(view), project_open::convert)
         .keyed("上書き保存", Some("Ctrl+S"), true, |view, window, cx| save_project(view, window, cx, false))
         .keyed("名前を付けて保存…", Some("Ctrl+Shift+S"), true, |view, window, cx| save_project(view, window, cx, true))
         .separator()
-        .item("書き出し…", true, export_dialog::open)
+        .item("書き出し…", enabled("publish"), export_dialog::open)
         .item("動画設定…", true, project_open::edit_video_info)
-        .item("素材を読み込む…", true, |view, _, cx| open_media_import(view, None, "素材を読み込む", cx))
-        .check("複数素材を横に並べる", view.horizontal_media, true, |view, _, _| {
+        .item("素材を読み込む…", enabled("library"), |view, _, cx| open_media_import(view, None, "素材を読み込む", cx))
+        .item("クリップボードの画像を追加", view.packages.enabled("library"), crate::media_import::paste_image)
+        .check("複数素材を横に並べる", view.horizontal_media, enabled("library"), |view, _, _| {
             view.horizontal_media = !view.horizontal_media;
             save_workspace(view);
         })
-        .item("欠落素材を再リンク…", true, relink_editor::open)
+        .item("欠落素材を再リンク…", enabled("library"), relink_editor::open)
         .separator()
-        .item("YMM4互換コピーを保存…", true, |view, _, cx| ymmp_actions::save_copy(view, false, cx))
-        .item("YMM4用に素材もコピー（合成音声を固定）…", true, |view, _, cx| ymmp_actions::save_copy(view, true, cx))
+        .item("YMM4互換コピーを保存…", enabled("interchange"), |view, _, cx| ymmp_actions::save_copy(view, false, cx))
+        .item("YMM4用に素材もコピー（合成音声を固定）…", enabled("interchange"), |view, _, cx| ymmp_actions::save_copy(view, true, cx))
         .separator()
         .submenu("フレーム画像", Builder::default().fold(FRAME_IMAGE_ACTIONS, |menu, (label, extension, alpha)| {
-            menu.item(label, true, move |view, _, cx| capture_current_frame(view, extension, alpha, cx))
+            menu.item(label, enabled("publish"), move |view, _, cx| capture_current_frame(view, extension, alpha, cx))
         }))
         .submenu("字幕", Builder::default()
-            .item("字幕を読み込む（SRT・SUB・SBV・VTT）…", true, srt_actions::import)
-            .item("字幕から音声を生成…", !view.dialogue_busy, |view, _, cx| srt_actions::import_voice(view, false, cx))
-            .item("YMMPのセリフを時刻どおりに再合成…", !view.dialogue_busy, |view, _, cx| srt_actions::import_voice(view, true, cx))
-            .item("字幕を書き出す（SRT・SUB・SBV・VTT）…", true, srt_actions::export))
+            .item("字幕を読み込む（SRT・SUB・SBV・VTT・LRC・ASS）…", enabled("text"), srt_actions::import)
+            .item("字幕から音声を生成…", file_menu::can_import_voice(view, false), |view, _, cx| srt_actions::import_voice(view, false, cx))
+            .item("YMMPのセリフを時刻どおりに再合成…", file_menu::can_import_voice(view, true), |view, _, cx| srt_actions::import_voice(view, true, cx))
+            .item("字幕を書き出す（SRT・SUB・SBV・VTT・LRC・ASS）…", enabled("text"), srt_actions::export))
         .submenu("テンプレート", Builder::default()
             .item("選択をテンプレートとして保存…", selected, template_actions::save)
-            .item("再生位置にテンプレートを挿入…", true, template_actions::insert)
-            .item("テンプレートの効果だけを追加…", selected, template_actions::add_effects)
-            .item("シーンをテンプレートとして保存…", true, |view, _, cx| template_actions::save_scene(view, view.active_scene_index, cx))
-            .item("シーンテンプレートを挿入…", true, template_actions::insert_scene))
+            .item("再生位置にテンプレートを挿入…", enabled("library"), template_actions::insert)
+            .item("テンプレートの効果だけを追加…", selected && enabled("effects"), template_actions::add_effects)
+            .item("シーンをテンプレートとして保存…", enabled("library"), |view, _, cx| template_actions::save_scene(view, view.active_scene_index, cx))
+            .item("シーンテンプレートを挿入…", enabled("library"), template_actions::insert_scene))
         .submenu("シーン", Builder::default()
             .fold(scenes, |menu, (index, name)| menu.check(&name, index == view.active_scene_index, true, move |view, _, cx| {
                 switch_active_scene(view, index, cx);
@@ -309,13 +319,14 @@ fn file_menu(view: &Gallery) -> Builder {
         .fold((!view.recoveries.is_empty()).then(|| {
             Builder::default().fold(view.recoveries.iter(), |menu, entry| {
                 let path = entry.path.clone();
-                menu.item(format!("復旧データを読み込む（{}）", entry.label), true,
-                    move |view, window, cx| load_recovery(view, path.clone(), window, cx))
+                menu.item(entry.label(), true,
+                    move |view, window, cx| project_open::load_recovery(view, &path, window, cx))
             })
         }), |menu, recoveries| menu.submenu("復旧データ", recoveries))
 }
 
 fn edit_menu(view: &Gallery) -> Builder {
+    let enabled = |package| view.packages.enabled(package);
     use EditorCommand::*;
     let has_clip = view.selected_clip.is_some();
     let voice_clip = selected_clip_in_project(view)
@@ -338,6 +349,10 @@ fn edit_menu(view: &Gallery) -> Builder {
             (SeekEnd, "末尾に移動", None, true),
             (SeekEditPoint { forward: false }, "前の編集点へ", Some("Ctrl+←"), true),
             (SeekEditPoint { forward: true }, "次の編集点へ", Some("Ctrl+→"), true),
+            (SeekDialogue { forward: false, review: false }, "前のセリフへ", Some("Ctrl+Shift+↑"), enabled("dialogue")),
+            (SeekDialogue { forward: true, review: false }, "次のセリフへ", Some("Ctrl+Shift+↓"), enabled("dialogue")),
+            (SeekDialogue { forward: false, review: true }, "前の校正待ち字幕へ", Some("Shift+PageUp"), enabled("dialogue")),
+            (SeekDialogue { forward: true, review: true }, "次の校正待ち字幕へ", Some("Shift+PageDown"), enabled("dialogue")),
             (StepFrame { forward: false }, "前のフレームへ", None, true),
             (StepFrame { forward: true }, "次のフレームへ", None, true),
             (StepSecond { forward: false }, "1秒戻る", None, true),
@@ -358,26 +373,26 @@ fn edit_menu(view: &Gallery) -> Builder {
     let items = Builder::default()
         .fold(item_commands(view), command)
         .separator()
-        .item("アイテムのテキストを編集…", !view.inspector_visible || caption_edit_label(view).is_some(), focus_item_text_edit)
-        .keyed("検索…", Some("Ctrl+F"), true, |view, window, cx| search_editor::open(view, false, window, cx))
-        .keyed("置換…", Some("Ctrl+H"), true, |view, window, cx| search_editor::open(view, true, window, cx));
+        .item("アイテムのテキストを編集…", enabled("text") && (!view.inspector_visible || caption_edit_label(view).is_some()), focus_item_text_edit)
+        .keyed("検索…", Some("Ctrl+F"), enabled("library"), |view, window, cx| search_editor::open(view, false, window, cx))
+        .keyed("置換…", Some("Ctrl+H"), enabled("library"), |view, window, cx| search_editor::open(view, true, window, cx));
     let voice = Builder::default()
-        .item("セリフ入力へ移動", true, |view, window, cx| focus_dialogue(view, window, cx))
-        .item("キャラクター設定…", true, character_editor::open)
-        .item("音声をボイスとして追加…", !view.dialogue_busy, dialogue::import_recording)
-        .item("キャラクターの既定値に反映…", voice_clip, character_editor::from_voice)
+        .item("セリフ入力へ移動", enabled("dialogue"), |view, window, cx| focus_dialogue(view, window, cx))
+        .item("キャラクター設定…", enabled("speech"), character_editor::open)
+        .item("音声をボイスとして追加…", enabled("dialogue") && enabled("recording") && !view.dialogue_busy, dialogue::import_recording)
+        .item("キャラクターの既定値に反映…", enabled("speech") && voice_clip, character_editor::from_voice)
         .fold(dialogue::RESTORE, |menu, (label, part)| {
-            menu.item(label, has_clip && view.project.voice_characters.values()
+            menu.item(label, enabled("dialogue") && has_clip && view.project.voice_characters.values()
                 .any(|profile| profile.defaults().is_some_and(|d| d.has(part))),
                 move |view, window, cx| dialogue::restore(view, part, window, cx))
         })
-        .item("字幕をテキストに分離", dialogue::can_separate(view), dialogue::separate)
-        .item("ボイスから表情アイテムを作成", voice_clip, dialogue::create_faces)
+        .item("字幕をテキストに分離", enabled("dialogue") && enabled("text") && dialogue::can_separate(view), dialogue::separate)
+        .item("ボイスから表情アイテムを作成", enabled("dialogue") && enabled("portrait") && voice_clip, dialogue::create_faces)
         .separator()
         .fold([("話者を順に切り替え", false, true), ("前の話者へ", true, false), ("次の話者へ", false, false)],
-            |menu, (label, prev, wrap)| menu.item(label, speakers, move |view, _, cx| dialogue::change_speaker(view, prev, wrap, cx)))
+            |menu, (label, prev, wrap)| menu.item(label, enabled("dialogue") && speakers, move |view, _, cx| dialogue::change_speaker(view, prev, wrap, cx)))
         .with_keys(format!("{}追加してシーク", if view.seek_after_voice { "✓ " } else { "　 " }),
-            keystroke("Ctrl+M").map(|keys| Keys(keys, true)), true, |view, _, cx| dialogue::toggle_seek(view, cx));
+            keystroke("Ctrl+M").map(|keys| Keys(keys, true)), enabled("dialogue"), |view, _, cx| dialogue::toggle_seek(view, cx));
     let timeline = Builder::default()
         .item("シーンを追加", true, |view, _, cx| create_scene(view, cx))
         .item("シーンの名前を変更", true, |view, window, cx| field_editor::open(view, view.active_scene_index, window, cx))
@@ -408,6 +423,10 @@ fn layout_menu(view: &Gallery) -> Builder {
                 menu.check(item.name(), checked, true, move |view, _, cx| set_theme(view, item, cx))
             }))
         .separator()
+        .submenu("UI・プロパティの表示", Builder::default()
+            .fold(view.inspector_profiles.profiles.iter().enumerate(), |menu, (i, profile)| {
+                menu.check(&profile.label, view.inspector_profile_index == i, true, move |view, _, _| view.choose_inspector(i))
+            }))
         .check("ツールのタイトルを表示", view.tool_titles_visible, true, |view, _, _| {
             view.tool_titles_visible = !view.tool_titles_visible;
             save_workspace(view);
@@ -420,7 +439,7 @@ fn layout_menu(view: &Gallery) -> Builder {
             view.always_show_scene_tabs = !view.always_show_scene_tabs;
             save_workspace(view);
         })
-        .check("セリフを1行にまとめて表示", view.compact_dialogue, true, toggle_compact_dialogue)
+        .check("セリフを1行にまとめて表示", view.compact_dialogue, view.packages.enabled("dialogue"), toggle_compact_dialogue)
         .check("アイテムパネルを左に配置", side == Some(workspace::InspectorDock::Left), true,
             |view, _, cx| set_inspector_dock(view, workspace::InspectorDock::Left, cx))
         .check("アイテムパネルを右に配置", side == Some(workspace::InspectorDock::Right), true,
@@ -440,46 +459,38 @@ fn tools_menu(view: &Gallery) -> Builder {
     });
     Builder::default()
         .fold(dock::PANES, |menu, pane| {
-            menu.check(pane.title(), pane.visible(view), true, move |view, _, cx| pane.set_visible(view, !pane.visible(view), cx))
+            let available = match pane {
+                EditorPane::Dialogue => enabled("dialogue"),
+                EditorPane::Media => enabled("library"),
+                _ => true,
+            };
+            menu.check(pane.title(), pane.visible(view), available, move |view, _, cx| pane.set_visible(view, !pane.visible(view), cx))
         })
         .separator()
         .check("プロキシを使ってプレビュー", preview_queue::proxy_enabled(view), true, preview_queue::toggle_proxy)
-        .item("グラフエディター…", enabled("motion"), curves::open)
-        .item("3Dカメラ…", enabled("camera"), camera::open)
-        .item("モーショントラッキング…", enabled("acting"), tracking::open)
-        .item("音声ミキサー…", enabled("audio"), mixer::open)
-        .item("文字起こし（Whisper）…", enabled("transcription"), transcribe::open)
-        .item("書き出しキュー…", enabled("publish"), render_queue::open)
+        .check("FFmpegのみでプレビュー", preview_queue::ffmpeg_only(view), true, preview_queue::toggle_backend)
+        .fold(NATIVE_EDITORS, |menu, &(id, label, run)| menu.item(label, enabled(id), run))
         .separator()
         .item("制作ツール・外部連携…", true, production_tools::open)
-        .item("Spine 立ち絵…", enabled("portrait"), spine::open)
-        .item("OBS ホットキー…", enabled("recording"), obs_keys::open)
-        .item("台本のクラウド同期…", enabled("dialogue"), cloud_sync::open)
-        .item("プラグイン管理…", !view.plugin_busy, plugin_editor::open)
+        .fold(NATIVE_CONNECTIONS, |menu, &(id, label, run)| menu.item(label, enabled(id), run))
+        .item("プラグイン管理…", true, plugin_editor::open)
         .fold(plugins, |menu, (plugin, command)| {
             let label = format!("{} / {}…", plugin.manifest.plugin.name, command.name);
-            let (id, command) = (plugin.manifest.plugin.id.clone(), command.id.clone());
-            // Look the plugin up when chosen: an update can keep the title but change the manifest.
-            menu.item(label, !view.plugin_busy, move |view, window, cx| {
-                let Some(plugin) = view.plugin_menu.iter().find(|p| p.enabled && p.manifest.plugin.id == id).cloned() else { return };
-                let Some(command) = plugin.manifest.commands.iter().find(|c| c.id == command).cloned() else { return };
-                view.plugin_effect_index = None;
-                plugin_editor::configure(view, plugin, command, window, cx);
-            })
+            menu.item(label, !view.plugin_busy, plugin_editor::menu_action(plugin, command))
         })
         .separator()
-        .item("キャラクター設定…", true, character_editor::open)
+        .item("キャラクター設定…", enabled("speech"), character_editor::open)
         .item("読み上げ辞書…", enabled("speech"), character_editor::open_pronunciation)
-        .item("話者設定を読み込む…", true, |view, _, cx| load_voice_characters(view, cx))
+        .item("話者設定を読み込む…", enabled("speech"), |view, _, cx| load_voice_characters(view, cx))
         .separator()
         .item("セリフ・字幕一覧…", enabled("dialogue"), script_list::open)
-        .item("台本を作成…", true, |view, window, cx| scenario_editor::open(view, Vec::new(), window, cx))
-        .item("台本を開く…", true, dialogue::open_scenario_draft)
-        .item("セリフ入力へ移動", true, |view, window, cx| focus_dialogue(view, window, cx))
+        .item("台本を作成…", enabled("dialogue"), |view, window, cx| scenario_editor::open(view, Vec::new(), window, cx))
+        .item("台本を開く…", enabled("dialogue"), dialogue::open_scenario_draft)
+        .item("セリフ入力へ移動", enabled("dialogue"), |view, window, cx| focus_dialogue(view, window, cx))
         .separator()
         .item("欠落素材を再リンク…", enabled("library"), relink_editor::open)
         .item("口パク立ち絵を作成…", enabled("portrait") && can_create_mouth(view), mouth_editor::open)
-        .item("書き出し…", true, export_dialog::open)
+        .item("書き出し…", enabled("publish"), export_dialog::open)
 }
 
 const WINDOW_MENU: &str = "ウィンドウ";
@@ -551,8 +562,8 @@ fn help_menu(view: &Gallery) -> Builder {
         .item("コマンド検索…", view.packages.enabled("workspace"), plugin_editor::search_commands)
         .item("基本操作…", true, |view, _, _| view.help_page = Some(HelpPage::QuickStart))
         .item("キーボードショートカット…", true, |view, _, _| view.help_page = Some(HelpPage::Shortcuts))
-        .item("ショートカット設定を読み込む…", true, import_shortcuts)
-        .item("既定のショートカットに戻す", true, reset_shortcuts)
+        .item("ショートカット設定を読み込む…", view.packages.enabled("workspace"), import_shortcuts)
+        .item("既定のショートカットに戻す", view.packages.enabled("workspace"), reset_shortcuts)
 }
 
 #[cfg(test)]

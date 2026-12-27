@@ -45,7 +45,8 @@ TESTS = [
      'validates_sdk_v2_declarations_and_permissions',
      'registration_binds_permissions_layout_and_path_free_slots',
      'sdk_v2_mcp_requires_per_command_exposure',
-     'material_ids_reject_paths_missing_clips_and_indirect_cycles',
+     'disabled_effects_preserve_unknown_parameters_but_reject_invalid_references',
+     'material_ids_reject_missing_clips_and_indirect_cycles',
      'replacement_of_secondary_material_invalidates_preview',
      'mixes_still_and_video_slots_across_ordered_passes_and_seeks',
      'generated_title_and_keys_are_single_reversible_edits',
@@ -88,7 +89,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('binary', nargs='?', type=Path, default=os.getenv('SVVM', REPO / 'target/debug/svvm'))
     p.add_argument('--out', type=Path, help='new directory to create (default: persistent temporary directory)')
-    p.add_argument('--test-bin', type=Path, help='matching Rust svvm test executable instead of cargo test --offline')
+    p.add_argument('--test-bin', type=Path, action='append', help='repeat for svvm and svvm_core test executables instead of cargo test --offline')
     args = p.parse_args()
     if not sys.platform.startswith('linux'):
         p.error('this suite targets Linux')
@@ -137,13 +138,14 @@ def main():
         print(f'{stage}: PASS {description}\n   Limit: {LIMITS[stage]}', flush=True)
 
     names = sum(TESTS, [])
-    command = ([args.test_bin.resolve(strict=True)] if args.test_bin else
-               ['cargo', 'test', '--locked', '--offline', '--bin', 'svvm', '--'])
+    commands = ([[binary.resolve(strict=True)] for binary in args.test_bin] if args.test_bin else
+                [['cargo', 'test', '--locked', '--offline', '--workspace', '--']])
     log = root / 'rust-tests.log'
     with log.open('w') as output:
-        tests = subprocess.run([*command, '--color', 'never', '--format', 'pretty', '--test-threads=1', *names],
-                               cwd=REPO, env=env, stdout=output, stderr=subprocess.STDOUT)
-    check(tests.returncode == 0, f'focused Rust tests failed: {log}')
+        for command in commands:
+            tests = subprocess.run([*command, '--color', 'never', '--format', 'pretty', '--test-threads=1', *names],
+                                   cwd=REPO, env=env, stdout=output, stderr=subprocess.STDOUT)
+            check(tests.returncode == 0, f'focused Rust tests failed: {log}')
     ran = re.findall(r'^test (?:\S+::)?(\w+) \.\.\. ok$', log.read_text(), re.M)
     check(sorted(ran) == sorted(names), f'missing, ignored or ambiguous Rust tests: {set(names) ^ set(ran)}; see {log}')
 

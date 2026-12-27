@@ -1,11 +1,35 @@
 [
   {
+    "id": "org.svvm.atmosphere",
+    "name": "天候・空気感",
+    "version": "1.0.0",
+    "description": "画像や動画に雨、雪、流れる霧、陽炎、古いフィルムのほこりと傷、光芒を重ねます。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.atmosphere.svvmp",
+    "sha256": "acf6e622b772cc75914667781a9a4a5376707a6acfadf4d8147af54d6c82d250"
+  },
+  {
+    "id": "org.svvm.backdrops",
+    "name": "実況用の背景・集中線",
+    "version": "1.0.0",
+    "description": "素材なしで透過集中線、漫画の吹き出し、動く方眼・市松模様・放射背景を生成します。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.backdrops.svvmp",
+    "sha256": "7f0192c0f60edbe52bbd9b263dd00776bf6a4dee77a8a47ed6e0c47d2bc60bd9"
+  },
+  {
     "id": "org.svvm.espeak",
     "name": "eSpeak NG 音声",
     "version": "1.0.0",
     "description": "システムにインストールした espeak-ng で音声を合成します。",
     "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.espeak.svvmp",
     "sha256": "5d4d4210f465e9328b55e2366a2792cd0fc91d4df209454fb1206e75c681abb5"
+  },
+  {
+    "id": "org.svvm.glass",
+    "name": "ガラス・屈折加工",
+    "version": "1.0.0",
+    "description": "画像や動画に重力レンズ、カットガラス、ドロステ効果、リキッドガラス、水滴、鏡面タイルを適用します。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.glass.svvmp",
+    "sha256": "99fad79e3ddbd07bdd3a4005b6f50e29ce8034eab7319398a24fd02a747125f2"
   },
   {
     "id": "org.svvm.glow",
@@ -22,6 +46,22 @@
     "description": "区切り文字ごとに字幕を分け、再生位置から順に配置します。",
     "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.lua-captions.svvmp",
     "sha256": "98c264845a8d1b57bf0253daace992170b6b1e4f4b78a6e06635886153f3f100"
+  },
+  {
+    "id": "org.svvm.optics",
+    "name": "レンズ・光学加工",
+    "version": "1.0.0",
+    "description": "画像や動画に万華鏡、波紋、極座標変換、ブラウン管、ミニチュア風ぼかし、放射状ブラーをかけます。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.optics.svvmp",
+    "sha256": "318cc3cac5bdb876f7ae5a42e4871b42da34c2dbaf761aa02446a05fd319b34b"
+  },
+  {
+    "id": "org.svvm.print",
+    "name": "印刷・イラスト加工",
+    "version": "1.0.0",
+    "description": "漫画の網点、クロスハッチング、ドット絵、サーモグラフィー、二色刷り、切り絵風の加工を画像や動画に適用します。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.print.svvmp",
+    "sha256": "f3a87eb6887b40bf896ccc31fdeb0ac98f421246187403c7b4b40d0c7d69cacf"
   },
   {
     "id": "org.svvm.quickstart",
@@ -48,6 +88,14 @@
     "sha256": "a18c7616fbf44a675f50f74e0cfd4f97a248d1a671387c1f6a6853774766317b"
   },
   {
+    "id": "org.svvm.stylize",
+    "name": "漫画・レトロ加工",
+    "version": "1.0.0",
+    "description": "画像や動画に網点トーン、減色ディザ、輪郭発光をかけます。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.stylize.svvmp",
+    "sha256": "1c137dec45c0ff83d5be75b22349f0940073cf2024655761ce6410d9334310fa"
+  },
+  {
     "id": "org.svvm.wasm-title",
     "name": "WASM テキスト",
     "version": "1.0.0",
@@ -70,5 +118,13 @@
     "description": "選択したPCM 16-bit WAVを増幅してタイムラインに追加します。",
     "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.wavgain.svvmp",
     "sha256": "ed60365ff55fee5bbe083a83739be1cb5da6414de952e5f39131492a74f4743a"
+  },
+  {
+    "id": "org.svvm.wipes",
+    "name": "場面転換・ワイプ",
+    "version": "1.0.0",
+    "description": "2つの映像をページめくり、時計回りのワイプ、ブラインド、スライド、ピクセルディゾルブで切り替えます。",
+    "url": "https://raw.githubusercontent.com/code-onigiri/SVVM/main/plugins/dist/org.svvm.wipes.svvmp",
+    "sha256": "811e0e394c1edfa76c0e057249c76fa77bc0f07db92852d620de1cd690389106"
   }
 ]

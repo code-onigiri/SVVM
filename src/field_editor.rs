@@ -1,5 +1,6 @@
 use super::{Gallery, file_button, schedule_autosave};
-use crate::document::{EditCommand, InterpolationMode, Motion, TransformProperty};
+use crate::document::{EditCommand, TransformProperty};
+use svvm_core::animation::{InterpolationMode, Motion};
 use dynamic_aero2_for_gpui::{Palette, controls, text_input::{TextInput, TextInputEvent}};
 use gpui::{App, Context, DispatchPhase, Entity, FocusHandle, Focusable, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Subscription, Window, div, prelude::*, px, rgba};
 

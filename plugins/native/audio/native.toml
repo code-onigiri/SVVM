@@ -1,0 +1,15 @@
+group = "基本編集"
+order = 160
+label = "ミキサー・スペクトラム"
+status = "標準"
+cli = ["--waveform", "--set-clip-audio", "--set-audio-track", "--set-clip-echo", "--set-clip-fade"]
+mcp = [
+    "svvm_waveform", "svvm_set_clip_audio", "svvm_set_audio_track", "svvm_set_clip_echo",
+    "svvm_set_clip_fade", "svvm_set_mixer", "svvm_bleep", "svvm_equalizer", "svvm_export_stems",
+    "svvm_set_voice_volume",
+]
+
+[[editors]]
+order = 40
+label = "音声ミキサー…"
+run = "mixer::open"

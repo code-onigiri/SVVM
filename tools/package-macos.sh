@@ -13,6 +13,7 @@ resources="$contents/Resources"
 icons="$work/SVVM.iconset"
 mkdir -p "$contents/MacOS" "$resources/licenses" "$icons" dist
 install -m 755 "$binary" "$contents/MacOS/svvm"
+cp -R target/release/svvm-plugins "$resources/"
 cp LICENSE DynamicAero2_for_GPUI/upstream/LICENSE.* DynamicAero2_for_GPUI/vendor/xattr/LICENSE-* "$resources/licenses/"
 for size in 16 32 128 256 512; do
     sips -z "$size" "$size" assets/svvm.png --out "$icons/icon_${size}x${size}.png" >/dev/null

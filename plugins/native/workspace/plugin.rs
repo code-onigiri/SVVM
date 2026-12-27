@@ -1,0 +1,14 @@
+mod dock;
+mod guides;
+mod profiles;
+mod profile_ui;
+mod preview_ui;
+mod timeline_ui;
+mod menu_ui;
+mod timeline_panel;
+mod inspector_panel;
+mod preview_panel;
+mod shortcuts;
+mod shortcut_editor;
+mod timeline_map;
+include!("editor.rs");

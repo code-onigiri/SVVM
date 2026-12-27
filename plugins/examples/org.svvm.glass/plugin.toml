@@ -1,0 +1,94 @@
+[plugin]
+id = "org.svvm.glass"
+name = "ガラス・屈折加工"
+author = "SVVM"
+description = "画像や動画に重力レンズ、カットガラス、ドロステ効果、リキッドガラス、水滴、鏡面タイルを適用します。"
+version = "1.0.0"
+api_version = 2
+capabilities = ["shader.effect"]
+permissions = ["shader"]
+
+# Shader parameter slots follow lexicographic ID order.
+[[commands]]
+id = "gravity_lens"
+name = "重力レンズ"
+kind = "shader"
+entry = "gravity_lens.wgsl"
+expose = true
+parameters = [
+    {id="center_x", name="中心 X (%)", type="float", default=50.0, min=0.0, max=100.0},
+    {id="center_y", name="中心 Y (%)", type="float", default=50.0, min=0.0, max=100.0},
+    {id="core", name="中心部の半径 (短辺の%)", type="float", default=4.0, min=0.1, max=50.0},
+    {id="radius", name="アインシュタイン半径 (短辺の%)", type="float", default=18.0, min=0.0, max=100.0},
+]
+
+[[commands]]
+id = "faceted_glass"
+name = "カットガラス"
+kind = "shader"
+entry = "faceted_glass.wgsl"
+expose = true
+parameters = [
+    {id="angle", name="回転角 (度)", type="float", default=15.0, min=-360.0, max=360.0},
+    {id="depth", name="屈折の強さ", type="float", default=0.45, min=-1.0, max=1.0},
+    {id="light", name="面の明暗", type="float", default=0.2, min=0.0, max=1.0},
+    {id="size", name="三角形の一辺 (短辺の%)", type="float", default=12.0, min=1.0, max=100.0},
+]
+
+[[commands]]
+id = "droste"
+name = "ドロステ効果（入れ子）"
+kind = "shader"
+entry = "droste.wgsl"
+expose = true
+parameters = [
+    {id="anchor_x", name="縮小の基点 X (%)", type="float", default=50.0, min=0.0, max=100.0},
+    {id="anchor_y", name="縮小の基点 Y (%)", type="float", default=50.0, min=0.0, max=100.0},
+    {id="depth", name="繰り返し回数", type="int", default=6, min=1, max=16},
+    {id="dim", name="各段の減光率 (%)", type="float", default=8.0, min=0.0, max=100.0},
+    {id="scale", name="各段の縮小率 (%)", type="float", default=58.0, min=5.0, max=95.0},
+]
+
+[[commands]]
+id = "liquid_glass"
+name = "リキッドガラス（角丸パネル）"
+kind = "shader"
+entry = "liquid_glass.wgsl"
+expose = true
+parameters = [
+    {id="bevel", name="縁の幅 (短辺の%)", type="float", default=4.0, min=0.1, max=25.0},
+    {id="center_x", name="中心 X (%)", type="float", default=50.0, min=0.0, max=100.0},
+    {id="center_y", name="中心 Y (%)", type="float", default=50.0, min=0.0, max=100.0},
+    {id="corner", name="角の丸み (%)", type="float", default=35.0, min=0.0, max=100.0},
+    {id="height", name="高さ (%)", type="float", default=42.0, min=1.0, max=100.0},
+    {id="light", name="光沢", type="float", default=0.65, min=0.0, max=1.0},
+    {id="refraction", name="屈折の強さ", type="float", default=0.85, min=-2.0, max=2.0},
+    {id="width", name="幅 (%)", type="float", default=64.0, min=1.0, max=100.0},
+]
+
+[[commands]]
+id = "droplet"
+name = "水滴の屈折"
+kind = "shader"
+entry = "droplet.wgsl"
+expose = true
+parameters = [
+    {id="center_x", name="中心 X (%)", type="float", default=50.0, min=0.0, max=100.0},
+    {id="center_y", name="中心 Y (%)", type="float", default=50.0, min=0.0, max=100.0},
+    {id="index", name="屈折率", type="float", default=1.333, min=1.0, max=2.5},
+    {id="light", name="光沢", type="float", default=0.8, min=0.0, max=1.0},
+    {id="radius", name="半径 (短辺の%)", type="float", default=23.0, min=1.0, max=100.0},
+]
+
+[[commands]]
+id = "mirror_tiles"
+name = "鏡面タイル"
+kind = "shader"
+entry = "mirror_tiles.wgsl"
+expose = true
+parameters = [
+    {id="columns", name="横の枚数", type="int", default=4, min=1, max=64},
+    {id="offset_x", name="横ずらし (タイル幅の%)", type="float", default=0.0, min=-200.0, max=200.0},
+    {id="offset_y", name="縦ずらし (タイル高さの%)", type="float", default=0.0, min=-200.0, max=200.0},
+    {id="rows", name="縦の枚数", type="int", default=4, min=1, max=64},
+]

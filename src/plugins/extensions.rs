@@ -20,7 +20,7 @@ const LUA_ROLES: &[(&str, &str, Option<&str>)] = &[
 ];
 
 pub(super) fn known(capability: &str) -> bool {
-    matches!(capability, "timeline.edit" | "media.generate" | "shader.effect" | "shader.transition" | "voice" | "presets")
+    matches!(capability, "ui.frontend" | "ui.inspector" | "preview.render" | "timeline.edit" | "media.generate" | "shader.effect" | "shader.transition" | "voice" | "presets")
         || LUA_ROLES.iter().any(|(_, cap, _)| *cap == capability)
 }
 
@@ -32,7 +32,7 @@ impl Command {
     pub(crate) fn role(&self) -> &str {
         match self.kind.as_str() {
             "external" if self.id == "voice" => "speech",
-            "external" | "lua" | "wasm" => "command",
+            "external" | "lua" | "wasm" | "native" => "command",
             "shader" if self.generator => "generator",
             "shader" => "effect",
             role => role,
@@ -44,7 +44,7 @@ pub(super) fn validate(cmd: &Command, info: &Info, voice: bool) -> Result<(), St
     let (runner, cap, permission) = match cmd.kind.as_str() {
         "external" if cmd.id == "voice" && voice => ("process", "voice", None),
         "external" => ("process", "timeline.edit", None),
-        "lua" | "wasm" => (cmd.kind.as_str(), "timeline.edit", None),
+        "lua" | "wasm" | "native" => (cmd.kind.as_str(), "timeline.edit", None),
         "shader" => ("shader", "shader.effect", None),
         "transition" => ("shader", "shader.transition", None),
         kind => {
@@ -58,7 +58,7 @@ pub(super) fn validate(cmd: &Command, info: &Info, voice: bool) -> Result<(), St
     let edits = lua_kind(&cmd.kind) && !matches!(cmd.kind.as_str(), "analyzer" | "exporter" | "job");
     if !permitted(runner) || !provides(cap) || permission.is_some_and(|key| !permitted(key))
         || (edits && !provides("timeline.edit")) || (cmd.generator && !provides("media.generate")) {
-        return Err(format!("SDK v2 command {} lacks required capability or permission ({runner}, {cap}, {permission:?})", cmd.id));
+        return Err(format!("SDK command {} lacks required capability or permission ({runner}, {cap}, {permission:?})", cmd.id));
     }
     if cmd.kind == "importer" {
         let mut fields = cmd.parameters.iter().filter(|p| p.kind == "file");
@@ -118,8 +118,10 @@ pub(super) fn prepare(cmd: &Command, input: &mut Value, scene: &Project, selecte
             }
         }
         "job" => {
-            let bytes = serde_json::to_vec(&(&scene.tracks, selected, &input["parameters"])).map_err(|e| e.to_string())?;
-            input["input_hash"] = json!(format!("{:x}", Sha256::digest(bytes)));
+            let mut writer = std::io::BufWriter::new(Sha256::new());
+            serde_json::to_writer(&mut writer, &(&scene.tracks, selected, &input["parameters"])).map_err(|e| e.to_string())?;
+            let hash = writer.into_inner().map_err(|e| e.to_string())?;
+            input["input_hash"] = Value::String(format!("{:x}", hash.finalize()));
         }
         _ => {}
     }
@@ -135,26 +137,40 @@ fn audio(path: &Path, clip: &Clip, scene: &Project) -> Result<Value, String> {
     let duration = clip.duration_frames as f64 * seconds;
     if !duration.is_finite() || duration <= 0. || duration > 600. { return Err("解析範囲は10分以内にしてください。".into()); }
     let offset = clip.source_start_frame as f64 * seconds;
-    // Decode only the explicitly selected local stream. Never hand a file handle
-    // or executable path to the Lua guest, or let FFmpeg follow network URLs.
-    let out = std::process::Command::new("ffmpeg")
+    // Auto and track 1 always map to the first stream. Avoid probing those.
+    let stream = if clip.audio_track_index <= 1 { 0 } else {
+        crate::media_audio::audio_stream(path, clip.audio_track_index)?.ok_or("選択した素材に音声がありません。")?
+    };
+    // Never hand a file handle to Lua or let FFmpeg follow network URLs.
+    use std::process::Stdio;
+    let mut decoder = std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-ss", &offset.to_string(), "-i"]).arg(path)
-        .args(["-map", &format!("0:a:{}", clip.audio_track_index.saturating_sub(1)), "-t", &duration.to_string(),
+        .args(["-map", &format!("0:a:{stream}"), "-t", &duration.to_string(),
             "-ac", "1", "-ar", "16000", "-f", "s16le", "-fs", "19200000", "pipe:1"])
-        .output().map_err(|e| format!("ffmpeg: {e}"))?;
-    if !out.status.success() || out.stdout.is_empty() { return Err("選択範囲の音声をデコードできません。".into()); }
-    let mut data = features(&out.stdout);
+        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("ffmpeg: {e}"))?;
+    let result = features(decoder.stdout.take().unwrap());
+    if result.is_err() { let _ = decoder.kill(); }
+    let status = decoder.wait().map_err(|e| format!("ffmpeg: {e}"))?;
+    let mut data = result.map_err(|e| format!("ffmpeg: {e}"))?;
+    if !status.success() || data["samples"] == 0 { return Err("選択範囲の音声をデコードできません。".into()); }
     data["source_offset_seconds"] = json!(offset);
     data["start_frame"] = json!(clip.start_frame);
     Ok(data)
 }
 
-fn features(pcm: &[u8]) -> Value {
+fn features(mut pcm: impl Read) -> std::io::Result<Value> {
     let mut peak = 0f64;
     let mut sum = 0.;
     let mut low = 0.;
     let mut windows = Vec::new();
-    for (i, block) in pcm.chunks(3200).enumerate() {
+    let mut samples = 0;
+    let mut block = Vec::with_capacity(3200);
+    loop {
+        // Pipe reads need not align with a 100 ms window or a PCM sample.
+        block.clear();
+        let filled = pcm.by_ref().take(3200).read_to_end(&mut block)?;
+        if filled == 0 { break; }
+        if filled % 2 != 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
         let mut max = 0f64;
         let mut total = 0.;
         let mut bass = 0.;
@@ -172,9 +188,10 @@ fn features(pcm: &[u8]) -> Value {
         sum += total;
         let n = (block.len() / 2) as f64;
         let rms = (total / n).sqrt();
-        windows.push(json!({"sample":i*1600,"peak":max,"rms":rms,"low":(bass/n).sqrt(),"high":(high/n).sqrt(),"silent":rms < 0.001}));
+        windows.push(json!({"sample":samples,"peak":max,"rms":rms,"low":(bass/n).sqrt(),"high":(high/n).sqrt(),"silent":rms < 0.001}));
+        samples += filled / 2;
     }
-    json!({"sample_rate":16000,"samples":pcm.len()/2,"peak":peak,"rms":(sum/(pcm.len()/2) as f64).sqrt(),"windows":windows})
+    Ok(json!({"sample_rate":16000,"samples":samples,"peak":peak,"rms":(sum/samples.max(1) as f64).sqrt(),"windows":windows}))
 }
 
 pub(super) fn report(cmd: &Command, reply: Value, message: String, dir: &Path) -> Result<String, String> {
@@ -202,7 +219,7 @@ pub(super) fn report(cmd: &Command, reply: Value, message: String, dir: &Path) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugins::{Plugin, execute, parameters, parse_manifest};
+    use crate::plugins::{registry, execute, parameters, parse_manifest};
 
     const DEMO: &str = r#"
         [plugin]
@@ -253,10 +270,57 @@ mod tests {
     }
 
     #[test]
+    fn job_hash_matches_existing_jobs_across_buffer_boundaries() {
+        let mut command = parse_manifest(DEMO).unwrap().commands.remove(0);
+        command.kind = "job".into();
+        let mut scene = crate::empty_timeline("Scene".into(), [64,64], [30,1], 0, 48000);
+        scene.tracks[0].clips.push(crate::document::clip(5, "実況\n".repeat(1500), 0, 30, ClipKind::Text));
+        let mut input = json!({"parameters":{"volume":0.5,"title":"字幕"}});
+        let selected = [5u64];
+        let legacy = serde_json::to_vec(&(&scene.tracks, &selected, &input["parameters"])).unwrap();
+        prepare(&command, &mut input, &scene, &selected, Path::new(".")).unwrap();
+        assert_eq!(input["input_hash"], format!("{:x}", Sha256::digest(legacy)));
+    }
+
+    #[test]
+    fn analyzer_preserves_windows_across_split_samples() {
+        let silence = [0; 3200];
+        let mut pcm = silence.to_vec();
+        pcm.extend(16384i16.to_le_bytes());
+        let result = features(pcm[..3199].chain(&pcm[3199..])).unwrap();
+        assert_eq!(result["samples"], 1601);
+        assert_eq!(result["windows"][0]["silent"], true);
+        assert_eq!(result["windows"][1]["sample"], 1600);
+        assert_eq!(result["windows"][1]["rms"], 0.5);
+        assert!(features(&pcm[..3201]).is_err());
+    }
+
+    #[test]
+    fn analyzer_uses_the_preview_stream_after_recording_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("recording.mkv");
+        let scene = crate::empty_timeline("Scene".into(), [64,64], [30,1], 0, 48000);
+        let mut clip = crate::document::clip(1, "recording", 0, 3, ClipKind::Video);
+        let mut encode = std::process::Command::new("ffmpeg");
+        encode.args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=s=64x64:d=0.2",
+            "-f", "lavfi", "-i", "aevalsrc=0.25:s=16000:d=0.2", "-f", "lavfi", "-i", "aevalsrc=0.5:s=16000:d=0.2",
+            "-c:v", "ffv1", "-c:a", "pcm_s16le", "-map", "0:v"]);
+        assert!(encode.arg(&file).args(["-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "ffv1", "-c:a", "pcm_s16le"])
+            .arg(dir.path().join("multi.mkv")).status().unwrap().success());
+        clip.audio_track_index = 2;
+        assert!(audio(&file, &clip, &scene).is_err());
+        fs::rename(dir.path().join("multi.mkv"), &file).unwrap();
+        for (index, peak) in [(0, 0.25), (1, 0.25), (2, 0.5), (3, 0.25)] {
+            clip.audio_track_index = index;
+            assert_eq!(audio(&file, &clip, &scene).unwrap()["peak"], peak);
+        }
+    }
+
+    #[test]
     fn panel_edits_and_analyzer_uses_only_trimmed_selected_audio() {
-        let dir = std::env::temp_dir().join(crate::recovery::new_session_key());
-        fs::create_dir(&dir).unwrap();
-        let plugin = Plugin {manifest: parse_manifest(DEMO).unwrap(), dir: dir.clone(), enabled:true};
+        if !registry::isolated() { return; }
+        let plugin = registry::fixture(DEMO);
+        let dir = plugin.dir.clone();
         let mut scene = crate::empty_timeline("Scene".into(), [64,64], [30,1], 0, 48000);
         fs::write(dir.join("title.lua"), r#"local i = ...
             return {steps={{name="svvm_add_text",arguments={track_id=i.timeline.tracks[1].id,frame=i.frame,duration=30,text=i.parameters.text}}}}"#).unwrap();
@@ -282,7 +346,7 @@ mod tests {
         scene.tracks[0].clips.push(audio);
         assert!(execute(&plugin, meter, &json!({}), &mut scene, &dir, 0, 0, &[]).is_err());
         let (changed, message) = execute(&plugin, meter, &json!({}), &mut scene, &dir, 0, 0, &[33]).unwrap();
-        assert!(!changed && message.contains("1600"), "{message}");
+        assert!(!changed && message.message.contains("1600"), "{}", message.message);
         fs::write(dir.join("meter.lua"), r#"return {steps={{name="svvm_delete_clip",arguments={clip_id=33}}}}"#).unwrap();
         assert!(execute(&plugin, meter, &json!({}), &mut scene, &dir, 0, 0, &[33]).is_err());
         assert!(scene.tracks[0].clips.iter().any(|clip| clip.id == 33));

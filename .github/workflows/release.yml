@@ -57,8 +57,9 @@ jobs:
           cargo build --release --locked -p svvm
       - name: Test release and round-trip a caption project
         run: |
-          cargo test --release --locked -p svvm --bin svvm -- \
-            exo:: plugins::catalog:: native_menu:: shortcuts:: hardware::tests encoder_option_tests \
+          cargo test --locked -p svvm_core -p svvm_native_sdk -p svvm_native_commentary
+          cargo test --release --locked --workspace -- \
+            tracking:: array_shapes:: scopes:: profiles:: profile_ui:: dock:: menu_ui:: workspace_round_trip_and_corrupt_fallback inspector_is_owned_by_its_v3_plugin validation_reports_an_inspector plugin_tool_contract_is_explicit exo:: plugins::native:: plugins::registry:: plugins::bundled:: plugins::catalog:: native_menu:: shortcuts:: hardware::tests encoder_option_tests \
             voice::tests::style_choices_use_engine_identity_and_only_spoken_styles project_open::tests::
           svvm=target/release/svvm
           "$svvm" --help
@@ -75,6 +76,7 @@ jobs:
           stage="dist/SVVM-${VERSION}-linux-x86_64"
           mkdir -p "$stage/licenses"
           install -s target/release/svvm "$stage/svvm"
+          cp -R target/release/svvm-plugins "$stage/"
           "$stage/svvm" --help > /dev/null
           cp LICENSE DynamicAero2_for_GPUI/upstream/LICENSE.* DynamicAero2_for_GPUI/vendor/xattr/LICENSE-* "$stage/licenses/"
           tar --owner=0 --group=0 --numeric-owner --mtime=@0 -C dist -czf "$stage.tar.gz" "${stage##*/}"

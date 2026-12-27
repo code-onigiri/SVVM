@@ -13,17 +13,7 @@ const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 const MAX_PLUGIN_BYTES: usize = 64 * 1024 * 1024;
 
 // Keep SDK examples usable offline; updated versions still come from the catalog.
-const EXAMPLES: &[&[u8]] = &[
-    include_bytes!("../../plugins/dist/org.svvm.quickstart.svvmp"),
-    include_bytes!("../../plugins/dist/org.svvm.studio.svvmp"),
-    include_bytes!("../../plugins/dist/org.svvm.wasm-title.svvmp"),
-    include_bytes!("../../plugins/dist/org.svvm.glow.svvmp"),
-    include_bytes!("../../plugins/dist/org.svvm.lua-captions.svvmp"),
-    include_bytes!("../../plugins/dist/org.svvm.waves.svvmp"),
-    include_bytes!("../../plugins/dist/org.svvm.wavgain.svvmp"),
-    include_bytes!("../../plugins/dist/org.svvm.espeak.svvmp"),
-    include_bytes!("../../plugins/dist/org.svvm.styles.svvmp"),
-];
+const EXAMPLES: &[&[u8]] = include!(concat!(env!("OUT_DIR"), "/dist.rs"));
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,13 +89,24 @@ pub(crate) fn load() -> Result<Vec<Entry>, String> {
     };
     let mut entries: Vec<Entry> =
         serde_json::from_slice(&bytes).map_err(|e| format!("無効なプラグインカタログ: {e}"))?;
+    // The published catalog can lag the local release. Respect explicit private catalogs.
+    if override_value.is_none() {
+        let bundled: Vec<Entry> = serde_json::from_str(include_str!("../../plugins/catalog.json"))
+            .map_err(|e| e.to_string())?;
+        for item in bundled {
+            if !entries.iter().any(|entry| entry.id == item.id) {
+                entries.push(item);
+            }
+        }
+    }
     for entry in &mut entries {
         entry.source_dir.clone_from(&local_dir);
         if entry.category.is_empty() {
             entry.category = match entry.id.as_str() {
                 "org.svvm.espeak" => "音声合成",
-                "org.svvm.glow" => "映像効果",
-                "org.svvm.waves" => "映像素材",
+                "org.svvm.glow" | "org.svvm.stylize" | "org.svvm.optics" | "org.svvm.wipes"
+                | "org.svvm.atmosphere" | "org.svvm.glass" | "org.svvm.print" => "映像効果",
+                "org.svvm.waves" | "org.svvm.backdrops" => "映像素材",
                 "org.svvm.quickstart" | "org.svvm.lua-captions" | "org.svvm.wasm-title" => "編集",
                 "org.svvm.wavgain" => "音声処理",
                 _ => "その他",

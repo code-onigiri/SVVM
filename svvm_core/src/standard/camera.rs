@@ -1,0 +1,127 @@
+use super::*;
+
+pub(super) const SPECS: &[Spec] = &[
+    spec(
+        "CameraFovEffect",
+        "視野角",
+        "変形",
+        &[
+            choice("Mode", "モード", 0, &["Perspective", "FixedCamera"]),
+            anim("Fov", "視野角", 56.7380926, 0., 179.9),
+        ],
+    ),
+    spec(
+        "CameraShakeEffect",
+        "手ぶれカメラ",
+        "変形",
+        &[
+            anim("X", "X", 10., 0., 100000.).slider(0., 500.),
+            anim("Y", "Y", 10., 0., 100000.).slider(0., 500.),
+            anim("Z", "Z", 10., 0., 100000.).slider(0., 500.),
+            anim("Yaw", "水平回転", 5., 0., 100000.).slider(0., 360.),
+            anim("Pitch", "垂直回転", 5., 0., 100000.).slider(0., 360.),
+            anim("Roll", "傾き", 5., 0., 100000.).slider(0., 360.),
+            anim("Span", "間隔", 0.5, 0., 100000.).slider(0., 0.25),
+        ],
+    ),
+    spec(
+        "CameraPositionEffect",
+        "カメラ位置",
+        "変形",
+        &[
+            anim("X", "X", 0., -100000., 100000.),
+            anim("Y", "Y", 0., -100000., 100000.),
+            anim("Z", "Z", 0., -100000., 100000.),
+            anim("RotationX", "回転X", 0., -100000., 100000.),
+            anim("RotationY", "回転Y", 0., -100000., 100000.),
+            anim("RotationZ", "回転Z", 0., -100000., 100000.),
+            choice(
+                "FovMode",
+                "視野角変更",
+                0,
+                &["None", "Perspective", "FixedCamera"],
+            ),
+            anim("Fov", "視野角", 56.7380926, 0., 179.9),
+        ],
+    ),
+    spec(
+        "CameraLookAtEffect",
+        "注目カメラ",
+        "変形",
+        &[
+            anim("X", "X", 0., -100000., 100000.),
+            anim("Y", "Y", 0., -100000., 100000.),
+            anim("Z", "Z", 0., -100000., 100000.),
+            anim("LookAtX", "注目X", 0., -100000., 100000.),
+            anim("LookAtY", "注目Y", 0., -100000., 100000.),
+            anim("LookAtZ", "注目Z", 1000., -100000., 100000.),
+            anim("RotationZ", "回転Z", 0., -100000., 100000.),
+            choice(
+                "FovMode",
+                "視野角変更",
+                0,
+                &["None", "Perspective", "FixedCamera"],
+            ),
+            anim("Fov", "視野角", 56.7380926, 0., 179.9),
+        ],
+    ),
+    spec(
+        "CameraWraparoundEffect",
+        "カメラ周回",
+        "変形",
+        &[
+            anim("X", "X", 0., -100000., 100000.),
+            anim("Y", "Y", 0., -100000., 100000.),
+            anim("Z", "Z", 0., -100000., 100000.),
+            anim("Radius", "半径", 1000., -100000., 100000.),
+            anim("RotationY", "水平回転", 0., -100000., 100000.),
+            anim("RotationX", "垂直回転", 0., -100000., 100000.),
+            anim("RotationZ", "回転Z", 0., -100000., 100000.),
+            choice(
+                "FovMode",
+                "視野角変更",
+                0,
+                &["None", "Perspective", "FixedCamera"],
+            ),
+            anim("Fov", "視野角", 56.7380926, 0., 179.9),
+        ],
+    ),
+    spec(
+        "BillboardEffect",
+        "ビルボード",
+        "変形",
+        &[choice(
+            "Mode",
+            "モード",
+            1,
+            &["None", "Spherical", "Cylindrical"],
+        )],
+    ),
+    spec(
+        "MotionTrackingEffect",
+        "モーショントラッキング",
+        "変形",
+        &[
+            scalar("Smooth", "平滑化", 0., 0., 100.),
+            flag("IsReverce", "反転", false),
+            flag("IsReverseZoom", "ズーム反転", false),
+            flag("IsFixedSize", "サイズ固定", false),
+            scalar("ControlPointVisibleSeconds", "制御点表示秒数", 1., 0., 60.),
+            flag("IsOnlyCurrentFrameRectLine", "現在フレームのみ表示", true),
+        ],
+    )
+    .text("Path"),
+    spec(
+        "DrawLazyEffectEffect",
+        "遅延",
+        "加工",
+        &[
+            flag("IsXYZ", "XYZ", false),
+            flag("IsOpacity", "不透明度", false),
+            flag("IsZoom", "拡大率", false),
+            flag("IsRotation", "回転", false),
+            flag("IsInvert", "反転", false),
+            flag("IsCamera", "カメラ", false),
+        ],
+    ),
+];

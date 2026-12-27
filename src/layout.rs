@@ -12,6 +12,8 @@ pub(crate) struct Preset {
     pub(crate) inspector_visible: bool,
     #[serde(default)]
     pub(crate) inspector_dock: crate::workspace::InspectorDock,
+    #[serde(default = "crate::workspace::default_inspector_profile")]
+    pub(crate) inspector_profile: String,
     pub(crate) tool_titles_visible: bool,
     #[serde(default)]
     pub(crate) status_bar_hidden: bool,
@@ -61,6 +63,7 @@ mod tests {
             dock: Some(crate::dock::Dock::legacy(Some(640.), 360., crate::workspace::InspectorDock::Left)),
             preview_width: Some(640.), preview_height: 360., preview_visible: false,
             inspector_visible: true, inspector_dock: crate::workspace::InspectorDock::Left,
+            inspector_profile: "custom-profile".into(),
             tool_titles_visible: false, status_bar_hidden: true, always_show_scene_tabs: true, compact_dialogue: true, layer_height: 28.,
         };
         preset.save(&path).unwrap();
@@ -68,8 +71,10 @@ mod tests {
         fs::write(&path, br#"{"preview_width":-1,"preview_height":360,"preview_visible":true,"inspector_visible":true,"tool_titles_visible":true,"always_show_scene_tabs":true,"layer_height":28}"#).unwrap();
         assert_eq!(Preset::load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
         fs::write(&path, br#"{"preview_width":640,"preview_height":360,"preview_visible":true,"inspector_visible":true,"tool_titles_visible":true,"always_show_scene_tabs":true,"layer_height":28}"#).unwrap();
-        assert_eq!(Preset::load(&path).unwrap().inspector_dock, crate::workspace::InspectorDock::Right);
-        assert!(!Preset::load(&path).unwrap().status_bar_hidden);
+        let legacy = Preset::load(&path).unwrap();
+        assert_eq!(legacy.inspector_dock, crate::workspace::InspectorDock::Right);
+        assert_eq!(legacy.inspector_profile, "native");
+        assert!(!legacy.status_bar_hidden);
         let _ = fs::remove_file(path);
     }
 }

@@ -1,0 +1,79 @@
+[plugin]
+id = "org.svvm.wipes"
+name = "場面転換・ワイプ"
+author = "SVVM"
+description = "2つの映像をページめくり、時計回りのワイプ、ブラインド、スライド、ピクセルディゾルブで切り替えます。"
+version = "1.0.0"
+api_version = 2
+capabilities = ["shader.transition"]
+permissions = ["shader"]
+
+# Shader parameter slots follow lexicographic ID order.
+[[commands]]
+id = "page_curl"
+name = "ページめくり"
+kind = "transition"
+entry = "page_curl.wgsl"
+expose = true
+inputs = [{id="outgoing", name="切替元", kind="texture"}, {id="incoming", name="切替先", kind="texture"}]
+parameters = [
+    {id="angle", name="めくり始めの方向 (右から時計回り・度)", type="float", default=18.0, min=-180.0, max=180.0},
+    {id="back", name="裏面の白さ", type="float", default=0.65, min=0.0, max=1.0},
+    {id="radius", name="丸みの半径 (短辺比 %)", type="float", default=8.0, min=1.0, max=25.0},
+    {id="shadow", name="影の濃さ", type="float", default=0.5, min=0.0, max=1.0},
+]
+
+[[commands]]
+id = "clock"
+name = "時計ワイプ"
+kind = "transition"
+entry = "clock.wgsl"
+expose = true
+inputs = [{id="outgoing", name="切替元", kind="texture"}, {id="incoming", name="切替先", kind="texture"}]
+parameters = [
+    {id="angle", name="開始角度 (上から時計回り・度)", type="float", default=0.0, min=0.0, max=360.0},
+    {id="center_x", name="中心 X (%)", type="float", default=50.0, min=0.0, max=100.0},
+    {id="center_y", name="中心 Y (%)", type="float", default=50.0, min=0.0, max=100.0},
+    {id="feather", name="境界のぼかし (度)", type="float", default=2.0, min=0.0, max=90.0},
+    {id="reverse", name="反時計回り (1で有効)", type="int", default=0, min=0, max=1},
+]
+
+[[commands]]
+id = "blinds"
+name = "ブラインド"
+kind = "transition"
+entry = "blinds.wgsl"
+expose = true
+inputs = [{id="outgoing", name="切替元", kind="texture"}, {id="incoming", name="切替先", kind="texture"}]
+parameters = [
+    {id="count", name="帯の本数", type="int", default=12, min=1, max=128},
+    {id="feather", name="境界のぼかし (帯幅比 %)", type="float", default=5.0, min=0.0, max=100.0},
+    {id="reverse", name="逆方向 (1で有効)", type="int", default=0, min=0, max=1},
+    {id="vertical", name="縦縞 (1で有効)", type="int", default=0, min=0, max=1},
+]
+
+[[commands]]
+id = "slide"
+name = "スライド"
+kind = "transition"
+entry = "slide.wgsl"
+expose = true
+inputs = [{id="outgoing", name="切替元", kind="texture"}, {id="incoming", name="切替先", kind="texture"}]
+parameters = [
+    {id="direction", name="移動方向 (0:左 1:右 2:上 3:下)", type="int", default=0, min=0, max=3},
+    {id="ease", name="加減速の強さ", type="float", default=0.8, min=0.0, max=1.0},
+    {id="push", name="切替元を押し出す割合", type="float", default=1.0, min=0.0, max=1.0},
+]
+
+[[commands]]
+id = "pixel_dissolve"
+name = "ピクセルディゾルブ"
+kind = "transition"
+entry = "pixel_dissolve.wgsl"
+expose = true
+inputs = [{id="outgoing", name="切替元", kind="texture"}, {id="incoming", name="切替先", kind="texture"}]
+parameters = [
+    {id="block", name="ブロックの辺 (px)", type="int", default=16, min=1, max=256},
+    {id="fade", name="各ブロックのフェード時間 (全体比 %)", type="float", default=0.0, min=0.0, max=100.0},
+    {id="seed", name="乱数シード", type="int", default=1, min=0, max=65535},
+]

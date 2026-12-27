@@ -60,6 +60,7 @@ impl ControlPointVisibility {
 #[derive(Clone, Debug)]
 pub(crate) struct Workspace {
     pub(crate) dock: Option<crate::dock::Dock>,
+    pub(crate) previous_dock: Option<(crate::dock::Dock, bool, bool)>,
     pub(crate) theme: ThemeKind,
     pub(crate) follow_system_theme: bool,
     pub(crate) preview_width: Option<f32>,
@@ -67,6 +68,7 @@ pub(crate) struct Workspace {
     pub(crate) preview_visible: bool,
     pub(crate) inspector_visible: bool,
     pub(crate) inspector_dock: InspectorDock,
+    pub(crate) inspector_profile: String,
     pub(crate) tool_titles_visible: bool,
     pub(crate) status_bar_hidden: bool,
     pub(crate) always_show_scene_tabs: bool,
@@ -93,10 +95,15 @@ pub(crate) struct Workspace {
     pub(crate) asterisk_word_sets: Vec<crate::caption_tags::replacement::WordSet>,
 }
 
+pub(crate) fn default_inspector_profile() -> String {
+    "native".into()
+}
+
 impl Default for Workspace {
     fn default() -> Self {
         Self {
             dock: None,
+            previous_dock: None,
             theme: ThemeKind::NormalColor,
             follow_system_theme: true,
             preview_width: None,
@@ -104,6 +111,7 @@ impl Default for Workspace {
             preview_visible: true,
             inspector_visible: true,
             inspector_dock: InspectorDock::Right,
+            inspector_profile: default_inspector_profile(),
             tool_titles_visible: true,
             status_bar_hidden: false,
             always_show_scene_tabs: true,
@@ -136,6 +144,7 @@ impl Default for Workspace {
 #[derive(Serialize)]
 struct StoredWorkspace<'a> {
     dock: &'a Option<crate::dock::Dock>,
+    previous_dock: &'a Option<(crate::dock::Dock, bool, bool)>,
     theme: &'a str,
     follow_system_theme: bool,
     preview_width: Option<f32>,
@@ -143,6 +152,7 @@ struct StoredWorkspace<'a> {
     preview_visible: bool,
     inspector_visible: bool,
     inspector_dock: InspectorDock,
+    inspector_profile: &'a str,
     tool_titles_visible: bool,
     status_bar_hidden: bool,
     always_show_scene_tabs: bool,
@@ -187,6 +197,9 @@ impl Workspace {
         let mut workspace = Self::default();
         let Some(object) = value.as_object() else { return workspace };
 
+        workspace.previous_dock = object.get("previous_dock")
+            .and_then(|v| <(crate::dock::Dock, bool, bool)>::deserialize(v).ok())
+            .filter(|(dock, _, _)| dock.valid());
         workspace.dock = object.get("dock").and_then(|v| crate::dock::Dock::deserialize(v).ok()).filter(crate::dock::Dock::valid);
         if let Some(theme) = object.get("theme").and_then(Value::as_str) {
             workspace.theme = match theme {
@@ -204,6 +217,9 @@ impl Workspace {
         workspace.inspector_visible = object.get("inspector_visible").and_then(Value::as_bool).unwrap_or(true);
         workspace.inspector_dock = object.get("inspector_dock")
             .and_then(|value| InspectorDock::deserialize(value).ok()).unwrap_or_default();
+        if let Some(profile) = object.get("inspector_profile").and_then(Value::as_str) {
+            profile.clone_into(&mut workspace.inspector_profile);
+        }
         workspace.tool_titles_visible = object.get("tool_titles_visible").and_then(Value::as_bool).unwrap_or(true);
         workspace.status_bar_hidden = object.get("status_bar_hidden").and_then(Value::as_bool).unwrap_or(false);
         workspace.always_show_scene_tabs = object.get("always_show_scene_tabs").and_then(Value::as_bool).unwrap_or(true);
@@ -278,6 +294,7 @@ impl Workspace {
         };
         let contents = serde_json::to_vec_pretty(&StoredWorkspace {
             dock: &self.dock,
+            previous_dock: &self.previous_dock,
             theme,
             follow_system_theme: self.follow_system_theme,
             preview_width: self.preview_width.filter(|value| value.is_finite() && *value > 0.0),
@@ -289,6 +306,7 @@ impl Workspace {
             preview_visible: self.preview_visible,
             inspector_visible: self.inspector_visible,
             inspector_dock: self.inspector_dock,
+            inspector_profile: &self.inspector_profile,
             tool_titles_visible: self.tool_titles_visible,
             status_bar_hidden: self.status_bar_hidden,
             always_show_scene_tabs: self.always_show_scene_tabs,
@@ -456,6 +474,7 @@ mod tests {
         let path = root.join("workspace.json");
         let workspace = Workspace {
             dock: Some(crate::dock::Dock::legacy(None, 240., InspectorDock::Left)),
+            previous_dock: Some((crate::dock::Dock::legacy(None, 300., InspectorDock::Right), true, false)),
             theme: ThemeKind::Dark,
             follow_system_theme: false,
             preview_width: Some(412.5),
@@ -463,6 +482,7 @@ mod tests {
             preview_visible: false,
             inspector_visible: false,
             inspector_dock: InspectorDock::Left,
+            inspector_profile: "ymm4".into(),
             tool_titles_visible: false,
             status_bar_hidden: true,
             always_show_scene_tabs: false,
@@ -506,6 +526,8 @@ mod tests {
         assert_eq!(loaded.preview_height, 301.0);
         assert!(!loaded.preview_visible && !loaded.inspector_visible);
         assert_eq!(loaded.inspector_dock, InspectorDock::Left);
+        assert_eq!(loaded.inspector_profile, workspace.inspector_profile);
+        assert_eq!(loaded.previous_dock, workspace.previous_dock);
         assert!(!loaded.tool_titles_visible && !loaded.always_show_scene_tabs);
         assert!(loaded.status_bar_hidden);
         assert!(loaded.compact_dialogue);
@@ -557,6 +579,7 @@ mod tests {
         assert!(!invalid_dimensions.horizontal_media);
         fs::write(&path, br#"{"snap_distance":1024,"layer_distance":4294967295,"layer_height":8192}"#).unwrap();
         let expanded_limits = Workspace::load_from(&path);
+        assert_eq!(expanded_limits.inspector_profile, "native");
         assert_eq!(expanded_limits.snap_distance, 1024.);
         assert_eq!(expanded_limits.layer_distance, u32::MAX);
         assert_eq!(expanded_limits.layer_height, 8192.);

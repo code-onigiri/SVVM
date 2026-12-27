@@ -1,0 +1,89 @@
+[plugin]
+id = "org.svvm.print"
+name = "印刷・イラスト加工"
+author = "SVVM"
+description = "漫画の網点、クロスハッチング、ドット絵、サーモグラフィー、二色刷り、切り絵風の加工を画像や動画に適用します。"
+version = "1.0.0"
+api_version = 2
+capabilities = ["shader.effect"]
+permissions = ["shader"]
+
+# Shader parameter slots follow lexicographic ID order.
+[[commands]]
+id = "halftone"
+name = "漫画の網点トーン"
+kind = "shader"
+entry = "halftone.wgsl"
+expose = true
+parameters = [
+    {id="angle", name="網点の角度 (度)", type="float", default=45.0, min=-90.0, max=90.0},
+    {id="mix", name="適用率", type="float", default=1.0, min=0.0, max=1.0},
+    {id="outline", name="輪郭線の濃さ", type="float", default=0.85, min=0.0, max=1.0},
+    {id="pitch", name="網点間隔 (px)", type="float", default=9.0, min=3.0, max=64.0},
+]
+
+[[commands]]
+id = "crosshatch"
+name = "ペン画（クロスハッチング）"
+kind = "shader"
+entry = "crosshatch.wgsl"
+expose = true
+parameters = [
+    {id="angle", name="主線の角度 (度)", type="float", default=-35.0, min=-180.0, max=180.0},
+    {id="mix", name="適用率", type="float", default=1.0, min=0.0, max=1.0},
+    {id="pitch", name="線の間隔 (px)", type="float", default=7.0, min=3.0, max=48.0},
+    {id="weight", name="線の太さ", type="float", default=1.0, min=0.25, max=2.0},
+]
+
+[[commands]]
+id = "dither"
+name = "ドット絵（規則ディザ）"
+kind = "shader"
+entry = "dither.wgsl"
+expose = true
+parameters = [
+    {id="levels", name="各色の階調数", type="int", default=3, min=2, max=32},
+    {id="mix", name="適用率", type="float", default=1.0, min=0.0, max=1.0},
+    {id="pixel", name="ドットの大きさ (px)", type="int", default=4, min=1, max=64},
+    {id="strength", name="ディザの強さ", type="float", default=1.0, min=0.0, max=1.0},
+]
+
+[[commands]]
+id = "thermal"
+name = "サーモグラフィー"
+kind = "shader"
+entry = "thermal.wgsl"
+expose = true
+parameters = [
+    {id="center", name="基準の明るさ (%)", type="float", default=50.0, min=0.0, max=100.0},
+    {id="invert", name="高温と低温を反転 (0: 切 / 1: 入)", type="int", default=0, min=0, max=1},
+    {id="mix", name="適用率", type="float", default=1.0, min=0.0, max=1.0},
+    {id="span", name="色を割り当てる明度幅 (%)", type="float", default=100.0, min=1.0, max=200.0},
+]
+
+[[commands]]
+id = "risograph"
+name = "レトロ二色刷り（版ずれ）"
+kind = "shader"
+entry = "risograph.wgsl"
+expose = true
+parameters = [
+    {id="grain", name="インクのかすれ", type="float", default=0.3, min=0.0, max=1.0},
+    {id="mix", name="適用率", type="float", default=1.0, min=0.0, max=1.0},
+    {id="offset_x", name="赤版のずれ X (px)", type="float", default=4.0, min=-64.0, max=64.0},
+    {id="offset_y", name="赤版のずれ Y (px)", type="float", default=2.0, min=-64.0, max=64.0},
+]
+
+[[commands]]
+id = "cutout"
+name = "重ね切り絵（ポスタリゼーション）"
+kind = "shader"
+entry = "cutout.wgsl"
+expose = true
+parameters = [
+    {id="angle", name="影の方向 (度)", type="float", default=45.0, min=-180.0, max=180.0},
+    {id="depth", name="影の長さ (px)", type="float", default=5.0, min=0.0, max=48.0},
+    {id="layers", name="紙の枚数", type="int", default=6, min=2, max=24},
+    {id="mix", name="適用率", type="float", default=1.0, min=0.0, max=1.0},
+    {id="shadow", name="影の濃さ", type="float", default=0.45, min=0.0, max=1.0},
+]

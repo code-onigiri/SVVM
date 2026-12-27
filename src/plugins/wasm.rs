@@ -25,15 +25,13 @@ pub(crate) fn run(entry: &Path, input: &Value) -> Result<Value, String> {
     if !bytes.starts_with(b"\0asm") {
         return Err("Wasm input must be a compiled binary module".into());
     }
-    let input = serde_json::to_vec(input).map_err(|e| format!("Wasm input: {e}"))?;
-    if input.len() > MAX_JSON_BYTES {
-        return Err("Wasm input exceeds 16 MiB".into());
-    }
+    let input = super::limited_input(input, Vec::new(), "Wasm")?;
 
     let mut config = Config::default();
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let module = Module::new(&engine, &mut &bytes[..]).map_err(|e| format!("Invalid Wasm module: {e}"))?;
+    drop(bytes);
     if module.imports().next().is_some() {
         return Err("Wasm modules must not import functions or other host resources".into());
     }
@@ -73,6 +71,7 @@ pub(crate) fn run(entry: &Path, input: &Value) -> Result<Value, String> {
             &input,
         )
         .map_err(|e| format!("Wasm input memory: {e}"))?;
+    drop(input);
     let result = run
         .call(&mut store, (input_ptr, input_len))
         .map_err(|e| format!("Wasm run: {e}"))? as u64;

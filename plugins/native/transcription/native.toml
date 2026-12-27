@@ -1,0 +1,9 @@
+group = "録画・文字起こし"
+order = 410
+label = "Whisper文字起こし"
+status = "標準"
+
+[[editors]]
+order = 50
+label = "文字起こし（Whisper）…"
+run = "transcribe::open"

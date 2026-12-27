@@ -54,7 +54,13 @@ pub(crate) fn launch_with_inputs(
         crate::run_editor_command(view, crate::EditorCommand::PlayPause, window, cx);
     }
     let index = view.active_scene_index;
-    let mut project = project_for_save(&view.project, index).into_owned();
+    // The editor already keeps the active scene in the root slot.
+    enum Snapshot { Report(super::VoiceReport), Timeline(Project) }
+    let snapshot = if command.voice_report {
+        Snapshot::Report(super::VoiceReport::capture(&view.project, &selected))
+    } else {
+        Snapshot::Timeline(project_for_save(&view.project, index).into_owned())
+    };
     let path = view.project_path.clone();
     let frame = view.project.current_frame;
     let key = view.project_key.clone();
@@ -68,13 +74,17 @@ pub(crate) fn launch_with_inputs(
         let result = cx
             .background_executor()
             .spawn(async move {
-                let active = super::registry::list()?
-                    .into_iter()
-                    .find(|p| p.enabled && p.dir == plugin.dir && p.manifest == plugin.manifest)
-                    .ok_or("プラグインが変更されました。メニューを開き直してください。")?;
+                let lease = super::runtime::Lease::start(&plugin)?;
+                let mut project = match snapshot {
+                    Snapshot::Timeline(project) => project,
+                    Snapshot::Report(report) => {
+                        let message = report.run(&plugin, &command, &parameters, frame)?;
+                        return Ok::<_, String>((None, message, plugin, lease));
+                    }
+                };
                 let root = project_root(path.as_deref())?;
                 let (changed, message) = super::execute(
-                    &active,
+                    &plugin,
                     &command,
                     &parameters,
                     &mut project,
@@ -83,7 +93,7 @@ pub(crate) fn launch_with_inputs(
                     frame,
                     &selected,
                 )?;
-                Ok::<_, String>((changed.then_some(project), message))
+                Ok::<_, String>((changed.then_some(project), message, plugin, lease))
             })
             .await;
         let _ = this.update(cx, |v, cx| {
@@ -92,7 +102,8 @@ pub(crate) fn launch_with_inputs(
             if key != v.project_key {
                 return;
             }
-            let outcome = result.and_then(|(project, message)| {
+            let outcome = result.and_then(|(project, message, plugin, lease)| {
+                lease.check(&plugin)?;
                 if let Some(mut project) = project {
                     if v.active_scene_index != index
                         || v.autosave_generation != generation
@@ -114,10 +125,17 @@ pub(crate) fn launch_with_inputs(
                 Ok(message)
             });
             match outcome {
-                Ok(message) => {
+                Ok(report) => {
                     v.status = "プラグインの実行が完了しました";
-                    v.plugin_report = format!("{name} ({:.2} 秒)　{message}", started.elapsed().as_secs_f64());
-                    if !message.is_empty() {
+                    let elapsed = started.elapsed().as_secs_f64();
+                    v.plugin_summary = format!("{}　{name} ({elapsed:.2} 秒)", v.status).into();
+                    v.plugin_report = format!("{name} ({elapsed:.2} 秒)　{}", report.message).into();
+                    v.plugin_targets = if v.active_scene_index == index && v.autosave_generation == generation {
+                        report.targets
+                    } else {
+                        Vec::new()
+                    };
+                    if !report.message.is_empty() {
                         v.help_page = Some(crate::HelpPage::PluginResult);
                     }
                 }

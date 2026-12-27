@@ -5402,6 +5402,8 @@ dependencies = [
  "gpui",
  "image",
  "libc",
+ "libloading",
+ "memmap2",
  "mlua",
  "objc2",
  "objc2-app-kit",
@@ -5409,18 +5411,59 @@ dependencies = [
  "pollster",
  "quick-xml",
  "regex",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha1_smol",
  "sha2 0.10.9",
+ "svvm_core",
+ "svvm_renderer",
+ "tempfile",
  "tiny-skia",
  "toml 0.8.23",
- "unicode-bidi",
- "unicode-linebreak",
  "unicode-segmentation",
  "wasmi",
  "wgpu",
  "zip",
+]
+
+[[package]]
+name = "svvm_core"
+version = "0.6.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "unicode-linebreak",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "svvm_native_commentary"
+version = "0.2.0"
+dependencies = [
+ "svvm_native_sdk",
+]
+
+[[package]]
+name = "svvm_native_sdk"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "svvm_renderer"
+version = "0.6.0"
+dependencies = [
+ "crc32fast",
+ "image",
+ "regex",
+ "serde",
+ "serde_json",
+ "svvm_core",
+ "tiny-skia",
+ "unicode-bidi",
+ "unicode-segmentation",
 ]
 
 [[package]]

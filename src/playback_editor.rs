@@ -226,7 +226,7 @@ fn resize(project: &mut Project, history: &History, selected: &BTreeSet<u64>, de
 
 pub(super) fn inspector_command(view: &mut Gallery, command: EditCommand) -> Result<EditCommand, &'static str> {
     let id = match command {
-        EditCommand::SetClipFade { .. } | EditCommand::SetClipDepth { .. } => return Ok(super::display_command(&view.project, command)),
+        EditCommand::SetClipFade { .. } | EditCommand::SetClipDepth { .. } => return Ok(crate::document::display_command(&view.project, command)),
         EditCommand::SetClipPlayback { clip_id, .. } | EditCommand::TrimClip { clip_id, .. }
         | EditCommand::SetClipEcho { clip_id, .. } => clip_id,
         _ => return Ok(command),
@@ -394,7 +394,7 @@ fn reset_length_uses_remaining_source_at_playback_speed() {
     assert_eq!(reset_duration(&clip, fps, Some(4.)), Some(1));
     clip.source_start_frame = 0;
     clip.speed_keyframes = [(10, 100.), (40, 200.)].into_iter().map(|(frame, value)| {
-        crate::document::Keyframe { frame, value, interpolation: crate::document::InterpolationMode::Step }
+        svvm_core::animation::Keyframe { frame, value, interpolation: svvm_core::animation::InterpolationMode::Step }
     }).collect();
     assert_eq!(reset_duration(&clip, fps, Some(4.)), Some(75));
 }
@@ -434,7 +434,7 @@ fn reset_length_does_not_shrink_past_animation_keys() {
 fn reset_length_uses_last_speed_key_when_ramp_stops_source_exhaustion() {
     let mut clip = crate::document::clip(1, "ramp", 0, 300, ClipKind::Video);
     clip.speed_keyframes = [(0, 100.), (20, 0.)].into_iter().map(|(frame, value)| {
-        crate::document::Keyframe { frame, value, interpolation: crate::document::InterpolationMode::Linear }
+        svvm_core::animation::Keyframe { frame, value, interpolation: svvm_core::animation::InterpolationMode::Linear }
     }).collect();
     assert_eq!(reset_duration(&clip, 30., Some(10.)), Some(21));
 }
@@ -637,7 +637,7 @@ fn dialogue_speed_scales_pose_boundaries_and_undo_restores_collapsed_frames() {
     project.tracks[0].clips.push(audio);
     project.tracks[1].clips.push(clip(2, "声", 10, 10, ClipKind::Text));
     for (id, start, duration, file) in [(3,10,2,"closed.png"), (4,12,7,"open.png"), (5,19,1,"closed.png")] {
-        let mut pose = clip(id, crate::regenerate::pose_name(file.as_ref()).unwrap(), start, duration, ClipKind::Image);
+        let mut pose = clip(id, crate::document::pose_name(file.as_ref()).unwrap(), start, duration, ClipKind::Image);
         pose.source = Some(file.into());
         project.tracks[2].clips.push(pose);
     }
@@ -858,7 +858,7 @@ pub(super) fn property(view: &Gallery, palette: Palette, cx: &mut Context<Galler
     let source_start = selected.filter(|(_, clip)| clip.supports_source_start())
         .map(|(_, clip)| (clip.id, clip.source_start_frame));
     let mut rows = div().flex().flex_col().gap(px(3.));
-    if let Some((_, clip)) = selected.filter(|(_, c)| direct_media(c) && c.voice.is_none()) {
+    if let Some((_, clip)) = selected.filter(|(_, c)| view.packages.enabled("audio") && direct_media(c) && c.voice.is_none()) {
         rows = rows.child(super::NumberField::AudioTrack.row(view, clip, palette, cx));
     }
     if let Some((clip_id, source_start_frame)) = source_start {
@@ -899,13 +899,13 @@ pub(super) fn property(view: &Gallery, palette: Palette, cx: &mut Context<Galler
     if loopable(clip) {
         let property = crate::document::TransformProperty::Speed;
         let keys = clip.keyframes(property);
-        if !keys.is_empty() && matches!(clip.kind, ClipKind::Audio) {
+        if view.inspector_key_controls() && !keys.is_empty() && matches!(clip.kind, ClipKind::Audio) {
             rows = rows.child(inspector_row().gap(px(6.))
                 .child(div().w(px(INSPECTOR_LABEL_WIDTH)).text_right().child("キー移動"))
                 .child(super::key_navigation(clip, clip.animation_frames(),
                     view.project.current_frame, "clip-speed", palette, cx)));
         }
-        if keys.is_empty() {
+        if keys.is_empty() && view.inspector_key_edit() {
             let add_key = cx.listener(move |view, _, _, cx| {
                 if view.selected_clip != Some(clip_id) { return; }
                 let frame = view.project.current_frame;

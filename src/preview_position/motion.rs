@@ -1,4 +1,5 @@
-use crate::document::{EditCommand, InterpolationMode, Keyframe, Project, TransformProperty};
+use crate::document::{EditCommand, Project, TransformProperty};
+use svvm_core::animation::{InterpolationMode, Keyframe};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Sample {

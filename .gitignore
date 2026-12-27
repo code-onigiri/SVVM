@@ -20,6 +20,11 @@
 !/screenshots/demo.gif
 !/Cargo.toml
 !/Cargo.lock
+!/build.rs
+!/svvm_core/
+/svvm_core/*
+!/svvm_core/Cargo.toml
+!/svvm_core/src/
 !/flake.nix
 !/flake.lock
 !/zundamon.py

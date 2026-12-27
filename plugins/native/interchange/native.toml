@@ -1,0 +1,17 @@
+requires = { "--add-ymmp-voices" = "speech" }
+group = "他ソフトとの交換"
+order = 500
+label = "他ソフトとの交換"
+status = "標準"
+cli = [
+    "--inspect-ymmp", "--import-ymmp", "--export-ymmp", "--set-ymmp-text", "--add-ymmp-voices",
+    "--inspect-aviutl", "--inspect-aup", "--inspect-aup2", "--inspect-exo", "--inspect-object",
+    "--import-aup", "--import-aup2", "--import-exo", "--import-object",
+    "--export-aup2", "--export-exo", "--export-exo2", "--export-object",
+    "--set-aviutl-text", "--apply-aviutl-script", "--render-aviutl-filter",
+    "--import-labels", "--export-labels",
+]
+mcp = [
+    "svvm_import_ymmp", "svvm_export_ymmp", "svvm_set_ymmp_text",
+    "svvm_inspect_aviutl", "svvm_set_aviutl_text", "svvm_export_items",
+]

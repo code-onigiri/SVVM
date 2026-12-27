@@ -1,0 +1,16 @@
+requires = { "--add-scenario" = "speech", "--add-project-scenario" = "speech", svvm_generate_scenario = "speech" }
+group = "会話・実況"
+order = 200
+label = "台本・セリフ一覧・掛け合い"
+status = "標準"
+cli = ["--add-scenario", "--add-project-scenario", "--apply-dialogue-appearance"]
+mcp = [
+    "svvm_write_scenario", "svvm_read_scenario", "svvm_check_scenario", "svvm_generate_scenario",
+    "svvm_get_dialogue", "svvm_space_dialogue", "svvm_finish_commentary", "svvm_segment_captions",
+    "svvm_list_caption_reviews", "svvm_live_caption_reviews", "svvm_set_caption_review",
+]
+
+[[connections]]
+order = 30
+label = "台本のクラウド同期…"
+run = "cloud_sync::open"

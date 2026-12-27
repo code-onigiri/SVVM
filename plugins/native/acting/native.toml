@@ -1,0 +1,9 @@
+group = "会話・実況"
+order = 230
+label = "モーショントラッキング"
+status = "標準"
+
+[[editors]]
+order = 30
+label = "モーショントラッキング…"
+run = "tracking::open"

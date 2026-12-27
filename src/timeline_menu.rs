@@ -4,6 +4,7 @@ use item_menu::Page;
 pub(super) fn timeline_menu(view: &Gallery, track_id: Option<u64>, cursor_split_frame: Option<u64>, page: item_menu::Page, palette: Palette, cx: &mut Context<Gallery>) -> gpui::Div {
     use EditorCommand::*;
     let theme = palette.theme();
+    let enabled = |id| view.packages.enabled(id);
     let mut menu = controls::menu_popup(theme).w(px(item_menu::WIDTH))
         .when(page == Page::Main, |menu| menu.on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, window, cx| {
             if let Some(flyout) = &view.item_flyout && !flyout.in_row(event.position.y) {
@@ -43,11 +44,11 @@ pub(super) fn timeline_menu(view: &Gallery, track_id: Option<u64>, cursor_split_
             }
             menu = menu.child(editor_menu_command("非表示", None, clip.hidden, true, theme, cx,
                 |view, _, cx| toggle_clip_hidden(view, cx)));
-            if clip.has_waveform_source() {
+            if enabled("audio") && clip.has_waveform_source() {
                 menu = menu.child(editor_menu_command("波形を表示", None, clip.waveform_enabled, true, theme, cx,
                     |view, _, cx| toggle_clip_waveform(view, cx)));
             }
-            if !matches!(clip.kind, ClipKind::Audio) && clip.transition.is_none() {
+            if enabled("composite") && !matches!(clip.kind, ClipKind::Audio) && clip.transition.is_none() {
                 menu = menu.child(editor_menu_command("一つ上のアイテムでクリッピング", None, clip.clipping, true, theme, cx,
                     |view, _, cx| toggle_clip_clipping(view, cx)));
                 menu = menu.child(editor_menu_command("手前に表示", None, clip.always_on_top, true, theme, cx,
@@ -57,11 +58,13 @@ pub(super) fn timeline_menu(view: &Gallery, track_id: Option<u64>, cursor_split_
         return menu;
     }
     if page == Page::Effects {
+        let effects = enabled("effects");
+        let library = enabled("library");
         menu = menu.child(editor_menu_command(
             "効果をコピー",
             None,
             false,
-            view.extra_clips.is_empty(),
+            effects && view.extra_clips.is_empty(),
             theme,
             cx,
             copy_effect_stack,
@@ -70,7 +73,7 @@ pub(super) fn timeline_menu(view: &Gallery, track_id: Option<u64>, cursor_split_
             "選択アイテムに効果を追加",
             None,
             false,
-            view.effect_clipboard.is_some(),
+            effects && view.effect_clipboard.is_some(),
             theme,
             cx,
             |view, _, cx| paste_effect_stack(view, true, cx),
@@ -79,15 +82,15 @@ pub(super) fn timeline_menu(view: &Gallery, track_id: Option<u64>, cursor_split_
             "選択アイテムの効果を置き換え",
             None,
             false,
-            view.effect_clipboard.is_some(),
+            effects && view.effect_clipboard.is_some(),
             theme,
             cx,
             |view, _, cx| paste_effect_stack(view, false, cx),
         ));
         return menu.child(controls::menu_separator(theme))
-            .child(editor_menu_command("選択をテンプレートとして保存…", None, false, true, theme, cx, template_actions::save)
-                .menu_icon(Icon::Template, theme, true))
-            .child(editor_menu_command("テンプレートの効果だけを追加…", None, false, true, theme, cx, template_actions::add_effects));
+            .child(editor_menu_command("選択をテンプレートとして保存…", None, false, library, theme, cx, template_actions::save)
+                .menu_icon(Icon::Template, theme, library))
+            .child(editor_menu_command("テンプレートの効果だけを追加…", None, false, library && effects, theme, cx, template_actions::add_effects));
     }
     if page == Page::Main && let Some(frame) = cursor_split_frame {
         menu = menu.child(command(Cut, "切り取り", true).track_focus(&view.edit_pane_focus))
@@ -111,27 +114,28 @@ pub(super) fn timeline_menu(view: &Gallery, track_id: Option<u64>, cursor_split_
                 |view, window, cx| begin_item_text_edit(view, ItemText::Caption, window, cx))
                 .menu_icon(Icon::AddText, theme, true));
         }
-        if selected_clip_in_project(view).is_some_and(|(_, clip)| clip.shape.is_some()) {
+        if enabled("generators") && selected_clip_in_project(view).is_some_and(|(_, clip)| clip.shape.is_some()) {
             menu = menu.child(editor_menu_command("図形を編集…", None, false, true, theme, cx,
                 shape_editor::open).menu_icon(Icon::AddShape, theme, true));
         }
-        if selected_clip_in_project(view).is_some_and(|(_, clip)| clip.voice.is_some() || regenerate::editor_pair(&view.project, clip).is_some()) {
+        if enabled("dialogue") && enabled("portrait")
+            && selected_clip_in_project(view).is_some_and(|(_, clip)| clip.voice.is_some() || regenerate::editor_pair(&view.project, clip).is_some()) {
             menu = menu.child(editor_menu_command("ボイスから表情アイテムを作成", None, false, true, theme, cx, dialogue::create_faces));
         }
-        if dialogue::can_separate(view) {
+        if enabled("dialogue") && enabled("text") && dialogue::can_separate(view) {
             menu = menu.child(editor_menu_command("字幕をテキストに分離", None, false, true, theme, cx, dialogue::separate));
         }
-        if can_create_mouth(view) {
+        if enabled("portrait") && can_create_mouth(view) {
             menu = menu.child(editor_menu_command("口パク立ち絵を作成…", None, false, true, theme, cx, mouth_editor::open));
         }
-        if selected_clip_in_project(view).is_some_and(|(_, clip)| clip.source.is_some() && !matches!(clip.kind, ClipKind::Text)) {
+        if enabled("library") && selected_clip_in_project(view).is_some_and(|(_, clip)| clip.source.is_some() && !matches!(clip.kind, ClipKind::Text)) {
             menu = menu.child(editor_menu_command("この素材を再リンク…", None, false, true, theme, cx, relink_editor::open_selected));
         }
         menu = menu.child(branch(Page::Display, "表示・ロック・参照先", Icon::Visible))
-            .child(branch(Page::Effects, "エフェクト・テンプレート", Icon::AddFilter))
+            .when(enabled("effects") || enabled("library"), |menu| menu.child(branch(Page::Effects, "エフェクト・テンプレート", Icon::AddFilter)))
             .child(controls::menu_separator(theme));
         return menu.child(branch(Page::Insert, "アイテムを追加", Icon::AddTab))
-            .child(branch(Page::Shapes, "図形を追加", Icon::AddShape))
+            .when(enabled("generators"), |menu| menu.child(branch(Page::Shapes, "図形を追加", Icon::AddShape)))
             .child(branch(Page::Timeline, "タイムライン・空白", Icon::Guides));
     }
     if page == Page::Timeline {
@@ -150,6 +154,7 @@ pub(super) fn timeline_menu(view: &Gallery, track_id: Option<u64>, cursor_split_
                 .child(command(Redo, "やり直す", view.history.can_redo())));
     }
     if page == Page::Shapes {
+        if !enabled("generators") { return menu; }
         for (shape_kind, label) in [
             (document::ShapeKind::Rectangle, "四角形を追加"),
             (document::ShapeKind::Ellipse, "楕円を追加"),
@@ -166,6 +171,7 @@ pub(super) fn timeline_menu(view: &Gallery, track_id: Option<u64>, cursor_split_
             (document::ShapeKind::ConcentrationLine, "集中線を追加"),
             (document::ShapeKind::AudioSpectrum, "音声波形を追加"),
         ] {
+            if matches!(shape_kind, document::ShapeKind::AudioSpectrum) && !enabled("audio") { continue; }
             menu = menu.child(editor_menu_command(label, None, false, true, theme, cx,
                 move |view, window, cx| {
                     if add_shape_clip(view, shape_kind, track_id, cx) {
@@ -175,30 +181,36 @@ pub(super) fn timeline_menu(view: &Gallery, track_id: Option<u64>, cursor_split_
         }
         return menu;
     }
-    menu = menu.child(editor_menu_command("テキストを追加", None, false, true, theme, cx,
+    let text = enabled("text");
+    let voice = enabled("dialogue") && enabled("speech");
+    let library = enabled("library");
+    let generators = enabled("generators");
+    let portrait = enabled("portrait");
+    let effects = enabled("effects");
+    menu = menu.child(editor_menu_command("テキストを追加", None, false, text, theme, cx,
             move |view, _, cx| add_text_clip(view, track_id, cx))
-            .menu_icon(Icon::AddText, theme, true)
+            .menu_icon(Icon::AddText, theme, text)
             .when(page == Page::Main, |row| row.track_focus(&view.edit_pane_focus)))
-        .child(editor_menu_command("ボイスを追加", None, false, true, theme, cx, add_voice).menu_icon(Icon::AddVoice, theme, true))
-        .child(editor_menu_command("素材を読み込む…", None, false, true, theme, cx,
-            |view, _, cx| open_media_import(view, None, "素材を読み込む", cx)).menu_icon(Icon::OpenFile, theme, true))
-        .when(page == Page::Main, |menu| menu.child(branch(Page::Shapes, "図形を追加", Icon::AddShape)));
+        .child(editor_menu_command("ボイスを追加", None, false, voice, theme, cx, add_voice).menu_icon(Icon::AddVoice, theme, voice))
+        .child(editor_menu_command("素材を読み込む…", None, false, library, theme, cx,
+            |view, _, cx| open_media_import(view, None, "素材を読み込む", cx)).menu_icon(Icon::OpenFile, theme, library))
+        .when(page == Page::Main && generators, |menu| menu.child(branch(Page::Shapes, "図形を追加", Icon::AddShape)));
     for (label, role, icon) in [("立ち絵を追加", document::PortraitRole::Base, Icon::AddPortrait),
         ("表情を追加", document::PortraitRole::Expression, Icon::AddExpression)] {
-        menu = menu.child(editor_menu_command(label, None, false, true, theme, cx,
-            move |view, window, cx| add_character_item(view, role, track_id, window, cx)).menu_icon(icon, theme, true));
+        menu = menu.child(editor_menu_command(label, None, false, portrait, theme, cx,
+            move |view, window, cx| add_character_item(view, role, track_id, window, cx)).menu_icon(icon, theme, portrait));
     }
-    menu = menu.child(editor_menu_command("タイマーを追加", None, false, true, theme, cx,
-        move |view, _, cx| add_timer_clip(view, track_id, cx)).menu_icon(Icon::Timer, theme, true))
+    menu = menu.child(editor_menu_command("タイマーを追加", None, false, generators, theme, cx,
+        move |view, _, cx| add_timer_clip(view, track_id, cx)).menu_icon(Icon::Timer, theme, generators))
         .child(controls::menu_separator(theme));
     for (icon, _, name, item) in control_items() {
         menu = menu.child(editor_menu_command(name, None, false, true, theme, cx,
             move |view, _, cx| { add_control_clip(view, track_id, Some(item.clone()), name, cx); }).menu_icon(icon, theme, true));
     }
-    menu.child(editor_menu_command("再生位置にトランジションを追加", None, false, true, theme, cx,
-            move |view, _, cx| { add_transition_clip(view, track_id, cx); }).menu_icon(Icon::Transition, theme, true))
-        .child(editor_menu_command("再生位置にテンプレートを挿入…", None, false, true, theme, cx, template_actions::insert)
-            .menu_icon(Icon::Template, theme, true))
+    menu.child(editor_menu_command("再生位置にトランジションを追加", None, false, effects, theme, cx,
+            move |view, _, cx| { add_transition_clip(view, track_id, cx); }).menu_icon(Icon::Transition, theme, effects))
+        .child(editor_menu_command("再生位置にテンプレートを挿入…", None, false, library, theme, cx, template_actions::insert)
+            .menu_icon(Icon::Template, theme, library))
         .when(page == Page::Main, |menu| menu.child(controls::menu_separator(theme))
             .child(command(Paste, "再生位置に貼り付け", view.clipboard.is_some()))
             .child(branch(Page::Timeline, "タイムライン・空白", Icon::Guides))

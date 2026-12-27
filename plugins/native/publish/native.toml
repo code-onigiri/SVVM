@@ -1,0 +1,19 @@
+mcp_mode = "Export"
+group = "基本編集"
+order = 170
+label = "書き出し・クレジット"
+status = "標準"
+cli = [
+    "--export-credits", "--export-mp4", "--export-wav", "--save-frame", "--preview-frame",
+    "--bench-preview",
+]
+mcp = [
+    "svvm_export_video", "svvm_export_audio", "svvm_preview_frame", "svvm_snapshot",
+    "svvm_live_preview", "svvm_add_chapter", "svvm_export_timestamps", "svvm_materials",
+    "svvm_dialogue_list",
+]
+
+[[editors]]
+order = 60
+label = "書き出しキュー…"
+run = "render_queue::open"

@@ -1,7 +1,7 @@
 use crate::{
     document::{EditCommand, History, ItemReplacement, Project},
     export_range::scene_frames,
-    preview_queue::benchmark_frame,
+    preview_queue::Snapshot,
 };
 use std::{path::Path, time::Instant};
 
@@ -29,12 +29,14 @@ pub(super) fn run(path: &Path, samples: u64) -> Result<(), String> {
         return Err("Empty main scene".into());
     }
     // Warm up the renderer, not the measured frame cache.
-    crate::preview_queue::render_frame(&project, 0, 0, true)?;
-    crate::preview_queue::invalidate_cache();
+    crate::plugins::preview::replace(&crate::plugins::registry::list()?);
     let snapshot = std::sync::Arc::new(project.clone());
+    crate::preview_queue::render_frame(&snapshot, 0, 0, true, svvm_core::render::Backend::Auto)?;
+    crate::preview_queue::invalidate_cache();
+    let mut snapshot = Snapshot::benchmark(snapshot, count);
     let start = Instant::now();
     for frame in 0..count {
-        benchmark_frame(&snapshot, frame, true, count)?;
+        snapshot.benchmark_frame(frame, true)?;
     }
     let fps = count as f64 / start.elapsed().as_secs_f64();
     // Do not charge speculative playback work to the first random seek.
@@ -46,12 +48,19 @@ pub(super) fn run(path: &Path, samples: u64) -> Result<(), String> {
     for i in 0..count {
         // Midpoint of each equal-length interval, including for a single sample.
         let frame = ((2 * i + 1) as u128 * length as u128 / (2 * count) as u128) as u64;
+        project.current_frame = frame;
         for timings in [&mut seek, &mut hits] {
             let start = Instant::now();
-            // Paused seeks, unlike uninterrupted playback, snapshot the current edits.
-            benchmark_frame(&std::sync::Arc::new(project.clone()), frame, false, length)?;
+            // As in the editor, only external providers see a serialized playhead.
+            if crate::plugins::preview::active() {
+                snapshot = Snapshot::benchmark(std::sync::Arc::new(project.clone()), length);
+            }
+            snapshot.benchmark_frame(frame, false)?;
             timings.push(start.elapsed().as_secs_f64() * 1000.);
         }
+    }
+    drop(snapshot);
+    for _ in 0..count {
         let start = Instant::now();
         history.execute(
             &mut project,

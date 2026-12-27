@@ -36,14 +36,20 @@ impl Kind {
 }
 
 pub(super) fn character<'a>(project: &'a Project, clip: &'a Clip) -> Option<&'a str> {
+    character_with(clip, || {
+        let mut voices = project.tracks.iter().flat_map(|t| &t.clips)
+            .filter(|c| c.group_id == clip.group_id).filter_map(|c| c.voice.as_ref());
+        let first = voices.next()?;
+        voices.next().is_none().then_some(first)
+    })
+}
+
+pub(super) fn character_with<'a>(clip: &'a Clip, speaker: impl FnOnce() -> Option<&'a crate::document::VoiceLine>) -> Option<&'a str> {
     if let Some(portrait) = &clip.portrait { return Some(&portrait.character); }
     if let Some(voice) = &clip.voice { return Some(&voice.character); }
-    let group = clip.group_id?;
-    if !crate::regenerate::generated_pose(clip) { return None; }
-    let mut voices = project.tracks.iter().flat_map(|t| &t.clips)
-        .filter(|c| c.group_id == Some(group)).filter_map(|c| c.voice.as_ref());
-    let name = &voices.next()?.character;
-    (voices.next().is_none() && !name.is_empty()).then_some(name)
+    if clip.group_id.is_none() || !crate::regenerate::generated_pose(clip) { return None; }
+    let name = &speaker()?.character;
+    (!name.is_empty()).then_some(name)
 }
 
 pub(super) fn custom_color(project: &Project, colors: &ItemColors, clip: &Clip, name: Option<&str>) -> Option<u32> {
@@ -236,19 +242,7 @@ fn color_hsv(color: u32) -> (f32, f32, f32) {
     (hue, if max == 0. { 0. } else { delta / max }, max)
 }
 
-pub(crate) fn hsv_color(hue: f32, saturation: f32, value: f32) -> u32 {
-    let h = hue.rem_euclid(1.) * 6.;
-    let c = value * saturation;
-    let x = c * (1. - (h.rem_euclid(2.) - 1.).abs());
-    let (r, g, b) = match h as u8 {
-        0 => (c, x, 0.), 1 => (x, c, 0.), 2 => (0., c, x),
-        3 => (0., x, c), 4 => (x, 0., c), _ => (c, 0., x),
-    };
-    let m = value - c;
-    ((((r + m) * 255.).round() as u32) << 16)
-        | ((((g + m) * 255.).round() as u32) << 8)
-        | ((b + m) * 255.).round() as u32
-}
+use svvm_renderer::standard::hsv_color;
 
 impl Picker {
     pub(super) fn new(input: &Entity<TextInput>, cx: &mut Context<Gallery>) -> Self {

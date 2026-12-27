@@ -1,0 +1,9 @@
+group = "MV・映像演出"
+order = 300
+label = "3Dカメラ"
+status = "標準"
+
+[[editors]]
+order = 20
+label = "3Dカメラ…"
+run = "camera::open"

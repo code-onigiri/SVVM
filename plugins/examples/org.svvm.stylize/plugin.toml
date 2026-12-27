@@ -1,0 +1,48 @@
+[plugin]
+id = "org.svvm.stylize"
+name = "漫画・レトロ加工"
+author = "SVVM"
+description = "画像や動画に網点トーン、減色ディザ、輪郭発光をかけます。"
+version = "1.0.0"
+api_version = 2
+capabilities = ["shader.effect"]
+permissions = ["shader"]
+
+# Shader parameter slots follow lexicographic ID order.
+[[commands]]
+id = "halftone"
+name = "漫画の網点トーン"
+kind = "shader"
+entry = "halftone.wgsl"
+expose = true
+parameters = [
+    {id="angle", name="角度 (度)", type="float", default=45.0, min=-180.0, max=180.0},
+    {id="contrast", name="コントラスト", type="float", default=1.15, min=0.1, max=4.0},
+    {id="pitch", name="網点間隔 (px)", type="float", default=9.0, min=3.0, max=96.0},
+    {id="strength", name="適用率", type="float", default=1.0, min=0.0, max=1.0},
+]
+
+[[commands]]
+id = "dither"
+name = "減色・規則ディザ"
+kind = "shader"
+entry = "dither.wgsl"
+expose = true
+parameters = [
+    {id="levels", name="各色の階調数", type="int", default=4, min=2, max=32},
+    {id="size", name="ドットサイズ (px)", type="int", default=3, min=1, max=64},
+    {id="strength", name="ディザの強さ", type="float", default=1.0, min=0.0, max=1.0},
+]
+
+[[commands]]
+id = "edge_glow"
+name = "輪郭発光"
+kind = "shader"
+entry = "edge_glow.wgsl"
+expose = true
+parameters = [
+    {id="hue", name="色相 (度)", type="float", default=190.0, min=0.0, max=360.0},
+    {id="radius", name="発光幅 (px)", type="float", default=4.0, min=1.0, max=32.0},
+    {id="strength", name="発光の強さ", type="float", default=1.6, min=0.0, max=6.0},
+    {id="threshold", name="輪郭のしきい値", type="float", default=0.04, min=0.0, max=1.0},
+]

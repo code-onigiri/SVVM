@@ -35,8 +35,10 @@ fn proxy_sender() -> &'static SyncSender<(PathBuf, PathBuf)> {
     &SENDER
 }
 
-pub(super) fn use_video_proxies(project: &mut crate::Project) {
+/// Only snapshots with actual substitutions must be kept away from audio.
+pub(super) fn use_video_proxies(project: &mut crate::Project) -> bool {
     let mut sources = HashMap::new();
+    let mut replaced = false;
     for scene in std::iter::once(&mut project.tracks)
         .chain(project.additional_scenes.iter_mut().map(|s| &mut s.tracks))
     {
@@ -44,27 +46,25 @@ pub(super) fn use_video_proxies(project: &mut crate::Project) {
             if !matches!(clip.kind, crate::document::ClipKind::Video) {
                 continue;
             }
-            let Some(source) = clip.source.as_deref() else {
-                continue;
+            let Some(source) = clip.source.as_mut() else { continue };
+            let path = match sources.get(source.as_str()) {
+                Some(path) => path,
+                None => sources.entry(source.clone()).or_insert_with(||
+                    create_video_proxy(source).map(|p| p.to_string_lossy().into_owned())
+                ),
             };
-            if !sources.contains_key(source) {
-                sources.insert(
-                    source.to_owned(),
-                    create_video_proxy(source).map(|p| p.to_string_lossy().into_owned()),
-                );
-            }
-            let Some(path) = &sources[source] else {
-                continue;
-            };
+            let Some(path) = path else { continue };
             if clip.native_image_size {
                 clip.scale *= 2.;
                 for key in &mut clip.scale_keyframes {
                     key.value *= 2.;
                 }
             }
-            clip.source = Some(path.clone());
+            source.clone_from(path);
+            replaced = true;
         }
     }
+    replaced
 }
 
 fn create_video_proxy(source: &str) -> Option<PathBuf> {

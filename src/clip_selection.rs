@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use crate::document::{Clip, EditCommand, Project};
 
 use super::Gallery;
+pub(super) use crate::document::{portrait_run, linked_single_pose};
 
 fn clips(view: &Gallery) -> impl Iterator<Item = &crate::document::Clip> {
     view.project.tracks.iter().flat_map(|track| &track.clips)
@@ -113,30 +114,6 @@ pub(super) fn split_focus(project: &Project, edit: &EditCommand, id: u64, frame:
         pose.id
     } else { id };
     parts.iter().find(|(_, original, _)| original.id == target).map(|(_, _, right)| right.id)
-}
-
-pub(super) fn portrait_run(project: &Project, id: u64) -> Option<&[Clip]> {
-    for track in &project.tracks {
-        let Some(index) = track.clips.iter().position(|clip| clip.id == id) else { continue };
-        let clips = &track.clips;
-        let mut start = index;
-        let mut end = index + 1;
-        while start > 0 && crate::regenerate::matching_poses(&clips[start - 1], &clips[start]) {
-            start -= 1;
-        }
-        while end < clips.len() && crate::regenerate::matching_poses(&clips[end - 1], &clips[end]) {
-            end += 1;
-        }
-        return (end - start > 1 || linked_single_pose(project, &clips[index])).then_some(&clips[start..end]);
-    }
-    None
-}
-
-pub(super) fn linked_single_pose(project: &Project, clip: &Clip) -> bool {
-    clip.group_id.is_some() && crate::regenerate::generated_pose(clip)
-        && crate::regenerate::editor_pair(project, clip).is_some_and(|(voice, _)| {
-            voice.start_frame == clip.start_frame && voice.duration_frames == clip.duration_frames
-        })
 }
 
 pub(super) fn transform_targets(view: &Gallery) -> BTreeSet<u64> {

@@ -1,0 +1,9 @@
+[plugin]
+id = "org.example.solidpreview"
+name = "単色背景プレビュー"
+version = "1.0.0"
+api_version = 3
+preview = "libsolid_preview.so"
+preview_static = true
+capabilities = ["preview.render"]
+permissions = ["native"]

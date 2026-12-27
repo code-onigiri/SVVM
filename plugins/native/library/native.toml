@@ -1,0 +1,14 @@
+group = "基本編集"
+order = 110
+label = "素材・検索・再リンク"
+status = "標準"
+cli = [
+    "--media-usage", "--relink-id", "--relink-media", "--thumbnail",
+    "--save-template", "--insert-template", "--apply-template-effects",
+    "--save-scene-template", "--insert-scene-template",
+]
+mcp = [
+    "svvm_media_probe", "svvm_add_media", "svvm_relink_media", "svvm_thumbnail",
+    "svvm_save_template", "svvm_insert_template", "svvm_apply_template_effects",
+    "svvm_save_scene_template", "svvm_insert_scene_template",
+]

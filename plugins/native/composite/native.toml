@@ -1,0 +1,10 @@
+preview = "gpu_preview::render_bgra"
+group = "基本編集"
+order = 140
+label = "合成・参照マット"
+status = "標準"
+cli = [
+    "--matte", "--set-clip-always-on-top", "--set-clip-depth", "--set-clip-clipping",
+    "--set-clip-flip-horizontal", "--apply-layer-appearance",
+]
+mcp = ["svvm_set_transform"]

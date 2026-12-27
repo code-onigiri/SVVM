@@ -1,0 +1,6 @@
+group = "MV・映像演出"
+order = 310
+label = "素材・図形生成"
+status = "標準"
+cli = ["--generate-array"]
+mcp = ["svvm_add_shape", "svvm_trails"]

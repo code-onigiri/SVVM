@@ -1,9 +1,31 @@
 use super::*;
-use crate::document::Track;
+use crate::document::{ClipPlayback, Track};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
 pub(super) fn register(list: &mut Vec<Value>) {
+    add(
+        list,
+        "svvm_set_clip_playback",
+        "Set playback rate, pitch preservation, and looping.",
+        &[
+            "project",
+            "output",
+            "scene?",
+            "clip_id",
+            "value",
+            "preserve_pitch",
+            "looping",
+        ],
+    );
+    add(
+        list,
+        "svvm_set_source_offset",
+        "Set a media clip's source offset in frames.",
+        &["project", "output", "scene?", "clip_id", "frame"],
+    );
+    add(list, "svvm_add_chapter", "Insert a hidden point label at a scene frame. Use svvm_export_timestamps to generate a video description.",
+        &["project", "output", "scene?", "frame", "name"]);
     add(
         list,
         "svvm_add_track",
@@ -16,6 +38,10 @@ pub(super) fn register(list: &mut Vec<Value>) {
         "Rename or change track color and volume.",
         &["project", "output", "scene?", "track_id", "name", "color", "volume"],
     );
+    add(list, "svvm_set_mixer",
+        "Update track EQ, compressor, volume (%) or ducking. duck_voices=true follows all voices on other non-ducked tracks of this scene, false clears ducking. Alternatively pass duck_from as a source track ID. Omitted settings stay unchanged.",
+        &["project", "output", "scene?", "track_id", "volume?", "bass_db?", "mid_db?", "treble_db?",
+            "compressor_ratio?", "compressor_threshold_db?", "duck_amount_db?", "duck_voices?", "duck_from?"]);
     add(
         list,
         "svvm_set_track_flags",
@@ -131,6 +157,27 @@ pub(super) fn call(name: &str, _root: &Path, args: &Value, project: &mut Project
         return Err("Scene not found".into());
     }
     let command = match name {
+        "svvm_set_clip_playback" => {
+            let playback = ClipPlayback {
+                percent: args["value"].as_f64().ok_or("Invalid playback rate")? as f32,
+                preserve_pitch: args["preserve_pitch"].as_bool().unwrap(),
+                looped: args["looping"].as_bool().unwrap(),
+            };
+            if !playback.validate() {
+                return Err("Invalid playback rate".into());
+            }
+            EditCommand::SetClipPlayback { clip_id: number(args, "clip_id"), playback }
+        }
+        "svvm_set_source_offset" => {
+            EditCommand::SetClipSourceStart {
+                clip_id: number(args, "clip_id"),
+                source_start_frame: number(args, "frame"),
+            }
+        }
+        "svvm_add_chapter" => {
+            crate::labels::add_chapter(scene_mut(project, args)?, number(args, "frame"), text(args, "name"))?;
+            return Ok(json!({"frame":args["frame"]}));
+        }
         "svvm_add_track" => {
             let mut track = Track::empty_layer(next_track_id(scene_mut(project, args)?)?);
             track.name = text(args, "name").into();
@@ -142,6 +189,30 @@ pub(super) fn call(name: &str, _root: &Path, args: &Value, project: &mut Project
             color_argb: color(args, "color")?,
             volume: args["volume"].as_f64().ok_or("Invalid volume")?,
         },
+        "svvm_set_mixer" => {
+            let track_id = number(args, "track_id");
+            let scene = scene_mut(project, args)?;
+            let track = scene.tracks.iter().find(|t| t.id == track_id).ok_or("Track not found")?;
+            let mut audio = track.audio;
+            for (key, field) in [
+                ("bass_db", &mut audio.bass_db), ("mid_db", &mut audio.mid_db),
+                ("treble_db", &mut audio.treble_db), ("compressor_ratio", &mut audio.compressor_ratio),
+                ("compressor_threshold_db", &mut audio.compressor_threshold_db), ("duck_amount_db", &mut audio.duck_amount_db),
+            ] {
+                if let Some(value) = args[key].as_f64() { *field = value as f32; }
+            }
+            if let Some(source) = args["duck_from"].as_u64() {
+                if args.get("duck_voices").is_some() || source == track_id || !scene.tracks.iter().any(|t| t.id == source) {
+                    return Err("Specify either another track for duck_from or duck_voices".into());
+                }
+                audio.duck_from = Some(source);
+                audio.duck_voices = false;
+            } else if let Some(enabled) = args["duck_voices"].as_bool() {
+                audio.duck_from = None;
+                audio.duck_voices = enabled;
+            }
+            EditCommand::SetTrackMixer { track_id, audio, volume: args["volume"].as_f64().unwrap_or(track.volume) }
+        }
         "svvm_set_track_flags" => EditCommand::SetTrackFlags {
             track_id: super::number(args, "track_id"),
             visible: args["visible"].as_bool().unwrap(),
@@ -277,6 +348,7 @@ pub(super) fn call(name: &str, _root: &Path, args: &Value, project: &mut Project
         _ => return Err("Unknown timeline tool".into()),
     };
     let result = match &command {
+        EditCommand::SetClipPlayback { clip_id, .. } | EditCommand::SetClipSourceStart { clip_id, .. } => json!({"clip_id":clip_id,"updated":true}),
         EditCommand::AddTracks { tracks } => json!({"track_id":tracks[0].id}),
         EditCommand::AddClip { clip, .. } => json!({"clip_id":clip.id}),
         _ => json!({}),

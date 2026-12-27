@@ -4,11 +4,15 @@ use mlua::{ChunkMode, HookTriggers, Lua, LuaSerdeExt, StdLib, Table, Value};
 use serde_json::Value as JsonValue;
 
 const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
-const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 const INSTRUCTION_BUDGET: u32 = 10_000_000;
 
+#[cfg(test)]
 pub(crate) fn run(entry: &Path, input: &JsonValue) -> Result<JsonValue, String> {
+    evaluate(entry, &read(entry)?, input, None)
+}
+
+pub(super) fn read(entry: &Path) -> Result<Vec<u8>, String> {
     let mut source = Vec::new();
     fs::File::open(entry)
         .map_err(|e| format!("Lua file: {e}"))?
@@ -18,10 +22,11 @@ pub(crate) fn run(entry: &Path, input: &JsonValue) -> Result<JsonValue, String> 
     if source.len() as u64 > MAX_SCRIPT_BYTES {
         return Err("Lua script exceeds 1 MiB".into());
     }
-    let input_json = serde_json::to_vec(input).map_err(|e| format!("Lua input: {e}"))?;
-    if input_json.len() > MAX_INPUT_BYTES {
-        return Err("Lua input exceeds 16 MiB".into());
-    }
+    Ok(source)
+}
+
+pub(super) fn evaluate(entry: &Path, source: &[u8], input: &impl serde::Serialize, lease: Option<super::runtime::Lease>) -> Result<JsonValue, String> {
+    super::limited_input(input, std::io::sink(), "Lua")?;
 
     let lua = Lua::new_with(
         StdLib::MATH | StdLib::STRING | StdLib::TABLE | StdLib::UTF8,
@@ -48,7 +53,9 @@ pub(crate) fn run(entry: &Path, input: &JsonValue) -> Result<JsonValue, String> 
     let remaining = Cell::new(INSTRUCTION_BUDGET / 1_000);
     lua.set_hook(HookTriggers::new().every_nth_instruction(1_000), move |_, _| {
         remaining.set(remaining.get().saturating_sub(1));
-        if remaining.get() == 0 {
+        if lease.as_ref().is_some_and(|lease| lease.cancelled()) {
+            Err(mlua::Error::RuntimeError("Plugin disabled".into()))
+        } else if remaining.get() == 0 {
             Err(mlua::Error::RuntimeError("instruction limit exceeded".into()))
         } else {
             Ok(mlua::VmState::Continue)
@@ -58,7 +65,7 @@ pub(crate) fn run(entry: &Path, input: &JsonValue) -> Result<JsonValue, String> 
 
     let input_table = lua.to_value(input).map_err(|e| format!("Lua input: {e}"))?;
     let result: Table = lua
-        .load(source.as_slice())
+        .load(source)
         .set_mode(ChunkMode::Text)
         .set_name(entry.display().to_string())
         .call(input_table)

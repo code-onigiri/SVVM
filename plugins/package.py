@@ -47,7 +47,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default=DEFAULT_BASE,
                         help="raw URL prefix used by catalog entries")
+    parser.add_argument("--native", type=Path, help="package the native commentary library without publishing it to the portable catalog")
+    parser.add_argument("--frontend", type=Path, help="write a standalone caption desk .svvmp package")
     args = parser.parse_args()
+    if args.frontend:
+        example = EXAMPLES / "org.svvm.captiondesk"
+        archive(example, args.frontend, tomllib.loads((example / "plugin.toml").read_text(encoding="utf-8")))
+        return
+    if args.native:
+        from tempfile import TemporaryDirectory
+        library = args.native
+        if library.name not in ("libsvvm_native_commentary.so", "libsvvm_native_commentary.dylib", "svvm_native_commentary.dll") or library.is_symlink():
+            parser.error("expected a native commentary library for the target OS")
+        with TemporaryDirectory() as tmp:
+            example = Path(tmp)
+            text = (EXAMPLES / "org.svvm.nativecommentary/plugin.toml").read_text(encoding="utf-8")
+            text = text.replace("libsvvm_native_commentary.so", library.name)
+            (example / "plugin.toml").write_text(text, encoding="utf-8")
+            (example / library.name).write_bytes(library.read_bytes())
+            target = library.with_name("org.svvm.nativecommentary.svvmp")
+            archive(example, target, tomllib.loads(text))
+            print(target)
+        return
     catalog = []
     extended = []
     for example in sorted(EXAMPLES.iterdir()):
@@ -55,6 +76,8 @@ def main():
             continue
         manifest = tomllib.loads((example / "plugin.toml").read_text(encoding="utf-8"))
         info = manifest["plugin"]
+        if "frontend" in info or any(cmd["kind"] == "native" for cmd in manifest.get("commands", [])):
+            continue
         package = DIST / f"{info['id']}.svvmp"
         archive(example, package, manifest)
         digest = hashlib.sha256(package.read_bytes()).hexdigest()

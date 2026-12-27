@@ -11,15 +11,17 @@ use gpui::{
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
+mod browser;
 mod inputs;
+use browser::{Browser, PAGE_SIZE, Row, Section, Status};
 
 enum Page {
-    Manager,
+    Manager(Box<Browser>),
     Configure { plugin: Plugin, command: Command },
 }
 #[derive(Clone)]
 enum Confirm {
-    Enable,
+    Enable(std::collections::BTreeMap<String, String>),
     Disable,
     Remove,
     Rollback(String),
@@ -35,13 +37,12 @@ pub(super) struct Edit {
     fields: Vec<(String, Entity<TextInput>, Subscription)>,
     search: Entity<TextInput>,
     _search_subscription: Option<Subscription>,
-    category: Option<String>,
     source_parameters: Option<Value>,
     curve_frame: u64,
     inputs: Option<inputs::Bindings>,
     basic: bool,
     colors: Vec<(usize, Picker)>,
-    installing: bool,
+    busy: Option<&'static str>,
     pub(super) error: Option<String>,
     confirm: Option<(String, Confirm)>,
 }
@@ -50,6 +51,7 @@ pub(super) struct Edit {
 pub(crate) struct Panels {
     open: Vec<Panel>,
     pending: Option<String>,
+    revision: u64,
 }
 
 struct Panel {
@@ -64,13 +66,25 @@ struct PanelWindow {
 }
 
 impl Edit {
+    pub(super) fn compact(&self) -> bool {
+        matches!(&self.page, Page::Configure { command, .. }
+            if self.fields.is_empty() && self.inputs.is_none() && command.layout.is_empty()
+                && !matches!(command.kind.as_str(), "shader" | "transition"))
+    }
+
     pub(super) fn is_composing(&self, cx: &App) -> bool {
-        self.fields.iter().any(|(_, field, _)| field.read(cx).is_composing())
+        self.search.read(cx).is_composing() || self.fields.iter().any(|(_, field, _)| field.read(cx).is_composing())
+    }
+
+    fn reindex(&mut self) {
+        if let Page::Manager(browser) = &mut self.page {
+            browser.reindex(&self.plugins, &self.preferences, &self.catalog);
+        }
     }
 }
 
 fn archived_versions(installed: &[Plugin]) -> std::collections::HashMap<String, Vec<String>> {
-    installed.iter().filter_map(|plugin| {
+    installed.iter().filter(|plugin| !plugin.dir.as_os_str().is_empty()).filter_map(|plugin| {
         let info = &plugin.manifest.plugin;
         let mut versions = plugins::registry::versions(&info.id).ok()?;
         versions.retain(|version| version != &info.version);
@@ -80,61 +94,80 @@ fn archived_versions(installed: &[Plugin]) -> std::collections::HashMap<String, 
 }
 
 pub(super) fn search_commands(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
-    open(view, window, cx);
-    if let Some(edit) = &view.plugin_edit {
-        window.focus(&edit.search.read(cx).focus_handle(cx));
-    }
+    open_manager(view, Section::Commands, window, cx);
 }
 
 pub(super) fn open(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
+    open_manager(view, Section::Installed, window, cx);
+}
+
+fn open_manager(view: &mut Gallery, section: Section, window: &mut Window, cx: &mut Context<Gallery>) {
     view.open_menu = None;
-    let ((installed, preferences), error) = match plugins::registry::list_with_preferences() {
-        Ok(snapshot) => (snapshot, None),
-        Err(error) => (Default::default(), Some(error)),
-    };
+    let mut browser = Box::<Browser>::default();
+    browser.section = section;
+    browser.workspace = view.packages.enabled("workspace");
+    let search = cx.new(|cx| TextInput::new(String::new(), view.theme, cx).with_placeholder("名前・ID・説明・種類で検索（スペースで絞り込み）"));
+    let subscription = cx.observe(&search, |view, input, cx| {
+        if let Some(Edit { page: Page::Manager(browser), .. }) = &mut view.plugin_edit {
+            let text = input.read(cx).text();
+            if text != browser.query {
+                browser.query.clear();
+                browser.query.push_str(text);
+                browser.filter();
+                cx.notify();
+            }
+        }
+    });
+    let focus = cx.focus_handle();
+    if section == Section::Commands {
+        window.focus(&search.read(cx).focus_handle(cx));
+    } else {
+        window.focus(&focus);
+    }
     view.plugin_edit = Some(Edit {
-        focus: cx.focus_handle(),
-        page: Page::Manager,
-        versions: archived_versions(&installed),
-        plugins: installed,
-        preferences,
+        focus,
+        page: Page::Manager(browser),
+        versions: Default::default(),
+        plugins: Vec::new(),
+        preferences: Default::default(),
         catalog: Vec::new(),
         fields: Vec::new(),
-        search: cx.new(|cx| TextInput::new(String::new(), view.theme, cx).with_placeholder("編集コマンド・プラグイン名・説明・IDで検索")),
-        _search_subscription: None,
-        category: None,
+        search,
+        _search_subscription: Some(subscription),
         source_parameters: None,
         curve_frame: 0,
         inputs: None,
         basic: false,
         colors: Vec::new(),
-        installing: false,
-        error,
+        busy: None,
+        error: None,
         confirm: None,
     });
-    if let Some(edit) = &mut view.plugin_edit {
-        let input = edit.search.clone();
-        edit._search_subscription = Some(cx.observe(&input, |_, _, cx| cx.notify()));
-    }
-    window.focus(&view.plugin_edit.as_ref().unwrap().focus);
-    cx.notify();
+    sync_plugins(view, plugins::registry::list_with_preferences(), false, cx);
 }
 
 fn refresh_catalog(view: &mut Gallery, cx: &mut Context<Gallery>) {
     let Some(edit) = &mut view.plugin_edit else { return };
-    if edit.installing { return; }
-    edit.installing = true;
+    if edit.busy.is_some() { return; }
+    edit.busy = Some("カタログを確認しています…");
     edit.error = None;
     cx.notify();
     cx.spawn(async move |this, cx| {
         let result = cx.background_executor().spawn(async { plugins::catalog::load() }).await;
         let _ = this.update(cx, |view, cx| {
             if let Some(edit) = &mut view.plugin_edit {
-                edit.installing = false;
+                edit.busy = None;
                 match result {
                     Ok(catalog) => {
                         edit.catalog = catalog;
-                        edit.category = None;
+                        if let Page::Manager(browser) = &mut edit.page {
+                            browser.loaded = true;
+                            if browser.section != Section::Catalog {
+                                browser.section = Section::Catalog;
+                                browser.page(0);
+                            }
+                        }
+                        edit.reindex();
                         edit.error = None;
                     }
                     Err(error) => edit.error = Some(error),
@@ -161,44 +194,193 @@ fn install(view: &mut Gallery, path: PathBuf, cx: &mut Context<Gallery>) {
     install_async(view, move || plugins::registry::install(&path), cx);
 }
 
-fn install_async(
+fn install_async(view: &mut Gallery, run: impl FnOnce() -> Result<Plugin, String> + Send + 'static, cx: &mut Context<Gallery>) {
+    refresh_async(view, "インストールしています…", move || run().map(|plugin| Some(plugin.manifest.plugin.id)), cx);
+}
+
+fn rescan(view: &mut Gallery, cx: &mut Context<Gallery>) {
+    refresh_async(view, "プラグインを再読み込みしています…", || {
+        plugins::worker::unload_all();
+        Ok(None)
+    }, cx);
+}
+
+fn replace_inspectors(view: &mut Gallery, profiles: crate::profiles::Catalog) {
+    let selected = &view.inspector_profiles.profiles[view.inspector_profile_index];
+    let index = profiles.index(&selected.id);
+    let fallback = profiles.profiles[index].id != selected.id;
+    let dock_changed = profiles.profiles[index].dock != selected.dock;
+    if &profiles.profiles[index] != selected {
+        // An in-progress numeric value may use the old profile's coordinate origin.
+        view.editing = None;
+    }
+    view.inspector_profiles = profiles;
+    view.inspector_profile_index = index;
+    if dock_changed { view.apply_profile_dock(); }
+    if fallback || dock_changed {
+        crate::save_workspace(view);
+    }
+    #[cfg(target_os = "macos")]
+    { view.native_menus.key = None; }
+}
+
+fn still_active(plugin: &Plugin, installed: &[Plugin]) -> bool {
+    plugin.enabled && installed.iter().any(|p| p.enabled && p.dir == plugin.dir && p.manifest == plugin.manifest)
+}
+
+fn reconcile_plugins(view: &mut Gallery, installed: &[Plugin], profiles: Option<crate::profiles::Catalog>, cx: &mut Context<Gallery>) {
+    // The registry has already resolved dependency chains, unlike the saved grants.
+    let stale = |edit: &Edit| matches!(&edit.page, Page::Configure { plugin, .. } if !still_active(plugin, installed));
+    let panels = &mut view.plugin_panels;
+    panels.revision = panels.revision.wrapping_add(1);
+    let count = panels.open.len();
+    panels.open.retain(|panel| !stale(&panel.edit));
+    if panels.pending.as_ref().is_some_and(|id| !panels.open.iter().any(|p| &p.id == id)) {
+        panels.pending = None;
+    }
+    let close_dialog = view.plugin_edit.as_ref().is_some_and(stale);
+    if close_dialog {
+        view.plugin_edit = None;
+    }
+    let closed = close_dialog || count != panels.open.len();
+    if closed && panels.open.is_empty() {
+        view.plugin_effect_index = None;
+    }
+    let changed = installed.len() != view.plugin_menu.len() || installed.iter().zip(&view.plugin_menu)
+        .any(|(a, b)| a.enabled != b.enabled || a.dir != b.dir || a.manifest != b.manifest);
+    if changed || profiles.is_some() {
+        if changed { installed.clone_into(&mut view.plugin_menu); }
+        replace_inspectors(view, profiles.unwrap_or_else(|| crate::profiles::Catalog::from_plugins(installed)));
+        crate::media_bin::refresh_templates(view, cx);
+        if closed { view.plugin_preview = None; }
+        if !crate::preview_queue::ffmpeg_only(view) && (plugins::preview::active()
+            || installed.iter().any(|p| p.enabled && p.manifest.plugin.preview.is_some())) {
+            plugins::preview::replace(installed);
+            let backend = view.preview_queue.backend();
+            crate::preview_queue::change_backend(view, backend, cx);
+        } else {
+            crate::preview_queue::invalidate_cache();
+            crate::schedule_preview(view, cx);
+        }
+    } else if closed {
+        crate::clear_plugin_preview(view, cx);
+    }
+}
+
+pub(super) fn sync_plugins(
     view: &mut Gallery,
-    run: impl FnOnce() -> Result<Plugin, String> + Send + 'static,
+    snapshot: Result<(Vec<Plugin>, std::collections::HashMap<String, bool>), String>,
+    reload: bool,
+    cx: &mut Context<Gallery>,
+) {
+    let ((installed, preferences), error) = match snapshot {
+        Ok(snapshot) => (snapshot, None),
+        Err(error) => (Default::default(), Some(error)),
+    };
+    let profiles = (reload && plugins::preview::active()).then(|| crate::profiles::Catalog::from_plugins(&installed));
+    reconcile_plugins(view, &installed, profiles, cx);
+    if let Some(edit @ Edit { page: Page::Manager(_), .. }) = &mut view.plugin_edit {
+        edit.versions = archived_versions(&installed);
+        edit.plugins = installed;
+        edit.preferences = preferences;
+        edit.confirm = None;
+        edit.error = error;
+        edit.reindex();
+    }
+    cx.notify();
+}
+
+fn refresh_async(
+    view: &mut Gallery,
+    message: &'static str,
+    run: impl FnOnce() -> Result<Option<String>, String> + Send + 'static,
     cx: &mut Context<Gallery>,
 ) {
     let Some(edit) = &mut view.plugin_edit else { return };
-    if edit.installing || !matches!(edit.page, Page::Manager) {
+    if edit.busy.is_some() || !matches!(edit.page, Page::Manager(_)) {
         return;
     }
-    edit.installing = true;
+    edit.busy = Some(message);
     edit.confirm = None;
     edit.error = None;
+    let revision = view.plugin_panels.revision;
+    let focus = edit.focus.clone();
     cx.notify();
     cx.spawn(async move |this, cx| {
         let result = cx
             .background_executor()
-            .spawn(async move { run().and_then(|_| plugins::registry::list_with_preferences()) })
+            .spawn(async move {
+                let installed = run();
+                let snapshot = plugins::registry::list_with_preferences().map(|(plugins, preferences)| {
+                    let versions = archived_versions(&plugins);
+                    let profiles = crate::profiles::Catalog::from_plugins(&plugins);
+                    (plugins, preferences, versions, profiles)
+                });
+                (installed, snapshot)
+            })
             .await;
         let _ = this.update(cx, |view, cx| {
-            if let Some(edit) = &mut view.plugin_edit {
-                edit.installing = false;
-                match result {
-                    Ok((plugins, preferences)) => {
-                        edit.preferences = preferences;
-                        edit.versions = archived_versions(&plugins);
-                        view.plugin_menu = plugins.clone();
-                        edit.plugins = plugins;
-                        crate::media_bin::refresh_templates(view, cx);
-                        crate::preview_queue::invalidate_cache();
-                        crate::schedule_preview(view, cx);
+            let (installed, snapshot) = result;
+            // A settings change may have overtaken the background scan.
+            if revision != view.plugin_panels.revision {
+                sync_plugins(view, plugins::registry::list_with_preferences(), false, cx);
+            } else {
+                match snapshot {
+                    Ok((plugins, preferences, versions, profiles)) => {
+                        reconcile_plugins(view, &plugins, Some(profiles), cx);
+                        if let Some(edit @ Edit { page: Page::Manager(_), .. }) = &mut view.plugin_edit {
+                            edit.preferences = preferences;
+                            edit.versions = versions;
+                            edit.plugins = plugins;
+                            if edit.focus != focus { edit.reindex(); }
+                        }
                     }
+                    Err(error) => sync_plugins(view, Err(error), false, cx),
+                }
+            }
+            if let Some(edit) = &mut view.plugin_edit
+                && edit.focus == focus
+                && let Page::Manager(browser) = &mut edit.page
+            {
+                edit.busy = None;
+                match installed {
+                    Ok(Some(id)) => {
+                        browser.section = Section::Installed;
+                        browser.status = Status::All;
+                        browser.page(0);
+                        browser.query.clone_from(&id);
+                        edit.search.update(cx, |input, cx| input.set_text(id, cx));
+                    }
+                    Ok(None) => {}
                     Err(error) => edit.error = Some(error),
                 }
-                cx.notify();
+                edit.reindex();
             }
+            cx.notify();
         });
     })
     .detach();
+}
+
+fn menu_command<'a>(installed: &'a [Plugin], owner: &str, id: &str) -> Option<(&'a Plugin, &'a Command)> {
+    let plugin = installed.iter().find(|p| p.enabled && p.manifest.plugin.id == owner)?;
+    if plugin.manifest.voice && id == "voice" { return None; }
+    let command = plugin.manifest.commands.iter().find(|c| c.id == id)?;
+    Some((plugin, command))
+}
+
+// A refresh can reorder or remove entries between painting the menu and clicking it.
+pub(super) fn menu_action(plugin: &Plugin, command: &Command)
+    -> impl Fn(&mut Gallery, &mut Window, &mut Context<Gallery>) + 'static + use<>
+{
+    let owner = plugin.manifest.plugin.id.clone();
+    let id = command.id.clone();
+    move |view, window, cx| {
+        if view.plugin_busy { return; }
+        let Some((plugin, command)) = menu_command(&view.plugin_menu, &owner, &id) else { return };
+        view.plugin_effect_index = None;
+        configure(view, plugin.clone(), command.clone(), window, cx);
+    }
 }
 
 pub(super) fn configure(
@@ -268,13 +450,12 @@ pub(super) fn configure(
         fields,
         search: cx.new(|cx| TextInput::new(String::new(), view.theme, cx)),
         _search_subscription: None,
-        category: None,
         source_parameters,
         curve_frame: frame,
         inputs,
         basic: false,
         colors,
-        installing: false,
+        busy: None,
         error: None,
         confirm: None,
     });
@@ -282,7 +463,7 @@ pub(super) fn configure(
 }
 
 pub(super) fn cancel(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gallery>) {
-    if view.plugin_edit.as_ref().is_some_and(|e| e.installing) {
+    if view.plugin_edit.as_ref().is_some_and(|e| e.busy.is_some()) {
         return;
     }
     view.plugin_edit = None;
@@ -311,7 +492,7 @@ fn display_parameter(value: &Value, frame: u64, integer: bool) -> String {
 }
 
 fn toggle_action(preferences: &std::collections::HashMap<String, bool>, id: &str) -> Confirm {
-    if preferences.get(id) == Some(&true) { Confirm::Disable } else { Confirm::Enable }
+    if preferences.get(id) == Some(&true) { Confirm::Disable } else { Confirm::Enable(Default::default()) }
 }
 
 #[cfg(test)]
@@ -329,7 +510,7 @@ mod tests {
                 {"id":"size","name":"Size","type":"int","default":30}
             ]
         })).unwrap();
-        assert!(matches_command(&command, "typography"));
+        assert!(browser::command_text(&command).contains("typography"));
         assert_eq!(field_order(&command), [(2, Some("Typography")), (1, None), (0, None)]);
     }
 
@@ -337,8 +518,52 @@ mod tests {
     fn manager_can_revoke_a_saved_grant_without_an_active_plugin() {
         let preferences = std::collections::HashMap::from([("blocked".into(), true), ("off".into(), false)]);
         assert!(matches!(toggle_action(&preferences, "blocked"), Confirm::Disable));
-        assert!(matches!(toggle_action(&preferences, "off"), Confirm::Enable));
-        assert!(matches!(toggle_action(&preferences, "new"), Confirm::Enable));
+        assert!(matches!(toggle_action(&preferences, "off"), Confirm::Enable(_)));
+        assert!(matches!(toggle_action(&preferences, "new"), Confirm::Enable(_)));
+    }
+
+    #[test]
+    fn menu_selection_survives_reordering_but_not_removal_or_disable() {
+        let plugin = |id| Plugin {
+            dir: Default::default(), enabled: true,
+            manifest: serde_json::from_value(serde_json::json!({
+                "plugin":{"id":id,"name":"Tools","api_version":2,"version":"1"},
+                "commands":[{"id":"a","name":"A","kind":"lua","entry":"a.lua"},
+                            {"id":"b","name":"B","kind":"lua","entry":"b.lua"}]
+            })).unwrap(),
+        };
+        let mut list = [plugin("one"), plugin("two")];
+        list.swap(0, 1);
+        list[1].manifest.commands.reverse();
+        let (owner, command) = menu_command(&list, "one", "a").unwrap();
+        assert_eq!(owner.manifest.plugin.id, "one");
+        assert_eq!(command.entry, "a.lua");
+        list[1].enabled = false;
+        assert!(menu_command(&list, "one", "a").is_none());
+        list[1].enabled = true;
+        list[1].manifest.commands.pop();
+        assert!(menu_command(&list, "one", "a").is_none());
+        assert!(menu_command(&list[..1], "one", "b").is_none());
+    }
+
+    #[test]
+    fn panel_requires_the_same_active_installation_after_refresh() {
+        let plugin = Plugin {
+            dir: "org.example.panel".into(),
+            enabled: true,
+            manifest: serde_json::from_value(serde_json::json!({
+                "plugin": {"id":"org.example.panel","name":"Panel","version":"2","api_version":3,
+                           "dependencies":["org.example.provider"]}
+            })).unwrap(),
+        };
+        let mut installed = [plugin.clone()];
+        assert!(still_active(&plugin, &installed));
+        installed[0].enabled = false;
+        assert!(!still_active(&plugin, &installed));
+        installed[0].enabled = true;
+        installed[0].manifest.plugin.version = "1".into();
+        assert!(!still_active(&plugin, &installed));
+        assert!(!still_active(&plugin, &[]));
     }
 
     #[test]
@@ -382,9 +607,21 @@ fn picker(focus: FocusHandle, id: String, cx: &mut Context<Gallery>) {
     .detach();
 }
 
-fn set_confirm(view: &mut Gallery, id: &str, action: Confirm, window: &mut Window, cx: &mut Context<Gallery>) {
+fn set_confirm(view: &mut Gallery, id: &str, mut action: Confirm, window: &mut Window, cx: &mut Context<Gallery>) {
     if let Some(edit) = &mut view.plugin_edit {
         window.focus(&edit.focus);
+        edit.error = None;
+        if let Confirm::Enable(entries) = &mut action {
+            let Some(plugin) = edit.plugins.iter().find(|p| p.manifest.plugin.id == id) else { return };
+            match plugins::registry::native_entries(plugin) {
+                Ok(digests) => *entries = digests,
+                Err(error) => {
+                    edit.error = Some(error);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         edit.confirm = Some((id.to_owned(), action));
         cx.notify();
     }
@@ -396,62 +633,62 @@ fn perform_confirm(view: &mut Gallery, window: &mut Window, cx: &mut Context<Gal
         return;
     };
     let result = match &action {
-        Confirm::Enable => plugins::registry::set_enabled(&id, true),
+        Confirm::Enable(entries) => edit.plugins.iter().find(|p| p.manifest.plugin.id == id)
+            .ok_or_else(|| format!("プラグインが見つかりません: {id}"))
+            .and_then(|plugin| plugins::registry::enable_confirmed(plugin, entries)),
         Confirm::Disable => plugins::registry::set_enabled(&id, false),
         Confirm::Remove => plugins::registry::uninstall(&id),
         Confirm::Rollback(version) => plugins::registry::rollback(&id, version).map(|_| ()),
     };
-    if result.is_ok() {
-        crate::preview_queue::invalidate_cache();
-        crate::schedule_preview(view, cx);
-    }
-    let panels_changed = result.is_ok()
-        && matches!(&action, Confirm::Disable | Confirm::Remove | Confirm::Rollback(_));
-    if panels_changed {
-        view.plugin_panels.open.retain(
-            |panel| !matches!(&panel.edit.page, Page::Configure { plugin, .. } if plugin.manifest.plugin.id == id),
-        );
-        crate::clear_plugin_preview(view, cx);
-    }
-    let result = result.and_then(|()| plugins::registry::list_with_preferences());
-    if let Some(edit) = &mut view.plugin_edit {
-        match result {
-            Ok((plugins, preferences)) => {
-                edit.preferences = preferences;
-                edit.versions = archived_versions(&plugins);
-                view.plugin_menu = plugins.clone();
-                edit.plugins = plugins;
-                edit.error = None;
-                crate::media_bin::refresh_templates(view, cx);
-            }
-            Err(error) => edit.error = Some(error),
+    match result {
+        Ok(()) => sync_plugins(view, plugins::registry::list_with_preferences(), false, cx),
+        Err(error) => {
+            edit.error = Some(error);
+            cx.notify();
         }
     }
-    cx.notify();
 }
 
 pub(super) fn window_title(edit: &Edit) -> &'static str {
     match edit.page {
-        Page::Manager => "SVVM — プラグイン管理",
+        Page::Manager(_) => "SVVM — プラグイン管理",
         Page::Configure { .. } => "SVVM — プラグインを設定",
     }
 }
 
 pub(super) fn dialog(edit: &Edit, packages: &crate::packages::Packages, palette: Palette, cx: &mut Context<Gallery>) -> impl IntoElement {
     let body = match &edit.page {
-        Page::Manager => manager_body(edit, packages, palette, cx),
-        Page::Configure { plugin, command } => configure_body(edit, plugin, command, palette, cx),
+        Page::Manager(browser) => manager_body(edit, browser, packages, palette, cx).into_any_element(),
+        Page::Configure { plugin, command } => div()
+            .id("plugin-editor-content")
+            .min_h_0()
+            .flex_1()
+            .overflow_y_scroll()
+            .p(px(12.))
+            .child(configure_body(edit, plugin, command, palette, cx))
+            .into_any_element(),
     };
     div().absolute().inset_0().occlude()
                 .id("plugin-editor")
                 .track_focus(&edit.focus)
+                .when(edit.compact(), |dialog| {
+                    let focus = edit.focus.clone();
+                    dialog.on_key_down(cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "enter" && !event.keystroke.modifiers.modified()
+                            && !event.is_held && focus.is_focused(window) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            submit(view, &focus, false, window, cx);
+                        }
+                    }))
+                })
                 .tab_index(-1)
                 .tab_stop(false)
                 .tab_group()
                 .flex()
                 .flex_col()
                 .bg(palette.surface)
-                .when(edit.installing, |panel| panel.child(div().text_color(palette.muted).child("カタログを確認しています…")))
+                .text_size(px(12.))
                 .children(edit.error.iter().map(|error| {
                     div()
                         .p(px(10.))
@@ -459,16 +696,7 @@ pub(super) fn dialog(edit: &Edit, packages: &crate::packages::Packages, palette:
                         .text_color(palette.foreground)
                         .child(error.clone())
                 }))
-                .child(
-                    div()
-                        .id("plugin-editor-content")
-                        .min_h_0()
-                        .flex_1()
-                        .overflow_y_scroll()
-                        .p(px(12.))
-                        .text_size(px(12.))
-                        .child(body),
-                )
+                .child(body)
                 .child(
                     div()
                         .flex()
@@ -477,7 +705,7 @@ pub(super) fn dialog(edit: &Edit, packages: &crate::packages::Packages, palette:
                         .justify_end()
                         .gap(px(6.))
                         .p(px(10.))
-                        .when(!edit.installing, |row| {
+                        .when(edit.busy.is_none(), |row| {
                             row.child(file_button(
                                 "閉じる",
                                 "close-plugin-editor",
@@ -492,13 +720,9 @@ pub(super) fn dialog(edit: &Edit, packages: &crate::packages::Packages, palette:
                 )
 }
 
-fn manager_body(edit: &Edit, packages: &crate::packages::Packages, palette: Palette, cx: &mut Context<Gallery>) -> gpui::Div {
-    let mut panel = div().flex().flex_col().gap(px(8.));
-    if edit.installing {
-        return panel.child("インストールしています…");
-    }
-    panel = panel.child(file_button(
-        ".svvmp ファイルを選択してインストール…",
+fn install_button(palette: Palette, cx: &Context<Gallery>) -> gpui::Stateful<gpui::Div> {
+    file_button(
+        ".svvmp を追加…",
         "install-plugin-file",
         palette,
         cx.listener(|_, _, _, cx| {
@@ -532,159 +756,23 @@ fn manager_body(edit: &Edit, packages: &crate::packages::Packages, palette: Pale
             })
             .detach();
         }),
-    ));
-    panel = panel
-        .child(div().flex().items_center().gap(px(6.))
-            .child(div().flex_1().child(edit.search.clone()))
-            .child(file_button("更新を確認", "refresh-plugin-catalog", palette,
-                cx.listener(|view, _, _, cx| refresh_catalog(view, cx)))));
-    let query = edit.search.read(cx).text().trim().to_lowercase();
-    if query.is_empty() {
-        panel = panel.child(packages.panel(palette, cx));
-    } else if packages.enabled("workspace") {
-        for (action, id, label) in crate::shortcuts::Action::ALL {
-            if label.contains(&query) || id.contains(&query) {
-                panel = panel.child(file_button(label, id, palette, cx.listener(move |view, _, window, cx| {
-                    cancel(view, window, cx);
-                    crate::run_editor_command(view, crate::shortcut_command(action), window, cx);
-                })));
-            }
-        }
-    }
-    panel = panel.child(controls::menu_group_label("インストール済み", palette.theme()));
-    if edit.plugins.is_empty() {
-        panel = panel.child(
-            div()
-                .text_color(palette.muted)
-                .child("インストール済みプラグインはありません。"),
-        );
-    }
-    for (index, plugin) in edit.plugins.iter().enumerate() {
-        let info = &plugin.manifest.plugin;
-        let matches_plugin = query.is_empty() || [&info.name, &info.id, &info.description]
-            .iter().any(|s| s.to_lowercase().contains(&query));
-        let visible = |command: &Command| {
-            !(plugin.manifest.voice && command.id == "voice")
-                && (matches_plugin || matches_command(command, &query))
-        };
-        if !matches_plugin && !plugin.manifest.commands.iter().any(visible) {
-            continue;
-        }
-        let id = plugin.manifest.plugin.id.clone();
-        let name = plugin.manifest.plugin.name.clone();
-        let description = plugin.manifest.plugin.description.clone();
-        let action = toggle_action(&edit.preferences, &id);
-        let enabled = matches!(action, Confirm::Disable);
-        let remove_id = id.clone();
-        let rollback_id = id.clone();
-        let older_versions = edit.versions.get(&id).map(Vec::as_slice).unwrap_or_default();
-        panel = panel.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .border_1()
-                .border_color(palette.border)
-                .p(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
-                        .child(
-                            div()
-                                .text_color(palette.muted)
-                                .child(format!("{}  v{}", id, plugin.manifest.plugin.version)),
-                        )
-                        .when(enabled && !plugin.enabled, |row| {
-                            row.child(if plugins::safe_mode() {
-                                "有効（セーフモードのため停止中）"
-                            } else {
-                                "有効（依存プラグインが利用できないため停止中）"
-                            })
-                        })
-                        .when(plugin.manifest.plugin.api_version == 2, |row| {
-                            let info = &plugin.manifest.plugin;
-                            row.child(format!("権限: {} / 依存: {}", info.permissions.join(", "), info.dependencies.join(", ")))
-                        })
-                        .when(edit.catalog.iter().any(|entry| entry.id == id && plugins::catalog::is_newer(&entry.version, &plugin.manifest.plugin.version)), |row| {
-                            row.child(div().text_color(palette.foreground).child("更新あり"))
-                        })
-                        .when(!description.is_empty(), |row| {
-                            row.child(div().text_color(palette.muted).child(description))
-                        }),
-                )
-                .when(!older_versions.is_empty(), |row| {
-                    row.child(div().flex().flex_wrap().gap(px(4.)).children(older_versions.iter().cloned().map(|version| {
-                        let id = rollback_id.clone();
-                        bind_dialog_action(
-                            controls::button(gpui::SharedString::from(format!("rollback-plugin-{index}-{version}")), format!("戻す v{version}"), palette.theme()),
-                            palette,
-                            cx.listener(move |view, _, window, cx| {
-                                set_confirm(view, &id, Confirm::Rollback(version.clone()), window, cx);
-                            }),
-                        )
-                    })))
-                })
-                .child(bind_dialog_action(
-                    controls::button(
-                        ("toggle-plugin", index),
-                        if enabled { "無効化" } else { "有効化" },
-                        palette.theme(),
-                    ),
-                    palette,
-                    cx.listener(move |view, _, window, cx| set_confirm(view, &id, action.clone(), window, cx)),
-                ))
-                .child(bind_dialog_action(
-                    controls::button(("remove-plugin", index), "削除", palette.theme()),
-                    palette,
-                    cx.listener(move |view, _, window, cx| {
-                        set_confirm(view, &remove_id, Confirm::Remove, window, cx)
-                    }),
-                )),
-        );
-        if plugin.manifest.plugin.capabilities.iter().any(|capability| capability == "presets") {
-            panel = panel.child(div().text_color(palette.muted).child("プリセットを提供します"));
-        } else if plugin.manifest.commands.is_empty() {
-            panel = panel.child(div().text_color(palette.muted).child("コマンドはありません"));
-        }
-        if plugin.enabled {
-            for (i, command) in plugin.manifest.commands.iter().enumerate().filter(|(_, c)| visible(c)) {
-                panel = panel.child(div().flex().items_center().gap(px(6.))
-                    .child(file_button(
-                        command.name.clone(),
-                        gpui::SharedString::from(format!("plugin-command-{index}-{i}")),
-                        palette,
-                        cx.listener(move |view, _, window, cx| {
-                            let Some(plugin) = view.plugin_edit.as_ref().and_then(|e| e.plugins.get(index)) else { return };
-                            let Some(command) = plugin.manifest.commands.get(i) else { return };
-                            let (plugin, command) = (plugin.clone(), command.clone());
-                            configure(view, plugin, command, window, cx);
-                        }),
-                    ))
-                    .child(div().flex_1().text_color(palette.muted)
-                        .child(format!("{} · {}  {}", command.kind, command.id, command.description))));
-            }
-        }
+    )
+}
+
+fn manager_body(edit: &Edit, browser: &Browser, packages: &crate::packages::Packages, palette: Palette, cx: &mut Context<Gallery>) -> gpui::Div {
+    let mut panel = div().min_h_0().flex_1().flex().flex_col().gap(px(6.)).px(px(10.)).pt(px(8.));
+    if let Some(message) = edit.busy {
+        return panel.child(message);
     }
     if let Some((id, action)) = &edit.confirm {
-        let external = edit
-            .plugins
-            .iter()
-            .find(|plugin| plugin.manifest.plugin.id == *id)
-            .is_some_and(|plugin| {
-                plugin
-                    .manifest
-                    .commands
-                    .iter()
-                    .any(|command| command.kind == "external")
-            });
+        let Some(plugin) = edit.plugins.iter().find(|p| p.manifest.plugin.id == *id) else { return panel };
+        let info = &plugin.manifest.plugin;
+        let native = matches!(action, Confirm::Enable(entries) if !entries.is_empty() || info.permissions.iter().any(|p| p == "native"));
+        let external = matches!(action, Confirm::Enable(_)) && plugin.manifest.commands.iter().any(|c| c.kind == "external");
         let rollback;
         let label = match action {
-            Confirm::Enable if external => {
-                "このプラグインを信頼して有効化しますか？外部コマンドはこのユーザーの権限で実行されます。"
-            }
-            Confirm::Enable => "このプラグインを有効にしますか？",
+            Confirm::Enable(_) if native => "ネイティブコードの実行を許可しますか？",
+            Confirm::Enable(_) => "このプラグインを有効にしますか？",
             Confirm::Disable => "このプラグインを無効にしますか？",
             Confirm::Remove => "現在のバージョンを削除しますか？保存済みの旧バージョンは残ります。",
             Confirm::Rollback(version) => {
@@ -692,21 +780,34 @@ fn manager_body(edit: &Edit, packages: &crate::packages::Packages, palette: Pale
                 &rollback
             }
         };
-        return div().child(
+        let mut details = div().id("plugin-confirm-details").min_h_0().overflow_y_scroll().overflow_x_scroll()
+            .child(format!("{id} v{}: {label}", info.version.escape_debug()))
+            .when(external, |d| d.child("外部コマンドはこのユーザーの権限で実行されます。"));
+        if native && let Confirm::Enable(entries) = action {
+            details = details.child(div().font_weight(gpui::FontWeight::SEMIBOLD)
+                .child("共有ライブラリと外部 UI はサンドボックスなしで実行され、ファイルの読み書きや通信を自由に行えます。提供元を信頼し、以下の SHA-256 を照合した場合のみ許可してください。"));
+            for (path, digest) in entries {
+                details = details.child(div().mt(px(8.)).child(format!("ファイル: {path:?}")))
+                    .child(div().child(format!("SHA-256: {digest}")));
+            }
+        }
+        return panel.child(
             div()
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .gap(px(6.))
                 .border_1()
                 .border_color(palette.border)
                 .p(px(8.))
-                .child(format!("{id}: {label}"))
+                .child(details)
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .gap(px(6.))
                         .child(file_button(
-                            "確認",
+                            if native { "信頼して実行を許可" } else { "確認" },
                             "confirm-plugin-action",
                             palette,
                             cx.listener(|view, _, window, cx| perform_confirm(view, window, cx)),
@@ -726,90 +827,260 @@ fn manager_body(edit: &Edit, packages: &crate::packages::Packages, palette: Pale
                 ),
         );
     }
-    panel = panel.child(controls::menu_group_label("カタログ", palette.theme()));
-    if edit.catalog.is_empty() {
-        return panel.child(div().text_color(palette.muted).child("「更新を確認」でカタログを読み込みます。"));
-    }
-    panel = panel.child(file_button(
-        "すべてのカテゴリ",
-        "plugin-category-all",
-        palette,
-        cx.listener(|view, _, _, cx| {
-            if let Some(edit) = &mut view.plugin_edit { edit.category = None; cx.notify(); }
-        }),
+    let tabs = [
+        (Section::Installed, "インストール済み"),
+        (Section::Commands, "コマンド"),
+        (Section::Catalog, "カタログ"),
+        (Section::Packages, "内蔵機能"),
+    ];
+    panel = panel.child(div().flex_none().flex().flex_wrap().gap(px(4.)).children(
+        tabs.into_iter().enumerate().map(|(i, (section, label))| {
+            bind_dialog_action(
+                controls::button_with_state(("plugin-section", i), label, palette.theme(),
+                    controls::ButtonState { selected: browser.section == section, ..Default::default() }),
+                palette,
+                cx.listener(move |view, _, window, cx| {
+                    if let Some(Edit { page: Page::Manager(browser), search, .. }) = &mut view.plugin_edit {
+                        browser.section = section;
+                        browser.workspace = view.packages.enabled("workspace");
+                        browser.filter();
+                        if section != Section::Packages { window.focus(&search.read(cx).focus_handle(cx)); }
+                        cx.notify();
+                    }
+                }),
+            )
+        })
     ));
-    let mut categories: Vec<_> = edit.catalog.iter().map(|entry| entry.category.clone()).collect();
-    categories.sort();
-    categories.dedup();
-    panel = panel.child(div().flex().flex_wrap().gap(px(4.)).children(categories.iter().enumerate().map(|(index, category)| {
-        let selected = edit.category.as_ref() == Some(category);
-        let value = category.clone();
-        bind_dialog_action(
-            controls::button_with_state(("plugin-category", index), category.clone(), palette.theme(),
-                controls::ButtonState { selected, ..Default::default() }),
-            palette,
-            cx.listener(move |view, _, _, cx| {
-                if let Some(edit) = &mut view.plugin_edit {
-                    edit.category = if edit.category.as_ref() == Some(&value) { None } else { Some(value.clone()) };
-                    cx.notify();
-                }
-            }),
-        )
-    })));
-    for (index, entry) in edit.catalog.iter().enumerate() {
-        if edit.category.as_ref().is_some_and(|category| category != &entry.category)
-            || (!query.is_empty()
-                && !format!("{} {} {} {}", entry.name, entry.id, entry.description, entry.category)
-                    .to_lowercase().contains(&query))
-        {
-            continue;
-        }
-        let installed = edit.plugins.iter().find(|p| p.manifest.plugin.id == entry.id);
-        let update_available = installed.is_some_and(|p| plugins::catalog::is_newer(&entry.version, &p.manifest.plugin.version));
-        if installed.is_some() && !update_available {
-            continue;
-        }
-        let item = entry.clone();
-        panel = panel.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .border_1()
-                .border_color(palette.border)
-                .p(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(item.name.clone()))
-                        .child(div().text_color(palette.muted).child(format!("{} · v{} — {}", item.category, item.version, item.description))),
-                )
-                .child(bind_dialog_action(
-                    controls::button(
-                        ("install-catalog", index),
-                        if update_available {
-                            "更新"
-                        } else {
-                            "インストール"
-                        },
-                        palette.theme(),
-                    ),
-                    palette,
-                    cx.listener(move |view, _, _, cx| {
-                        let item = item.clone();
-                        install_async(view, move || plugins::catalog::install(&item), cx);
-                    }),
-                )),
-        );
+    let mut results = div().id("plugin-results").flex_1().min_h_0().overflow_y_scroll().track_scroll(&browser.scroll);
+    if browser.section == Section::Packages {
+        return panel.child(results.child(packages.panel(palette, cx)));
     }
-    panel
+    panel = panel.child(div().flex_none().flex().items_center().gap(px(6.))
+        .child(div().flex_1().min_w_0().child(edit.search.clone())
+            .capture_action(cx.listener(|view, _: &dynamic_aero2_for_gpui::text_input::Submit, window, cx| {
+                let Some(Edit { page: Page::Manager(browser), search, plugins, busy: None, confirm: None, .. }) =
+                    &view.plugin_edit else { return };
+                let input = search.read(cx);
+                if input.is_composing() || input.context_menu_open() || input.text() != browser.query { return; }
+                let Some((index, i)) = browser.single_command() else { return };
+                let plugin = &plugins[index];
+                let run = menu_action(plugin, &plugin.manifest.commands[i]);
+                window.prevent_default();
+                cx.stop_propagation();
+                run(view, window, cx);
+            })))
+        .when(!browser.query.is_empty(), |row| row.child(file_button("クリア", "plugin-clear", palette,
+            cx.listener(|view, _, window, cx| {
+                if let Some(edit) = &view.plugin_edit {
+                    edit.search.update(cx, |input, cx| input.set_text(String::new(), cx));
+                    window.focus(&edit.search.read(cx).focus_handle(cx));
+                }
+            }))))
+        .child(file_button("再読み込み", "rescan-plugins", palette,
+            cx.listener(|view, _, _, cx| rescan(view, cx))))
+        .when(browser.section != Section::Commands, |row| row.child(install_button(palette, cx))
+            .child(file_button("更新を確認", "refresh-plugin-catalog", palette,
+                cx.listener(|view, _, _, cx| refresh_catalog(view, cx))))));
+    if browser.section == Section::Installed {
+        let loaded = plugins::worker::loaded();
+        panel = panel.child(div().id("loaded-native-plugins").flex_none().overflow_x_scroll().whitespace_nowrap()
+            .text_color(palette.muted).child(if loaded.is_empty() {
+                "実行中のネイティブプラグイン: なし".to_owned()
+            } else {
+                format!("実行中のネイティブプラグイン: {}", loaded.join(", "))
+            }));
+        let filters = [(Status::All, "すべて"), (Status::Enabled, "有効"), (Status::Disabled, "無効"), (Status::Blocked, "停止中")];
+        panel = panel.child(div().flex_none().flex().flex_wrap().gap(px(4.)).children(
+            filters.into_iter().enumerate().map(|(i, (status, label))| bind_dialog_action(
+                controls::button_with_state(("plugin-status", i), label, palette.theme(),
+                    controls::ButtonState { selected: browser.status == status, ..Default::default() }),
+                palette,
+                cx.listener(move |view, _, _, cx| {
+                    if let Some(Edit { page: Page::Manager(browser), .. }) = &mut view.plugin_edit {
+                        browser.status = status;
+                        browser.filter();
+                        cx.notify();
+                    }
+                }),
+            ))
+        ));
+    }
+    if browser.section == Section::Catalog {
+        if !browser.loaded {
+            return panel.child(results.child("「更新を確認」でカタログを読み込みます。"));
+        }
+        let mut filters = div().id("plugin-categories").flex_none().flex().items_center().gap(px(4.)).overflow_x_scroll()
+            .child(dialog_checkbox("plugin-updates", format!("更新のみ ({})", browser.updates), browser.updates_only, palette,
+                cx.listener(|view, _, _, cx| {
+                    if let Some(Edit { page: Page::Manager(browser), .. }) = &mut view.plugin_edit {
+                        browser.updates_only = !browser.updates_only;
+                        browser.filter();
+                        cx.notify();
+                    }
+                })));
+        let categories = std::iter::once((None, "全カテゴリ")).chain(browser.categories.iter().enumerate()
+            .skip(browser.category_start).take(browser::CATEGORY_PAGE).map(|(i, name)| (Some(i), name.as_str())));
+        for (category, name) in categories {
+            let i = category.map_or(0, |index| index + 1);
+            filters = filters.child(bind_dialog_action(
+                controls::button_with_state(("plugin-category", i), name.to_owned(), palette.theme(),
+                    controls::ButtonState { selected: browser.category == category, ..Default::default() }),
+                palette,
+                cx.listener(move |view, _, _, cx| {
+                    if let Some(Edit { page: Page::Manager(browser), .. }) = &mut view.plugin_edit {
+                        browser.category = category;
+                        browser.filter();
+                        cx.notify();
+                    }
+                }),
+            ));
+        }
+        if browser.categories.len() > browser::CATEGORY_PAGE {
+            filters = filters.child(file_button("次のカテゴリ", "plugin-next-categories", palette,
+                cx.listener(|view, _, _, cx| {
+                    if let Some(Edit { page: Page::Manager(browser), .. }) = &mut view.plugin_edit {
+                        browser.category_start += browser::CATEGORY_PAGE;
+                        if browser.category_start >= browser.categories.len() { browser.category_start = 0; }
+                        browser.category = None;
+                        browser.filter();
+                        cx.notify();
+                    }
+                })));
+        }
+        panel = panel.child(filters);
+    }
+    let start = browser.start;
+    let count = browser.rows.len();
+    let end = (start + PAGE_SIZE).min(count);
+    if count == 0 {
+        return panel.child(results.child(if browser.section == Section::Installed && edit.plugins.is_empty() {
+            "プラグインはありません。「更新を確認」または「.svvmp を追加…」から追加できます。"
+        } else if browser.section == Section::Catalog && browser.updates_only && browser.updates == 0 {
+            "利用できる更新はありません。"
+        } else {
+            "該当する項目はありません。検索語や絞り込み条件を変更してください。"
+        }));
+    }
+    let go = |offset| cx.listener(move |view, _, _, cx| {
+        if let Some(Edit { page: Page::Manager(browser), .. }) = &mut view.plugin_edit {
+            browser.page(offset);
+            cx.notify();
+        }
+    });
+    panel = panel.child(div().flex_none().flex().items_center().gap(px(6.))
+        .child(div().flex_1().text_color(palette.muted).child(format!("{}–{end} / {count} 件", start + 1)))
+        .when(browser.single_command().is_some(), |row| row.child(div().text_color(palette.muted).child("Enter で設定を開く")))
+        .when(start > 0, |row| row.child(file_button("前へ", "plugin-prev", palette, go(start - PAGE_SIZE))))
+        .when(end < count, |row| row.child(file_button("次へ", "plugin-next", palette, go(end)))));
+    for &row in &browser.rows[start..end] {
+        results = results.child(manager_row(edit, browser, row, palette, cx));
+    }
+    panel.child(results)
 }
 
-fn matches_command(command: &Command, query: &str) -> bool {
-    [&command.name, &command.id, &command.description, &command.kind]
-        .into_iter().chain(command.layout.iter().map(|group| &group.title))
-        .any(|s| s.to_lowercase().contains(query))
+fn manager_row(edit: &Edit, browser: &Browser, row: Row, palette: Palette, cx: &Context<Gallery>) -> gpui::Div {
+    let card = div().mb(px(5.)).flex().flex_col().gap(px(4.)).border_1().border_color(palette.border).p(px(7.));
+    match row {
+        Row::Editor(i) => {
+            let (action, id, label) = crate::shortcuts::Action::ALL[i];
+            div().mb(px(4.)).flex().items_center().gap(px(6.))
+                .child(file_button(label, id, palette, cx.listener(move |view, _, window, cx| {
+                    cancel(view, window, cx);
+                    crate::run_editor_command(view, crate::shortcut_command(action), window, cx);
+                })))
+                .child(div().text_color(palette.muted).child(format!("編集 · {id}")))
+        }
+        Row::Command(index, i) => {
+            let plugin = &edit.plugins[index];
+            let command = &plugin.manifest.commands[i];
+            let run = menu_action(plugin, command);
+            div().mb(px(6.)).pl(px(8.)).flex().items_center().gap(px(6.))
+                .child(file_button(command.name.clone(), gpui::SharedString::from(format!("plugin-command-{index}-{i}")), palette,
+                    cx.listener(move |view, _, window, cx| {
+                        if matches!(&view.plugin_edit, Some(Edit { page: Page::Manager(_), busy: None, .. })) {
+                            run(view, window, cx);
+                        }
+                    })))
+                .child(div().flex_1().min_w_0().text_color(palette.muted)
+                    .child(format!("{} · {} · {}  {}", plugin.manifest.plugin.name, command.kind, command.id, command.description)))
+        }
+        Row::Catalog(index, installed) => {
+            let item = &edit.catalog[index];
+            let version = match installed {
+                Some(i) => format!("v{} → v{}", edit.plugins[i].manifest.plugin.version, item.version),
+                None => format!("v{}", item.version),
+            };
+            card.child(div().flex().items_center().gap(px(6.))
+                .child(div().flex_1().min_w_0().font_weight(gpui::FontWeight::SEMIBOLD).child(item.name.clone()))
+                .child(catalog_button(index, installed.is_some(), palette, cx)))
+                .child(div().text_color(palette.muted).child(format!("{} · {} · {version}", item.category, item.id)))
+                .child(item.description.clone())
+        }
+        Row::Installed(index) => {
+            let plugin = &edit.plugins[index];
+            let info = &plugin.manifest.plugin;
+            let bundled = plugin.dir.as_os_str().is_empty();
+            let action = toggle_action(&edit.preferences, &info.id);
+            let granted = matches!(action, Confirm::Disable);
+            let state = if plugin.enabled { "有効" } else if !granted { "無効" }
+                else if plugins::safe_mode() { "停止中（セーフモード）" } else { "停止中（依存先が利用不可）" };
+            let id = info.id.clone();
+            let mut actions = div().flex().flex_wrap().gap(px(4.))
+                .child(file_button(if granted { "無効化" } else { "有効化" }, ("toggle-plugin", index), palette,
+                    cx.listener(move |view, _, window, cx| set_confirm(view, &id, action.clone(), window, cx))));
+            if plugin.enabled && browser.workspace && plugin.manifest.inspector.is_some() {
+                actions = actions.child(file_button("この UI に切り替え", ("select-inspector", index), palette,
+                    cx.listener(move |view, _, window, cx| {
+                        let Some(edit) = &mut view.plugin_edit else { return };
+                        let Some(profile) = edit.plugins.get(index).and_then(|p| p.manifest.inspector.as_ref()) else { return };
+                        let Some(i) = view.inspector_profiles.profiles.iter().position(|p| p == profile) else {
+                            edit.error = Some("プロパティ表示が見つかりません。ID の重複を確認し、再読み込みしてください。".into());
+                            cx.notify();
+                            return;
+                        };
+                        cancel(view, window, cx);
+                        view.choose_inspector(i);
+                        #[cfg(target_os = "macos")]
+                        { view.native_menus.key = None; }
+                    })));
+            }
+            if let Some(update) = browser.update(index) {
+                actions = actions.child(catalog_button(update, true, palette, cx));
+            }
+            if !bundled {
+                for version in edit.versions.get(&info.id).into_iter().flatten() {
+                    let id = info.id.clone();
+                    let version = version.clone();
+                    actions = actions.child(file_button(format!("戻す v{version}"), gpui::SharedString::from(format!("rollback-plugin-{index}-{version}")),
+                        palette, cx.listener(move |view, _, window, cx| set_confirm(view, &id, Confirm::Rollback(version.clone()), window, cx))));
+                }
+                let id = info.id.clone();
+                actions = actions.child(file_button("削除", ("remove-plugin", index), palette,
+                    cx.listener(move |view, _, window, cx| set_confirm(view, &id, Confirm::Remove, window, cx))));
+            }
+            card.child(div().flex().items_center().gap(px(6.))
+                    .child(div().flex_1().min_w_0().font_weight(gpui::FontWeight::SEMIBOLD).child(info.name.clone()))
+                    .when(bundled, |row| row.child("同梱"))
+                    .child(state))
+                .child(div().text_color(palette.muted).child(format!("{} · v{}  {}", info.id, info.version, info.author)))
+                .when(!info.description.is_empty(), |card| card.child(info.description.clone()))
+                .when_some(plugin.manifest.inspector.as_ref(), |card, profile| card.child(format!("UI: {}", profile.label)))
+                .when(info.frontend.is_some(), |card| card.child(format!("外部 UI：svvm --ui {} PROJECT.json", info.id)))
+                .when(info.preview.is_some(), |card| card.child("自動プレビュー時にプロジェクト全体を受け取ります"))
+                .when(!info.capabilities.is_empty(), |card| card.child(format!("機能: {}", info.capabilities.join(", "))))
+                .when(!info.permissions.is_empty(), |card| card.child(format!("権限: {}", info.permissions.join(", "))))
+                .when(!info.dependencies.is_empty(), |card| card.child(format!("依存: {}", info.dependencies.join(", "))))
+                .child(actions)
+        }
+    }
+}
+
+fn catalog_button(index: usize, update: bool, palette: Palette, cx: &Context<Gallery>) -> gpui::Stateful<gpui::Div> {
+    file_button(if update { "更新" } else { "インストール" }, ("install-catalog", index), palette,
+        cx.listener(move |view, _, _, cx| {
+            let Some(item) = view.plugin_edit.as_ref().and_then(|edit| edit.catalog.get(index)).cloned() else { return };
+            install_async(view, move || plugins::catalog::install(&item), cx);
+        }))
 }
 
 fn field_order(command: &Command) -> Vec<(usize, Option<&str>)> {
@@ -1019,6 +1290,9 @@ pub(super) fn open_pending(view: &mut Gallery, main: &mut Window, cx: &mut Conte
     let Some(id) = view.plugin_panels.pending.take() else { return };
     let owner = cx.weak_entity();
     cx.defer(move |cx| {
+        if !owner.upgrade().is_some_and(|editor| editor.read(cx).plugin_panels.open.iter().any(|panel| panel.id == id)) {
+            return;
+        }
         let options = WindowOptions {
             kind: gpui::WindowKind::Floating,
             window_decorations: Some(gpui::WindowDecorations::Client),
@@ -1204,6 +1478,9 @@ fn dismiss(view: &mut Gallery, focus: &FocusHandle, window: &mut Window, cx: &mu
     let panel = view.plugin_panels.open.iter().any(|p| p.edit.focus == *focus);
     view.plugin_panels.open.retain(|p| p.edit.focus != *focus);
     if panel {
+        if view.plugin_panels.open.is_empty() && view.plugin_edit.is_none() {
+            view.plugin_effect_index = None;
+        }
         crate::clear_plugin_preview(view, cx);
         window.remove_window();
     } else {
@@ -1273,6 +1550,12 @@ fn submit(view: &mut Gallery, focus: &FocusHandle, apply: bool, window: &mut Win
     if !inputs::validate(view, focus, apply, cx) { return; }
     let Some(edit) = target_edit(view, focus) else { return };
     let Page::Configure { plugin, command } = &edit.page else { return };
+    if let Err(error) = plugins::registry::ensure_active(plugin) {
+        dismiss(view, focus, window, cx);
+        crate::report_project_error(view, "プラグインを利用できません", error);
+        sync_plugins(view, plugins::registry::list_with_preferences(), false, cx);
+        return;
+    }
     let mut params = values(edit, command, cx, true);
     let selected = edit.inputs.as_ref().and_then(|bindings| {
         if apply {

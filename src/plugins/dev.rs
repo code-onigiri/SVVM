@@ -34,6 +34,19 @@ return {steps = {{name = "svvm_add_text", arguments = {
         .map_err(|e| format!("{}: {e}", dir.join("example.lua").display()))
 }
 
+pub(super) fn validate_standalone_entries(dir: &Path, manifest: &super::Manifest) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(file) = &manifest.plugin.preview
+        && !dir.join(file).symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(format!("Missing or invalid preview library: {file}"));
+    }
+    if let Some(file) = &manifest.plugin.frontend
+        && !dir.join(file).symlink_metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+        return Err(format!("Missing or non-executable frontend: {file}"));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate(dir: &Path) -> Result<Value, String> {
     let manifest_path = dir.join("plugin.toml");
     let text = fs::read_to_string(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
@@ -41,9 +54,11 @@ pub(crate) fn validate(dir: &Path) -> Result<Value, String> {
     if !valid_id(&manifest.plugin.id) {
         return Err(format!("invalid plugin id: {}", manifest.plugin.id));
     }
-    let mut entries = BTreeSet::new();
+    validate_standalone_entries(dir, &manifest)?;
+    let mut entries = std::collections::BTreeMap::new();
     for command in &manifest.commands {
-        if !entries.insert(command.entry.as_str()) {
+        if let Some(previous) = entries.insert(command.entry.as_str(), command.kind.as_str())
+            && (previous != "native" || command.kind != "native") {
             return Err(format!("duplicate entry: {}", command.entry));
         }
         let relative = Path::new(&command.entry);
@@ -72,7 +87,8 @@ pub(crate) fn validate(dir: &Path) -> Result<Value, String> {
         "id": cmd.id, "role": cmd.role(), "inputs": cmd.inputs, "layout": cmd.layout,
         "expose": manifest.plugin.api_version == 1 || cmd.expose
     })).collect::<Vec<_>>();
-    Ok(json!({"valid": true, "id": manifest.plugin.id, "commands": manifest.commands.len(), "extensions":extensions}))
+    Ok(json!({"valid": true, "id": manifest.plugin.id, "commands": manifest.commands.len(),
+        "extensions":extensions, "frontend":manifest.plugin.frontend, "preview":manifest.plugin.preview, "inspector":manifest.inspector}))
 }
 
 pub(crate) fn doctor(project: &Project) -> Result<Value, String> {
@@ -112,6 +128,32 @@ pub(crate) fn doctor(project: &Project) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_reports_an_inspector_without_command_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::write(dir.join("plugin.toml"), r#"
+            [plugin]
+            id = "org.example.inspector"
+            name = "Inspector"
+            version = "1.0.0"
+            api_version = 3
+            capabilities = ["ui.inspector"]
+            permissions = []
+
+            [inspector]
+            id = "org.example.inspector"
+            label = "Compact"
+            layout = "stacked"
+            top_left = true
+            properties = ["z", "x"]
+        "#).unwrap();
+        let report = validate(dir).unwrap();
+        assert_eq!(report["commands"], 0);
+        assert_eq!(report["inspector"]["id"], "org.example.inspector");
+        assert_eq!(report["inspector"]["properties"], json!(["z", "x"]));
+    }
 
     #[test]
     fn initialized_sdk_plugin_validates_and_returns_a_timeline_edit() {

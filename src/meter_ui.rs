@@ -1,6 +1,6 @@
 use gpui::{div, px, rgb, prelude::*};
 
-use crate::meter::Levels;
+use svvm_core::meter::Levels;
 use dynamic_aero2_for_gpui::Palette;
 
 const BAR_WIDTH: f32 = 91.;

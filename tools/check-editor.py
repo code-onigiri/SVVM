@@ -114,9 +114,20 @@ def close_editor():
         raise RuntimeError('editor closed with an error')
 
 
+def check_unsaved_close():
+    original = project.read_bytes()
+    x('key', 'Home', 'ctrl+shift+x')
+    wait('cut marked project dirty', lambda: pixels(editor, title_crop) != clean)
+    close_editor()
+    directory = Path(home) / '.local/state/dynamic-aero2-gpui/recoveries'
+    snapshot, = directory.glob('*.json')
+    assert not any(t['clips'] for t in json.loads(snapshot.read_text())['tracks'])
+    assert project.read_bytes() == original, 'closing overwrote the saved project'
+
+
 def tools(offset):
-    # 1px frame, 25px title, 18px menubar; 5 panes + 7 commands and two separators.
-    y = 1 + 25 + 18 + 3 + (12 + offset) * 23 + 2 * 5 + 11
+    # 1px frame, 25px title, 18px menubar; 5 panes + 8 commands and two separators.
+    y = 1 + 25 + 18 + 3 + (13 + offset) * 23 + 2 * 5 + 11
     region = f'200x20+242+{y-10}'
     before = pixels(editor, region)
     click(editor, 3 + 74 + 53 + 84 + 31, 35)
@@ -230,13 +241,18 @@ with ExitStack() as stack:
                 items = inspected['objects' if row == 23 else 'clips']
                 assert not inspected['unsupported'] and items[0]['text'] == caption['name'], inspected
                 text(dialog, '220x26+208+135', 30)
-        x('mousemove', '--window', dialog, 95, 540, 'click', '--repeat', 6, 5)
-        for row in (24, 25, 26):
-            click(dialog, 95, 600 - 6 - 12 - (26 - row) * 23)
+        last_row = 39
+        x('mousemove', '--window', dialog, 95, 540, 'click', '--repeat', last_row - 20, 5)
+        for row in range(24, last_row + 1):
+            click(dialog, 95, 600 - 6 - 12 - (last_row - row) * 23)
             wait(f'production form {row}', lambda: pixels(dialog, header) not in headers)
             headers.add(text(dialog, header, 15))
             capture(dialog, f'form-{row}')
-        x('mousemove', '--window', dialog, 95, 180, 'click', '--repeat', 6, 4)
+            if row == 36:
+                click(dialog, 231, 119)
+                wait('RGB parade', lambda: pixels(dialog, '420x225+261+258').count(13) > 30000)
+                capture(dialog, 'video-scopes')
+        x('mousemove', '--window', dialog, 95, 180, 'click', '--repeat', last_row - 20, 4)
         click(dialog, 95, 28 + 6 + 23 + 11)
         # Shapes has eleven 26px fields, unlike the initial eight-field Letters form.
         text(dialog, '170x24+210+382', 20)
@@ -255,7 +271,7 @@ with ExitStack() as stack:
         save(0)
         shutil.copyfile(project, out / 'undone.json')
         capture(editor, 'undone')
-        close_editor()
+        check_unsaved_close()
         shutil.copyfile(out / 'generated.json', project)
         if launch() != clean:
             raise AssertionError('Project filename changed after reload')
@@ -276,7 +292,7 @@ with ExitStack() as stack:
         text(cloud, '560x90+15+10', 250)
         capture(cloud, 'cloud')
         dismiss(cloud, 'alt+F4')
-        for index, command in enumerate(('title', 'meter', 'dissolve', 'mix'), 5):
+        for index, command in enumerate(('commentary', 'layout', 'mix-voice', 'title', 'meter', 'dissolve', 'mix'), 5):
             dialog = tools(index)
             text(dialog, '510x120+12+32', 120)
             capture(dialog, 'studio-' + command)

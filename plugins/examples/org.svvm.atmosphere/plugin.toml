@@ -1,0 +1,92 @@
+[plugin]
+id = "org.svvm.atmosphere"
+name = "天候・空気感"
+author = "SVVM"
+description = "画像や動画に雨、雪、流れる霧、陽炎、古いフィルムのほこりと傷、光芒を重ねます。"
+version = "1.0.0"
+api_version = 2
+capabilities = ["shader.effect"]
+permissions = ["shader"]
+
+# Shader parameter slots follow lexicographic ID order.
+[[commands]]
+id = "rain"
+name = "雨"
+kind = "shader"
+entry = "rain.wgsl"
+expose = true
+parameters = [
+    {id="angle", name="雨の傾き (度)", type="float", default=14.0, min=-60.0, max=60.0},
+    {id="density", name="雨粒の密度", type="float", default=0.55, min=0.0, max=1.0},
+    {id="length", name="雨筋の長さ (画面高の%)", type="float", default=4.0, min=0.5, max=10.0},
+    {id="speed", name="落下速度 (画面高/秒)", type="float", default=1.1, min=0.0, max=4.0},
+    {id="strength", name="雨の濃さ", type="float", default=0.55, min=0.0, max=1.0},
+]
+
+[[commands]]
+id = "snow"
+name = "雪"
+kind = "shader"
+entry = "snow.wgsl"
+expose = true
+parameters = [
+    {id="density", name="雪の密度", type="float", default=0.6, min=0.0, max=1.0},
+    {id="size", name="雪片の直径 (画面高の%)", type="float", default=0.9, min=0.2, max=3.0},
+    {id="speed", name="落下速度 (画面高/秒)", type="float", default=0.14, min=0.0, max=1.0},
+    {id="strength", name="雪の濃さ", type="float", default=0.9, min=0.0, max=1.0},
+    {id="wind", name="横風 (落下速度の倍率)", type="float", default=0.2, min=-3.0, max=3.0},
+]
+
+[[commands]]
+id = "fog"
+name = "流れる霧"
+kind = "shader"
+entry = "fog.wgsl"
+expose = true
+parameters = [
+    {id="height", name="霧の高さ (下端からの%)", type="float", default=75.0, min=0.0, max=150.0},
+    {id="scale", name="霧の大きさ", type="float", default=1.0, min=0.1, max=5.0},
+    {id="speed", name="流れる速さ (画面高/秒)", type="float", default=0.08, min=-1.0, max=1.0},
+    {id="strength", name="霧の濃さ", type="float", default=0.65, min=0.0, max=1.0},
+]
+
+[[commands]]
+id = "heat_haze"
+name = "陽炎"
+kind = "shader"
+entry = "heat_haze.wgsl"
+expose = true
+parameters = [
+    {id="height", name="揺らぐ高さ (下端からの%)", type="float", default=70.0, min=0.0, max=150.0},
+    {id="scale", name="揺らぎの大きさ", type="float", default=1.0, min=0.2, max=5.0},
+    {id="speed", name="上昇速度 (画面高/秒)", type="float", default=0.12, min=-1.0, max=1.0},
+    {id="strength", name="揺れ幅 (px)", type="float", default=6.0, min=0.0, max=64.0},
+]
+
+[[commands]]
+id = "film_dust"
+name = "フィルムのほこり・傷"
+kind = "shader"
+entry = "film_dust.wgsl"
+expose = true
+parameters = [
+    {id="dust", name="ほこりの量", type="float", default=0.35, min=0.0, max=1.0},
+    {id="scratches", name="縦傷の量", type="float", default=0.45, min=0.0, max=1.0},
+    {id="speed", name="フィルム速度 (コマ/秒)", type="float", default=18.0, min=0.0, max=60.0},
+    {id="strength", name="汚れの濃さ", type="float", default=0.75, min=0.0, max=1.0},
+]
+
+[[commands]]
+id = "light_shafts"
+name = "光芒（木漏れ日）"
+kind = "shader"
+entry = "light_shafts.wgsl"
+expose = true
+parameters = [
+    {id="center_x", name="光源 X (%)", type="float", default=30.0, min=-100.0, max=200.0},
+    {id="center_y", name="光源 Y (%)", type="float", default=-12.0, min=-100.0, max=200.0},
+    {id="occlusion", name="暗部による遮光", type="float", default=0.5, min=0.0, max=1.0},
+    {id="speed", name="光の揺れる速さ", type="float", default=1.0, min=0.0, max=5.0},
+    {id="strength", name="光の強さ", type="float", default=0.75, min=0.0, max=2.0},
+    {id="width", name="光の筋の太さ", type="float", default=1.0, min=0.2, max=5.0},
+]

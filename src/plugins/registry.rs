@@ -1,6 +1,8 @@
 use super::{Manifest, Plugin, parse_manifest, valid_id};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::{Cursor, Read, Write},
     path::{Component, Path, PathBuf},
@@ -22,21 +24,39 @@ fn config_file() -> Result<PathBuf, String> {
         .ok_or_else(|| "plugin settings path is unavailable".into())
 }
 
-fn read_enabled() -> Result<HashMap<String, bool>, String> {
-    match fs::read(config_file()?) {
+// Keep legacy boolean preferences, but never interpret one as native approval.
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(untagged, deny_unknown_fields)]
+enum Grant {
+    Enabled(bool),
+    Native { manifest: String, entries: BTreeMap<String, String> },
+}
+
+// Installation runs off the UI thread. Don't let a stale settings snapshot undo a revocation.
+static SETTINGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn read_enabled() -> Result<HashMap<String, Grant>, String> {
+    let path = config_file()?;
+    if !path.is_absolute() || path.is_symlink() {
+        return Err("unsafe plugin settings path".into());
+    }
+    match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("plugin settings: {e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
         Err(e) => Err(format!("plugin settings: {e}")),
     }
 }
 
-fn write_enabled(enabled: &HashMap<String, bool>) -> Result<(), String> {
+fn write_enabled(enabled: &HashMap<String, Grant>) -> Result<(), String> {
     let path = config_file()?;
     let bytes = serde_json::to_vec_pretty(enabled).map_err(|e| e.to_string())?;
     crate::workspace::Workspace::write_config(&path, &bytes).map_err(|e| format!("plugin settings: {e}"))
 }
 
 fn plugin_dir(id: &str) -> Result<PathBuf, String> {
+    if super::bundled::contains(id) {
+        return Err("標準プラグインは削除・置換できません。無効化してください。".into());
+    }
     if !valid_id(id) {
         return Err("invalid plugin id".into());
     }
@@ -51,7 +71,6 @@ fn version_dir(id: &str, version: &str) -> Result<PathBuf, String> {
     let version = if version.len() <= 127 {
         version.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()
     } else {
-        use sha2::{Digest, Sha256};
         format!("sha256-{:x}", Sha256::digest(version.as_bytes()))
     };
     Ok(data_dir()?.join(".versions").join(id).join(version))
@@ -75,18 +94,160 @@ fn load_plugin(dir: PathBuf, enabled: bool) -> Result<Plugin, String> {
     Ok(Plugin { dir, manifest, enabled })
 }
 
-pub(super) fn enabled(id: &str) -> Result<Plugin, String> {
+fn native_files(manifest: &Manifest) -> impl Iterator<Item = &String> {
+    manifest.commands.iter().filter(|cmd| cmd.kind == "native").map(|cmd| &cmd.entry)
+        .chain(&manifest.plugin.frontend).chain(&manifest.plugin.preview)
+}
+
+pub(crate) fn native_entries(plugin: &Plugin) -> Result<BTreeMap<String, String>, String> {
+    let mut entries = BTreeMap::new();
+    for entry in native_files(&plugin.manifest) {
+        if entries.is_empty() {
+            let dir = plugin_dir(&plugin.manifest.plugin.id)?;
+            if dir != plugin.dir || !dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+                || !dir.join("plugin.toml").symlink_metadata().is_ok_and(|m| m.is_file())
+            {
+                return Err("unsafe native plugin directory or manifest".into());
+            }
+        }
+        if entries.contains_key(entry) {
+            continue;
+        }
+        if entry.contains(['/', '\\', ':']) || !matches!(Path::new(entry).components().next(), Some(Component::Normal(_))) {
+            return Err(format!("unsafe native entry: {entry}"));
+        }
+        let path = plugin.dir.join(entry);
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE) {
+            return Err(format!("invalid native entry: {entry}"));
+        }
+        let file = fs::File::open(path).map_err(|e| format!("{entry}: {e}"))?;
+        let mut hash = Sha256::new();
+        let size = std::io::copy(&mut file.take(MAX_FILE + 1), &mut hash).map_err(|e| format!("{entry}: {e}"))?;
+        if size > MAX_FILE {
+            return Err(format!("native entry is too large: {entry}"));
+        }
+        entries.insert(entry.clone(), format!("{:x}", hash.finalize()));
+    }
+    Ok(entries)
+}
+
+fn grant_for(plugin: &Plugin) -> Result<Grant, String> {
+    let entries = native_entries(plugin)?;
+    if entries.is_empty() {
+        return Ok(Grant::Enabled(true));
+    }
+    let manifest = serde_json::to_vec(&plugin.manifest).map_err(|e| e.to_string())?;
+    Ok(Grant::Native { manifest: format!("{:x}", Sha256::digest(manifest)), entries })
+}
+
+fn approved(plugin: &Plugin, grant: &Grant) -> bool {
+    match grant {
+        Grant::Enabled(on) => *on && native_files(&plugin.manifest).next().is_none(),
+        Grant::Native { .. } => grant_for(plugin).is_ok_and(|current| &current == grant),
+    }
+}
+
+fn verified(id: &str) -> Result<(Plugin, Grant), String> {
     if super::safe_mode() {
         return Err("プラグインはセーフモードでは利用できません。".into());
     }
-    if !read_enabled()?.get(id).copied().unwrap_or(false) {
+    let grant = read_enabled()?.remove(id).unwrap_or_else(|| Grant::Enabled(super::bundled::contains(id)));
+    if matches!(grant, Grant::Enabled(false)) {
         return Err(format!("プラグインが無効か、インストールされていません: {id}"));
     }
-    let plugin = load_plugin(plugin_dir(id)?, true)?;
+    let plugin = match super::bundled::get(id) {
+        Some(plugin) => plugin.clone(),
+        None => load_plugin(plugin_dir(id)?, true)?,
+    };
+    if !approved(&plugin, &grant) {
+        return Err(format!("プラグインが無効か、再承認が必要です: {id}"));
+    }
     if !plugin.manifest.plugin.dependencies.is_empty() && !dependencies_available(&plugin, &list()?) {
         return Err(format!("plugin dependencies are unavailable: {id}"));
     }
-    Ok(plugin)
+    Ok((plugin, grant))
+}
+
+pub(super) fn enabled(id: &str) -> Result<Plugin, String> {
+    verified(id).map(|(plugin, _)| plugin).inspect_err(|_| super::worker::unload(id))
+}
+
+pub(crate) fn ensure_active(plugin: &Plugin) -> Result<(), String> {
+    let current = enabled(&plugin.manifest.plugin.id)?;
+    if plugin.enabled && current.dir == plugin.dir && current.manifest == plugin.manifest {
+        Ok(())
+    } else {
+        Err("プラグインが変更されました。メニューを開き直してください。".into())
+    }
+}
+
+pub(crate) fn stamp() -> Option<(u64, std::time::SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(config_file().ok()?).ok()?;
+    Some((metadata.ino(), metadata.modified().ok()?))
+}
+
+pub(crate) fn refresh(changed: Option<&str>) -> Result<(Vec<Plugin>, HashMap<String, bool>), String> {
+    let running = super::runtime::snapshot();
+    let snapshot = list_with_preferences();
+    super::runtime::reconcile(running, snapshot.as_ref().map(|(plugins, _)| plugins.as_slice()).unwrap_or_default(), changed);
+    super::live::invalidate();
+    crate::preview_queue::invalidate_cache();
+    snapshot
+}
+
+#[cfg(test)]
+pub(crate) fn isolated() -> bool {
+    let thread = std::thread::current();
+    let name = thread.name().unwrap();
+    if std::env::var("SVVM_ISOLATED_TEST").as_deref() == Ok(name) { return true; }
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name]).env("SVVM_ISOLATED_TEST", name).env_remove("SVVM_SAFE_MODE")
+        .env("XDG_CONFIG_HOME", dir.path()).env("XDG_DATA_HOME", dir.path()).status().unwrap();
+    assert!(status.success());
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn fixture(manifest: &str) -> Plugin {
+    let id = parse_manifest(manifest).unwrap().plugin.id;
+    let dir = plugin_dir(&id).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("plugin.toml"), manifest).unwrap();
+    set_enabled(&id, true).unwrap();
+    enabled(&id).unwrap()
+}
+
+pub(crate) fn frontend(id: &str) -> Result<(tempfile::TempDir, PathBuf, impl Fn() -> bool + Send), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let (plugin, grant) = verified(id)?;
+    let entry = plugin.manifest.plugin.frontend.ok_or("Plugin has no UI frontend")?;
+    let Grant::Native { entries, .. } = &grant else { return Err("UI frontend not approved".into()); };
+    let (dir, image) = super::native::snapshot(&plugin.dir.join(&entry), entries.get(&entry).ok_or("Unapproved UI image")?)?;
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    Ok((dir, image, move || verified(id).is_ok_and(|(_, current)| current == grant)))
+}
+
+pub(super) fn native_digest(plugin: &Plugin, command: &super::Command) -> Result<String, String> {
+    let entry = (command.kind == "native" && plugin.manifest.commands.contains(command)).then_some(&command.entry);
+    approved_digest(plugin, entry)
+}
+
+pub(super) fn preview_digest(plugin: &Plugin) -> Result<String, String> {
+    approved_digest(plugin, plugin.manifest.plugin.preview.as_ref())
+}
+
+fn approved_digest(plugin: &Plugin, entry: Option<&String>) -> Result<String, String> {
+    let id = &plugin.manifest.plugin.id;
+    let (current, grant) = verified(id).inspect_err(|_| super::worker::unload(id))?;
+    if plugin.enabled && plugin.dir == current.dir && plugin.manifest == current.manifest
+        && let Grant::Native { mut entries, .. } = grant
+        && let Some(digest) = entry.and_then(|entry| entries.remove(entry))
+    {
+        return Ok(digest);
+    }
+    Err(format!("ネイティブプラグインの再承認が必要です: {id}"))
 }
 
 fn dependencies_available(plugin: &Plugin, installed: &[Plugin]) -> bool {
@@ -119,14 +280,21 @@ pub(crate) fn list() -> Result<Vec<Plugin>, String> {
 pub(crate) fn list_with_preferences() -> Result<(Vec<Plugin>, HashMap<String, bool>), String> {
     let root = data_dir()?;
     let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), HashMap::new())),
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("plugin directory: {e}")),
     };
-    let enabled = read_enabled()?;
+    let settings = read_enabled()?;
     let safe_mode = super::safe_mode();
-    let mut plugins = Vec::new();
-    for entry in entries {
+    let mut plugins = super::bundled::all().to_vec();
+    let mut enabled = HashMap::new();
+    for plugin in &mut plugins {
+        let id = &plugin.manifest.plugin.id;
+        let granted = settings.get(id).is_none_or(|grant| approved(plugin, grant));
+        enabled.insert(id.clone(), granted);
+        plugin.enabled = !safe_mode && granted;
+    }
+    for entry in entries.into_iter().flatten() {
         let entry = entry.map_err(|e| format!("plugin directory: {e}"))?;
         if !entry
             .file_type()
@@ -139,7 +307,12 @@ pub(crate) fn list_with_preferences() -> Result<(Vec<Plugin>, HashMap<String, bo
         if id.starts_with('.') {
             continue;
         }
-        if let Ok(plugin) = load_plugin(entry.path(), !safe_mode && enabled.get(&id).copied().unwrap_or(false)) {
+        if let Ok(mut plugin) = load_plugin(entry.path(), false) {
+            if let Some(grant) = settings.get(&id) {
+                let granted = approved(&plugin, grant);
+                enabled.insert(id, granted);
+                plugin.enabled = !safe_mode && granted;
+            }
             plugins.push(plugin);
         }
     }
@@ -261,6 +434,7 @@ pub(crate) fn install_bytes(bytes: &[u8], expected: Option<(&str, &str)>) -> Res
         if staged.plugin.capabilities.iter().any(|capability| capability == "presets") {
             crate::preset_pack::validate_plugin(&temp)?;
         }
+        super::dev::validate_standalone_entries(&temp, &staged)?;
         for command in &staged.commands {
             let entry = Path::new(&command.entry);
             if entry.as_os_str().is_empty()
@@ -358,6 +532,7 @@ pub(crate) fn rollback(id: &str, version: &str) -> Result<Plugin, String> {
     if archived.manifest.plugin.id != id || archived.manifest.plugin.version != version {
         return Err("plugin version archive mismatch".into());
     }
+    super::dev::validate_standalone_entries(&source, &archived.manifest)?;
     let target = plugin_dir(id)?;
     let old = version_dir(id, &current.manifest.plugin.version)?;
     if let Some(parent) = old.parent() {
@@ -370,18 +545,20 @@ pub(crate) fn rollback(id: &str, version: &str) -> Result<Plugin, String> {
 }
 
 fn publish(id: &str, staged: &Path, target: &Path, history: Option<&Path>) -> Result<Plugin, String> {
+    let _lock = SETTINGS.lock().map_err(|e| e.to_string())?;
     let mut settings = read_enabled()?;
-    let trusted = settings.get(id) == Some(&true);
+    let previous = settings.remove(id);
     if let Some(old) = history {
         fs::rename(target, old).map_err(|e| format!("plugin archive: {e}"))?;
     }
     // The new executable must never inherit a grant, including on rollback.
     let mut published = false;
     let result = (|| {
-        if trusted {
-            settings.insert(id.to_owned(), false);
+        if previous.is_some() {
+            settings.insert(id.to_owned(), Grant::Enabled(false));
             write_enabled(&settings)?;
         }
+        let _ = refresh(Some(id));
         fs::rename(staged, target).map_err(|e| format!("plugin install: {e}"))?;
         published = true;
         load_plugin(target.to_owned(), false)
@@ -392,8 +569,8 @@ fn publish(id: &str, staged: &Path, target: &Path, history: Option<&Path>) -> Re
         }
         if let Some(old) = history {
             fs::rename(old, target).map_err(|e| format!("{error}; plugin restore: {e}"))?;
-            if trusted {
-                settings.insert(id.to_owned(), true);
+            if let Some(grant) = previous {
+                settings.insert(id.to_owned(), grant);
                 write_enabled(&settings)?;
             }
         }
@@ -402,30 +579,58 @@ fn publish(id: &str, staged: &Path, target: &Path, history: Option<&Path>) -> Re
 }
 
 pub(crate) fn set_enabled(id: &str, enabled: bool) -> Result<(), String> {
+    update_enabled(id, enabled, None)
+}
+
+pub(crate) fn enable_confirmed(plugin: &Plugin, entries: &BTreeMap<String, String>) -> Result<(), String> {
+    update_enabled(&plugin.manifest.plugin.id, true, Some((plugin, entries)))
+}
+
+fn update_enabled(id: &str, enabled: bool, confirmation: Option<(&Plugin, &BTreeMap<String, String>)>) -> Result<(), String> {
+    let _lock = SETTINGS.lock().map_err(|e| e.to_string())?;
     if enabled && super::safe_mode() { return Err("セーフモードではプラグインを有効化できません。".into()); }
-    let plugin = load_plugin(plugin_dir(id)?, enabled)?;
-    if enabled && plugin.manifest.plugin.api_version == 2
-        && !dependencies_available(&plugin, &list()?)
-    {
-        return Err(format!("plugin dependencies are unavailable: {id}"));
-    }
-    let dir = plugin_dir(id)?;
-    let _ = load_plugin(dir, enabled)?;
+    let grant = if !super::bundled::contains(id) && enabled {
+        let plugin = load_plugin(plugin_dir(id)?, true)?;
+        if !plugin.manifest.plugin.dependencies.is_empty() && !dependencies_available(&plugin, &list()?) {
+            return Err(format!("plugin dependencies are unavailable: {id}"));
+        }
+        let grant = grant_for(&plugin)?;
+        if matches!(grant, Grant::Native { .. }) && confirmation.is_none() {
+            return Err("ネイティブコードの実行には SHA-256 の確認が必要です。".into());
+        }
+        if let Some((shown, hashes)) = confirmation {
+            let unchanged = match &grant {
+                Grant::Enabled(_) => hashes.is_empty(),
+                Grant::Native { entries, .. } => hashes == entries,
+            };
+            if !unchanged || shown.dir != plugin.dir || shown.manifest != plugin.manifest {
+                return Err("承認中にプラグインが変更されました。再確認してください。".into());
+            }
+        }
+        grant
+    } else {
+        if !valid_id(id) { return Err("invalid plugin id".into()); }
+        Grant::Enabled(enabled)
+    };
     let mut settings = read_enabled()?;
-    settings.insert(id.to_owned(), enabled);
-    write_enabled(&settings)
+    settings.insert(id.to_owned(), grant);
+    write_enabled(&settings)?;
+    let _ = refresh(Some(id));
+    Ok(())
 }
 
 pub(crate) fn uninstall(id: &str) -> Result<(), String> {
+    let _lock = SETTINGS.lock().map_err(|e| e.to_string())?;
     let dir = plugin_dir(id)?;
     let meta = fs::symlink_metadata(&dir).map_err(|e| format!("plugin removal: {e}"))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err("refusing to remove an unsafe plugin path".into());
     }
-    remove_tree(&dir)?;
     let mut settings = read_enabled()?;
     settings.remove(id);
-    write_enabled(&settings)
+    write_enabled(&settings)?;
+    let _ = refresh(Some(id));
+    remove_tree(&dir)
 }
 
 #[cfg(test)]
@@ -540,6 +745,23 @@ kind = "external"
 entry = "run"
 "#).unwrap();
         set_enabled(dependent, true).unwrap();
+        let stale = enabled(dependent).unwrap();
+        use super::super::runtime;
+        let pending = runtime::Lease::start(&stale).unwrap();
+        let previous_generation = runtime::snapshot();
+        set_enabled(id, false).unwrap();
+        assert!(ensure_active(&stale).is_err());
+        let scan = runtime::snapshot();
+        let disabled = list().unwrap();
+        set_enabled(id, true).unwrap();
+        assert!(pending.check(&stale).is_err());
+        let fresh = runtime::Lease::start(&stale).unwrap();
+        runtime::reconcile(scan, &disabled, None);
+        runtime::reconcile(previous_generation, &disabled, Some(dependent));
+        fresh.check(&stale).unwrap();
+        let scan = runtime::snapshot();
+        runtime::reconcile(scan, &disabled, None);
+        assert!(fresh.cancelled());
         let old = version_dir(id, &previous).unwrap();
         fs::create_dir_all(old.parent().unwrap()).unwrap();
         assert!(publish(id, &plugin.dir.join("not-staged"), &plugin.dir, Some(&old)).is_err());
@@ -557,6 +779,180 @@ entry = "run"
         assert_eq!(rollback(id, &previous).unwrap().manifest.plugin.version, previous);
         assert!(enabled(id).is_err());
         assert!(versions(id).unwrap().contains(&updated.manifest.plugin.version));
+    }
+
+    const PREVIEW: &str = r#"
+[plugin]
+id = "org.example.preview"
+name = "Preview"
+version = "1"
+api_version = 3
+capabilities = ["preview.render"]
+permissions = ["native"]
+preview = "engine.so"
+"#;
+
+    #[test]
+    fn preview_requires_its_own_native_entry_and_api_three() {
+        for invalid in [
+            PREVIEW.replace("api_version = 3", "api_version = 2"),
+            PREVIEW.replace("preview.render", "timeline.edit"),
+            PREVIEW.replace("native", "process"),
+            PREVIEW.replace("engine.so", "../engine.so"),
+            PREVIEW.replace("preview = \"engine.so\"", ""),
+            PREVIEW.replace("\"preview.render\"", "\"preview.render\", \"ui.frontend\"")
+                .replace("\"native\"", "\"native\", \"process\"") + "frontend = \"engine.so\"",
+            PREVIEW.replace("\"preview.render\"", "\"preview.render\", \"timeline.edit\"") + r#"
+[[commands]]
+id = "run"
+name = "Run"
+kind = "native"
+entry = "engine.so"
+"#,
+        ] {
+            assert!(parse_manifest(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn preview_static_requires_a_preview_engine() {
+        let presets = PREVIEW.replace("preview.render", "presets").replace("preview = \"engine.so\"", "");
+        assert!(parse_manifest(&presets).is_ok());
+        assert!(parse_manifest(&format!("{presets}preview_static = true")).is_err());
+        let example = include_str!("../../plugins/sdk-native/examples/solid_preview/plugin.toml");
+        assert!(parse_manifest(example).unwrap().plugin.preview_static);
+    }
+
+    #[test]
+    fn preview_static_preserves_legacy_trust_only_when_disabled() {
+        let legacy = parse_manifest(PREVIEW).unwrap();
+        assert!(!legacy.plugin.preview_static);
+        assert!(serde_json::to_value(&legacy).unwrap()["plugin"].get("preview_static").is_none());
+        let disabled = parse_manifest(&format!("{PREVIEW}preview_static = false")).unwrap();
+        let enabled = parse_manifest(&format!("{PREVIEW}preview_static = true")).unwrap();
+        let digest = |manifest: &Manifest| Sha256::digest(serde_json::to_vec(manifest).unwrap());
+        assert_eq!(digest(&legacy), digest(&disabled));
+        assert_ne!(digest(&legacy), digest(&enabled));
+    }
+
+    #[test]
+    fn preview_only_install_requires_the_approved_library() {
+        if !isolated() { return; }
+        let install = |include_library| {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("plugin.toml", options).unwrap();
+            zip.write_all(PREVIEW.as_bytes()).unwrap();
+            if include_library {
+                zip.start_file("engine.so", options).unwrap();
+                zip.write_all(b"engine").unwrap();
+            }
+            install_bytes(&zip.finish().unwrap().into_inner(), None)
+        };
+        assert!(install(false).is_err());
+        let installed = install(true).unwrap();
+        let id = &installed.manifest.plugin.id;
+        assert_eq!(super::super::dev::validate(&installed.dir).unwrap()["preview"], "engine.so");
+        write_enabled(&HashMap::from([(id.clone(), Grant::Enabled(true))])).unwrap();
+        assert!(enabled(id).is_err());
+        assert!(set_enabled(id, true).is_err());
+        let hashes = native_entries(&installed).unwrap();
+        enable_confirmed(&installed, &hashes).unwrap();
+        let plugin = enabled(id).unwrap();
+        assert_eq!(preview_digest(&plugin).unwrap(), format!("{:x}", Sha256::digest(b"engine")));
+        fs::write(plugin.dir.join("engine.so"), b"changed").unwrap();
+        assert!(preview_digest(&plugin).is_err());
+        assert!(enable_confirmed(&installed, &hashes).is_err());
+    }
+
+    #[test]
+    fn native_trust_pins_manifest_and_every_entry() {
+        if std::env::var_os("SVVM_TEST_NATIVE_REGISTRY").is_none() {
+            let dir = crate::export::TemporaryAssets::create(&std::env::temp_dir().join("native.svvmp")).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "plugins::registry::tests::native_trust_pins_manifest_and_every_entry"])
+                .env("SVVM_TEST_NATIVE_REGISTRY", "1").env_remove("SVVM_SAFE_MODE")
+                .env("XDG_CONFIG_HOME", &dir.0).env("XDG_DATA_HOME", &dir.0).status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let id = "org.example.native";
+        let install_version = |version: &str| {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("plugin.toml", options).unwrap();
+            write!(zip, r#"
+[plugin]
+id = "{id}"
+name = "Native"
+version = "{version}"
+api_version = 2
+capabilities = ["timeline.edit"]
+permissions = ["native"]
+[[commands]]
+id = "one"
+name = "One"
+kind = "native"
+entry = "one.so"
+[[commands]]
+id = "two"
+name = "Two"
+kind = "native"
+entry = "two.so"
+"#).unwrap();
+            for name in ["one.so", "two.so"] {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(name.as_bytes()).unwrap();
+            }
+            install_bytes(&zip.finish().unwrap().into_inner(), None).unwrap()
+        };
+        let installed = install_version("1");
+        assert!(enabled(id).is_err());
+        write_enabled(&HashMap::from([(id.to_owned(), Grant::Enabled(true))])).unwrap();
+        assert!(enabled(id).is_err());
+        assert!(set_enabled(id, true).is_err());
+        let shown = native_entries(&installed).unwrap();
+        enable_confirmed(&installed, &shown).unwrap();
+        let plugin = enabled(id).unwrap();
+        let command = &plugin.manifest.commands[0];
+        assert_eq!(native_digest(&plugin, command).unwrap(), format!("{:x}", Sha256::digest(b"one.so")));
+        let second = plugin.dir.join("two.so");
+        fs::write(&second, b"modified").unwrap();
+        assert!(native_digest(&plugin, command).is_err());
+        assert!(enable_confirmed(&plugin, &shown).is_err());
+        let (plugins, preferences) = list_with_preferences().unwrap();
+        assert!(!preferences[id]);
+        assert!(!plugins.iter().find(|p| p.manifest.plugin.id == id).unwrap().enabled);
+        #[cfg(unix)]
+        {
+            fs::remove_file(&second).unwrap();
+            std::os::unix::fs::symlink("one.so", &second).unwrap();
+            assert!(set_enabled(id, true).is_err());
+            fs::remove_file(&second).unwrap();
+        }
+        fs::write(&second, b"two.so").unwrap();
+        let path = plugin.dir.join("plugin.toml");
+        let original = fs::read_to_string(&path).unwrap();
+        let approve = || {
+            let current = load_plugin(plugin.dir.clone(), false).unwrap();
+            enable_confirmed(&current, &shown).unwrap();
+        };
+        fs::write(&path, original.replace("Native", "Changed")).unwrap();
+        assert!(enabled(id).is_err());
+        approve();
+        assert!(native_digest(&plugin, command).is_err());
+        set_enabled(id, false).unwrap();
+        assert!(enabled(id).is_err());
+        fs::write(path, original).unwrap();
+        approve();
+        install_version("2");
+        assert!(enabled(id).is_err());
+        approve();
+        rollback(id, "1").unwrap();
+        assert!(native_digest(&plugin, command).is_err());
+        approve();
+        uninstall(id).unwrap();
+        assert!(!read_enabled().unwrap().contains_key(id));
     }
 
     #[test]

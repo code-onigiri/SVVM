@@ -1,0 +1,11 @@
+mod media_bin;
+mod media_inventory;
+mod media_import;
+mod recent_media;
+mod relink;
+mod relink_editor;
+mod item_search;
+mod search_editor;
+mod clip_template;
+mod template_actions;
+mod scene_template;

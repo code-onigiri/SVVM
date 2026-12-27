@@ -7,7 +7,46 @@ static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone)]
 pub struct RecoveryEntry {
     pub path: PathBuf,
-    pub label: String,
+    modified: Option<std::time::SystemTime>,
+    title: std::cell::OnceCell<String>,
+}
+
+impl RecoveryEntry {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { modified: path.metadata().and_then(|m| m.modified()).ok(), path, title: Default::default() }
+    }
+
+    pub fn label(&self) -> String {
+        let title = self.title.get_or_init(|| {
+            // Native saves write the title before any tracks. Never deserialize a
+            // timeline just to populate the menu; older layouts use their filename.
+            use std::io::Read;
+            let mut header = [0; 1024];
+            if let Ok(mut file) = std::fs::File::open(&self.path)
+                && let Ok(n) = file.read(&mut header)
+                && let Some((_, value)) = String::from_utf8_lossy(&header[..n]).split_once("\"title\":")
+                && let Some(Ok(name)) = serde_json::Deserializer::from_str(value).into_iter::<String>().next()
+                && !name.trim().is_empty()
+            {
+                return name.replace(['\n', '\r', '\t'], " ");
+            }
+            self.path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+        });
+        let minutes = self.modified.and_then(|m| m.elapsed().ok()).map(|age| age.as_secs() / 60);
+        let age = match minutes {
+            None => return title.clone(),
+            Some(0) => "たった今".into(),
+            Some(n @ 1..60) => format!("{n}分前"),
+            Some(n @ 60..1440) => format!("{}時間前", n / 60),
+            Some(n) => format!("{}日前", n / 1440),
+        };
+        let revision = self.path.file_stem().and_then(|s| s.to_str())
+            .and_then(|s| s.rsplit_once('-')).and_then(|(_, n)| n.parse::<u64>().ok());
+        match revision {
+            Some(n) => format!("{age}  #{n}  {title}"),
+            None => format!("{age}  {title}"),
+        }
+    }
 }
 
 pub fn legacy_path() -> PathBuf {
@@ -15,9 +54,36 @@ pub fn legacy_path() -> PathBuf {
 }
 
 pub fn snapshot_path(key: &str, generation: u64) -> PathBuf {
+    // Generation numbers restart when the application reopens a project.
+    static SESSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(new_session_key);
+    let session = &*SESSION;
     state_directory()
         .join("recoveries")
-        .join(format!("{key}-{generation}.json"))
+        .join(format!("{key}-{session}-{generation}.json"))
+}
+
+// Keep unfinished snapshots out of list() and remove(). Only the editor
+// can publish one, after checking that the document is still dirty and current.
+pub(crate) fn stage(project: &crate::Project, target: &Path) -> Result<tempfile::TempPath, String> {
+    use std::io::BufWriter;
+    project.validate()?;
+    let directory = target.parent().unwrap();
+    std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    let file = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer(&mut writer, project).map_err(|e| e.to_string())?;
+    let file = writer.into_inner().map_err(|e| e.to_string())?;
+    Ok(file.into_temp_path())
+}
+
+pub(crate) fn save(project: &crate::Project, key: &str, generation: u64) -> Result<(), String> {
+    let target = snapshot_path(key, generation);
+    stage(project, &target)
+        .and_then(|path| path.persist(&target).map_err(|e| e.to_string()))
+        .map_err(|error| format!(
+            "編集内容は開いたままです。「ファイル → 名前を付けて保存」で別の場所に保存してください。\n\n復旧先: {}\n{error}",
+            target.display()
+        ))
 }
 
 pub fn key_for_path(path: Option<&Path>) -> String {
@@ -54,23 +120,15 @@ pub fn list() -> Vec<RecoveryEntry> {
         for entry in files.flatten() {
             let path = entry.path();
             if path.extension().is_some_and(|extension| extension == "json") {
-                if let Some(stem) = path.file_stem() {
-                    entries.push(RecoveryEntry {
-                        label: stem.to_string_lossy().into_owned(),
-                        path,
-                    });
-                }
+                entries.push(RecoveryEntry::new(path));
             }
         }
     }
     let legacy = legacy_path();
     if legacy.is_file() {
-        entries.push(RecoveryEntry {
-            path: legacy,
-            label: "legacy autosave".into(),
-        });
+        entries.push(RecoveryEntry::new(legacy));
     }
-    entries.sort_by(|left, right| left.label.cmp(&right.label));
+    entries.sort_unstable_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.path.cmp(&a.path)));
     entries
 }
 
@@ -120,6 +178,28 @@ mod tests {
     fn recovery_snapshots_are_versioned_without_overwriting() {
         let key = key_for_path(Some(Path::new("/tmp/project.svvm.json")));
         assert_ne!(snapshot_path(&key, 2), snapshot_path(&key, 3));
+    }
+
+    #[test]
+    fn abandoned_autosave_cannot_replace_a_published_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("session-2.json");
+        let mut project = crate::Project::sample();
+        let stale = stage(&project, &target).unwrap();
+        assert!(!target.exists());
+        project.title = "newer edit".into();
+        stage(&project, &target).unwrap().persist(&target).unwrap();
+        drop(stale);
+        assert_eq!(crate::Project::load(&target).unwrap().title, project.title);
+        let bytes = std::fs::read(&target).unwrap();
+        let pretty = serde_json::to_vec_pretty(&project).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), serde_json::from_slice::<serde_json::Value>(&pretty).unwrap());
+        assert!(bytes.len() < pretty.len());
+        assert!(RecoveryEntry::new(target.clone()).label().ends_with("#2  newer edit"));
+        project.width = 0;
+        assert!(stage(&project, &target).is_err());
+        assert_eq!(std::fs::read(target).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]

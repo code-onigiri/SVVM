@@ -6,14 +6,39 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicU64, Ordering}},
 };
 
 const MAX_DIMENSION: u32 = 4096;
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 const PARAM_COUNT: usize = 64;
 const CACHE_LIMIT: usize = 1;
-static GPU_CACHE: OnceLock<Mutex<Option<Arc<GpuPipeline>>>> = OnceLock::new();
+// Keep adjacent passes warm when seeking through a shader stack.
+static GPU_CACHE: Mutex<Vec<Arc<GpuPipeline>>> = Mutex::new(Vec::new());
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+// Capture before checking approval and recheck under each cache's publication lock.
+#[derive(Clone, Copy)]
+pub(super) struct Generation(u64);
+
+impl Generation {
+    pub(super) fn current() -> Self {
+        Self(GENERATION.load(Ordering::Acquire))
+    }
+
+    pub(super) fn check(self) -> Result<(), String> {
+        if self.0 != Self::current().0 {
+            return Err("shader render cancelled".into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn invalidate() {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    source_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    GPU_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
 
 struct GpuPipeline {
     device: wgpu::Device,
@@ -76,6 +101,7 @@ pub(super) struct Source {
 }
 
 pub(super) fn render_sources(
+    plugin: Option<&super::Plugin>,
     entry: &Path,
     parameters: &Value,
     sources: &[Source],
@@ -84,8 +110,13 @@ pub(super) fn render_sources(
     fps: [u32; 2],
     frames: u64,
 ) -> Result<(), String> {
+    let generation = Generation::current();
+    if let Some(plugin) = plugin {
+        super::registry::ensure_active(plugin)?;
+    }
     let primary = sources.first();
     render_single(
+        generation,
         entry, parameters, primary.map(|s| s.path.as_path()), sources.get(1..).unwrap_or_default(),
         output, size, fps, frames, primary.map_or(0., |s| s.offset),
         primary.is_some_and(|s| s.video), 0, frames, &std::sync::atomic::AtomicBool::new(false),
@@ -93,6 +124,7 @@ pub(super) fn render_sources(
 }
 
 pub(super) fn render_stack_span(
+    generation: Generation,
     passes: &[(PathBuf, Value, Vec<Source>)],
     source: Option<&Path>,
     output: &Path,
@@ -120,6 +152,7 @@ pub(super) fn render_stack_span(
             path
         };
         let result = render_single(
+            generation,
             entry, parameters, input.as_deref(), extras, &destination, size, fps, frames,
             if index == 0 { source_offset } else { 0. }, input_video, first, total, cancel,
         );
@@ -135,6 +168,7 @@ pub(super) fn render_stack_span(
 }
 
 fn render_single(
+    generation: Generation,
     entry: &Path,
     parameters: &Value,
     source: Option<&Path>,
@@ -149,6 +183,7 @@ fn render_single(
     total: u64,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
+    generation.check()?;
     let [width, height] = size;
     if width == 0
         || height == 0
@@ -180,7 +215,7 @@ fn render_single(
     if extras.len() > 7 || extras.iter().any(|s| !s.offset.is_finite() || s.offset < 0.) {
         return Err("WGSLの追加素材は7件まで、開始位置は0以上で指定してください。".into());
     }
-    let gpu = gpu_pipeline(&shader)?;
+    let gpu = gpu_pipeline(&shader, generation)?;
     let device = &gpu.device;
     let queue = &gpu.queue;
     let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
@@ -197,6 +232,7 @@ fn render_single(
     let inputs = std::iter::once((source, source_offset, video))
         .chain(extras.iter().map(|s| (Some(s.path.as_path()), s.offset, s.video)));
     for (slot, (path, offset, is_video)) in inputs.enumerate() {
+        generation.check()?;
         let image = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shader source"),
             size: extent,
@@ -213,7 +249,7 @@ fn render_single(
                 let decoder = video_decoder(path, offset, size, fps, frames, if slot == 0 { 0 } else { first })?;
                 decoders.push((slot, image, decoder));
             } else {
-                upload(&image, load_source(path, width, height)?.as_slice());
+                upload(&image, load_source(path, width, height, generation)?.as_slice());
             }
         }
     }
@@ -326,6 +362,7 @@ fn render_single(
     let mut video_pixels = vec![0; if decoders.is_empty() { 0 } else { width as usize * height as usize * 4 }];
     let rate = fps[0] as f64 / fps[1] as f64;
     for frame in 0..frames {
+        generation.check()?;
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("shader render cancelled".into());
         }
@@ -391,6 +428,7 @@ fn render_single(
                 depth_or_array_layers: 1,
             },
         );
+        generation.check()?;
         queue.submit(Some(encoder.finish()));
         let slice = readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -404,6 +442,7 @@ fn render_single(
             .map_err(|e| format!("GPU readback failed: {e}"))?
             .map_err(|e| format!("GPU map failed: {e}"))?;
         {
+            generation.check()?;
             let mapped = slice.get_mapped_range();
             if let Some(packed) = packed_frame.as_mut() {
                 for (dst, src) in packed
@@ -445,7 +484,7 @@ fn render_single(
             return Err("ffmpeg出力失敗".into());
         }
     }
-    Ok(())
+    generation.check()
 }
 
 fn video_decoder(
@@ -500,13 +539,14 @@ fn ramp_progress(frame: u64, total: u64) -> f64 {
     frame as f64 / total.saturating_sub(1).max(1) as f64
 }
 
-fn gpu_pipeline(shader: &str) -> Result<Arc<GpuPipeline>, String> {
-    let cache = GPU_CACHE.get_or_init(|| Mutex::new(None));
-    let mut cache = cache.lock().map_err(|_| "shader GPU cache lock poisoned")?;
-    if cache.as_ref().is_some_and(|gpu| gpu.shader == shader) {
-        return Ok(cache.as_ref().unwrap().clone());
+fn gpu_pipeline(shader: &str, generation: Generation) -> Result<Arc<GpuPipeline>, String> {
+    let mut cache = GPU_CACHE.lock().map_err(|_| "shader GPU cache lock poisoned")?;
+    generation.check()?;
+    if let Some(index) = cache.iter().rposition(|gpu| gpu.shader == shader) {
+        cache[index..].rotate_left(1);
+        return Ok(cache.last().unwrap().clone());
     }
-    let (device, queue) = if let Some(gpu) = cache.as_ref() {
+    let (device, queue) = if let Some(gpu) = cache.last() {
         (gpu.device.clone(), gpu.queue.clone())
     } else {
         let adapter = pollster::block_on(async {
@@ -592,6 +632,7 @@ fn gpu_pipeline(shader: &str) -> Result<Arc<GpuPipeline>, String> {
     if let Some(error) = pollster::block_on(device.pop_error_scope()) {
         return Err(format!("invalid WGSL shader: {error}"));
     }
+    generation.check()?;
     let gpu = Arc::new(GpuPipeline {
         device,
         queue,
@@ -599,7 +640,10 @@ fn gpu_pipeline(shader: &str) -> Result<Arc<GpuPipeline>, String> {
         pipeline,
         shader: shader.to_owned(),
     });
-    *cache = Some(gpu.clone());
+    if cache.len() == 8 {
+        cache.remove(0);
+    }
+    cache.push(gpu.clone());
     Ok(gpu)
 }
 
@@ -613,7 +657,7 @@ fn write_pam(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<(), 
     .map_err(|e| format!("preview output write failed: {e}"))
 }
 
-fn load_source(path: &Path, width: u32, height: u32) -> Result<Arc<Vec<u8>>, String> {
+fn load_source(path: &Path, width: u32, height: u32, generation: Generation) -> Result<Arc<Vec<u8>>, String> {
     let key = SourceKey(
         path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
         stamp(path).map_err(|e| format!("入力メディアを読めません: {e}"))?,
@@ -647,6 +691,7 @@ fn load_source(path: &Path, width: u32, height: u32) -> Result<Arc<Vec<u8>>, Str
     }
     let frame = Arc::new(result.stdout);
     let mut cache = source_cache().lock().map_err(|_| "source cache lock poisoned")?;
+    generation.check()?;
     if cache.len() >= CACHE_LIMIT {
         cache.clear();
     }
@@ -720,6 +765,19 @@ mod tests {
     }
 
     #[test]
+    fn standard_visual_packages_compile() {
+        for id in ["org.svvm.stylize", "org.svvm.backdrops", "org.svvm.optics", "org.svvm.wipes",
+            "org.svvm.atmosphere", "org.svvm.glass", "org.svvm.print"] {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/examples").join(id);
+            let pack = super::super::parse_manifest(&fs::read_to_string(dir.join("plugin.toml")).unwrap()).unwrap();
+            for cmd in pack.commands {
+                let source = fs::read_to_string(dir.join(cmd.entry)).unwrap();
+                gpu_pipeline(&source, Generation::current()).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn mixes_still_and_video_slots_across_ordered_passes_and_seeks() {
         let dir = std::env::temp_dir().join(format!("svvm-shader-slots-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -736,7 +794,7 @@ mod tests {
         };
         let blue = dir.join("blue.mov");
         let ramp = shader("ramp.wgsl", "vec4<f32>(0., 0., uniforms.progress, 1.)");
-        render_sources(&ramp, &Value::Null, &[], &blue, [4, 4], [24, 1], 2).unwrap();
+        render_sources(None, &ramp, &Value::Null, &[], &blue, [4, 4], [24, 1], 2).unwrap();
         let blend = shader("blend.wgsl",
             "color * 0.5 + sample_input(1u, uv) * 0.25 + sample_input(2u, uv) * 0.25");
         let swap = shader("swap.wgsl", "color.bgra");
@@ -748,7 +806,7 @@ mod tests {
             (swap, Value::Null, vec![]),
         ];
         let render = |path: &Path, first, frames| {
-            render_stack_span(&passes, Some(&red), path, [4, 4], [24, 1], frames, 0., false,
+            render_stack_span(Generation::current(), &passes, Some(&red), path, [4, 4], [24, 1], frames, 0., false,
                 first, 2, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         };
         let movie = dir.join("combined.mov");
@@ -771,7 +829,7 @@ mod tests {
         let shader = dir.join("smoke.wgsl");
         fs::write(&shader, "fn effect(uv: vec2<f32>, color: vec4<f32>, time: f32) -> vec4<f32> { return vec4<f32>(uv.x, uv.y, 0.5, 0.5); }").unwrap();
         let output = dir.join("smoke.mov");
-        render_sources(&shader, &Value::Null, &[], &output, [8, 8], [24, 1], 1).unwrap();
+        render_sources(None, &shader, &Value::Null, &[], &output, [8, 8], [24, 1], 1).unwrap();
         let decoded = Command::new("ffmpeg")
             .args(["-v", "error", "-i"])
             .arg(&output)

@@ -1,0 +1,7 @@
+id = "aviutl2"
+order = 2
+label = "AviUtl2"
+layout = "paired"
+top_left = false
+key_navigation = true
+key_edit = true

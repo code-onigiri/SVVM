@@ -1,0 +1,9 @@
+[plugin]
+id = "org.svvm.captiondesk"
+name = "実況字幕デスク"
+version = "1.0.0"
+api_version = 3
+capabilities = ["ui.frontend"]
+permissions = ["process"]
+frontend = "desk.py"
+description = "端末で字幕を確認・修正し、別のプロジェクトとして保存します。Python 3 が必要です。"

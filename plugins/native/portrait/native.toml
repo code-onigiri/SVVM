@@ -1,0 +1,15 @@
+group = "会話・実況"
+order = 220
+label = "立ち絵・口パク・表情"
+status = "標準"
+cli = [
+    "--spine-render", "--spine-fixture", "--import-psd", "--update-psd",
+    "--save-psd-expression", "--apply-psd-expression", "--fix-psd-layer",
+    "--add-portrait", "--add-mouth-animation",
+]
+mcp = ["svvm_import_zundamon", "svvm_add_portrait", "svvm_add_mouth_animation", "svvm_assign_faces"]
+
+[[connections]]
+order = 10
+label = "Spine 立ち絵…"
+run = "spine::open"

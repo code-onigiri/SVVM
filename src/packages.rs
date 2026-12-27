@@ -1,37 +1,23 @@
 use super::*;
 use std::collections::BTreeSet;
 
-const SETS: &[(&str, &[(&str, &str, &str, &str)])] = &[
-    (
-        "基本編集",
-        &[
-            ("workspace", "全体・設定・プロジェクト", "内蔵", "なし"),
-            ("library", "素材一覧・検索・再リンク", "内蔵", "素材管理"),
-            ("text", "テキスト・字幕編集", "内蔵", "タイムライン編集"),
-            ("motion", "キーフレーム・グラフ編集", "内蔵", "タイムライン編集"),
-            ("composite", "レイヤー合成", "内蔵", "タイムライン表示"),
-            ("effects", "内蔵映像・音声エフェクト", "内蔵", "タイムライン編集"),
-            ("audio", "音声ミキサー・波形", "内蔵", "音声編集"),
-            ("publish", "映像書き出し", "内蔵", "書き出し"),
-        ],
-    ),
-    ("会話・実況", &[
-        ("dialogue", "セリフ・字幕一覧", "内蔵", "会話・字幕編集"),
-        ("speech", "読み上げ辞書・音声", "内蔵", "読み上げ設定"),
-        ("portrait", "立ち絵・表情", "内蔵", "会話表示"),
-        ("acting", "モーショントラッキング", "内蔵", "トラッキング編集"),
-    ]),
-    ("MV・映像演出", &[
-        ("camera", "3Dカメラ", "内蔵", "カメラ編集"),
-        ("generators", "素材・図形生成", "内蔵", "素材生成"),
-        ("automation", "自動化・一括処理", "内蔵", "自動編集"),
-    ]),
-    ("録画・文字起こし", &[
-        ("recording", "録画取り込み", "未検証", "録画連携"),
-        ("transcription", "Whisper文字起こし", "内蔵", "文字起こし"),
-    ]),
-    ("他ソフトとの交換", &[("interchange", "他ソフトとの交換", "内蔵", "インポート・書き出し")]),
-];
+use crate::NATIVE_SETS as SETS;
+
+fn owner(table: &[(&str, &'static str)], name: &str) -> Option<&'static str> {
+    table.binary_search_by(|entry| entry.0.cmp(name)).ok().map(|i| table[i].1)
+}
+
+pub(crate) fn cli_owner(flag: &str) -> Option<&'static str> {
+    owner(NATIVE_CLI, flag)
+}
+
+pub(crate) fn dependency(name: &str) -> Option<&'static str> {
+    owner(NATIVE_REQUIRES, name)
+}
+
+pub(crate) fn mcp_owner(name: &str) -> Option<&'static str> {
+    owner(NATIVE_MCP, name)
+}
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
@@ -47,6 +33,13 @@ impl Packages {
 
     pub(super) fn enabled(&self, id: &str) -> bool {
         !self.0.contains(id)
+    }
+
+    pub(super) fn apply_preview_providers(&self) {
+        crate::gpu_preview::set_enabled(self.enabled("composite"));
+        for provider in &NATIVE_PREVIEWS {
+            provider.set_enabled(self.enabled(provider.id));
+        }
     }
 
     fn toggle(&mut self, ids: &[&str]) -> Result<(), String> {
@@ -68,6 +61,7 @@ impl Packages {
         )
         .map_err(|e| e.to_string())?;
         *self = next;
+        self.apply_preview_providers();
         Ok(())
     }
 
@@ -75,6 +69,21 @@ impl Packages {
         let toggle = |ids: Vec<&'static str>| {
             cx.listener(move |view, _, _, cx| {
                 let result = view.packages.toggle(&ids);
+                if result.is_ok() {
+                    production_tools::revoke_disabled(view);
+                    #[cfg(target_os = "macos")]
+                    { view.native_menus.key = None; }
+                    if ids.contains(&"workspace") {
+                        view.apply_profile_dock();
+                    }
+                    if ids.iter().any(|id| NATIVE_PREVIEWS.iter().any(|p| p.id == *id)) {
+                        let backend = view.preview_queue.backend();
+                        preview_queue::change_backend(view, backend, cx);
+                    } else if ids.contains(&"workspace") {
+                        preview_queue::invalidate_cache();
+                        queue_preview(view, true, cx);
+                    }
+                }
                 if let Some(edit) = &mut view.plugin_edit {
                     edit.error = result.err();
                 }
@@ -85,7 +94,7 @@ impl Packages {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child("内蔵機能（Linux／macOS 未検証）・無効化しても既存の映像と音声は維持")
+            .child("標準プラグイン（編集機能）・オフにしても既存の映像と音声は維持")
             .children(SETS.iter().enumerate().map(|(i, &(name, features))| {
                 let ids: Vec<_> = features.iter().map(|feature| feature.0).collect();
                 let all = ids.iter().all(|id| self.enabled(id));
@@ -99,7 +108,7 @@ impl Packages {
                         palette,
                         toggle(ids),
                     ))
-                    .children(features.iter().map(|&(id, description, _, _)| {
+                    .children(features.iter().map(|&(id, description, _)| {
                         file_button(
                             format!("{} {description}", if self.enabled(id) { "✓" } else { "−" }),
                             id, palette, toggle(vec![id]),
@@ -118,14 +127,35 @@ pub(super) fn require(id: &str) -> Result<(), String> {
 }
 
 #[test]
+fn native_commands_match_exact_names_including_aliases() {
+    for alias in ["--inspect-aviutl", "--inspect-exo", "--inspect-aup", "--inspect-aup2"] {
+        assert_eq!(cli_owner(alias), Some("interchange"));
+    }
+    assert_eq!(mcp_owner("svvm_inspect_aviutl"), Some("interchange"));
+    assert_eq!(cli_owner("--inspect"), None);
+    assert_eq!(mcp_owner("svvm_inspect"), None);
+    assert_eq!(cli_owner("--split-clip"), None);
+    assert_eq!(mcp_owner("svvm_list_packages"), None);
+    assert_eq!(cli_owner("--add-effect"), Some("effects"));
+    assert_eq!(mcp_owner("svvm_add_effect"), Some("effects"));
+    assert_eq!(cli_owner("--export-mp4"), Some("publish"));
+    assert_eq!(mcp_owner("svvm_live_preview"), Some("publish"));
+}
+
+#[test]
 fn package_sets_are_unique_and_disabling_keeps_other_features() {
-    let ids: BTreeSet<_> = SETS
-        .iter()
-        .flat_map(|(_, features)| features.iter().map(|feature| feature.0))
-        .collect();
-    assert_eq!(ids.len(), 18);
+    let mut ids = BTreeSet::new();
+    for &(_, features) in SETS {
+        for &(id, _, _) in features {
+            assert!(ids.insert(id), "duplicate provider {id}");
+        }
+    }
     let settings: Packages = serde_json::from_str(r#"["motion"]"#).unwrap();
-    assert!(!settings.enabled("motion"));
-    assert!(settings.enabled("camera"));
-    assert!(SETS.iter().flat_map(|(_, features)| features.iter()).any(|(id, _, os, _)| *id == "recording" && *os == "未検証"));
+    let active = |label| NATIVE_EDITORS.iter().any(|&(id, name, _)| {
+        name == label && settings.enabled(id)
+    });
+    assert!(!active("グラフエディター…"));
+    assert!(active("3Dカメラ…"));
+    assert!(NATIVE_EDITORS.iter().any(|&(id, _, _)| id == "motion"));
+    assert!(NATIVE_EDITORS.iter().chain(NATIVE_CONNECTIONS).all(|(id, _, _)| ids.contains(id)));
 }

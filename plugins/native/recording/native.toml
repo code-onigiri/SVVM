@@ -1,0 +1,11 @@
+group = "録画・文字起こし"
+order = 400
+label = "OBS・録画取り込み"
+status = "未検証"
+cli = ["--import-obs", "--watch-input", "--add-recorded-voice"]
+mcp = ["svvm_add_recorded_voice"]
+
+[[connections]]
+order = 20
+label = "OBS ホットキー…"
+run = "obs_keys::open"

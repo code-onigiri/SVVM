@@ -227,7 +227,8 @@ impl ClipCopy {
 
 #[cfg(test)]
 mod tests {
-    use crate::document::{Keyframe, TrackKind};
+    use crate::document::TrackKind;
+    use svvm_core::animation::Keyframe;
     use super::*;
 
 
@@ -474,7 +475,8 @@ mod tests {
 
     #[test]
     fn copy_from_before_pastes_to_after_and_regular_clips_in_one_undo() {
-        use crate::document::{ClipKind, InterpolationMode, clip};
+        use crate::document::{ClipKind, clip};
+        use svvm_core::animation::InterpolationMode;
         let mut project = Project::sample();
         let mut fade = clip(1, "fade", 0, 10, ClipKind::Image);
         fade.transition = Some(InterpolationMode::Linear);
@@ -523,7 +525,8 @@ mod tests {
 
     #[test]
     fn effect_stack_copy_shifts_disabled_animated_effects_atomically() {
-        use crate::document::{ClipEffect, InterpolationMode};
+        use crate::document::ClipEffect;
+        use svvm_core::animation::InterpolationMode;
 
         let mut project = Project::sample();
         project.tracks[0].clips.truncate(1);
@@ -579,7 +582,8 @@ mod tests {
 
     #[test]
     fn effect_stack_copy_rejects_locked_targets_and_keyframe_underflow_without_changes() {
-        use crate::document::{ClipEffect, InterpolationMode};
+        use crate::document::ClipEffect;
+        use svvm_core::animation::InterpolationMode;
 
         let mut project = Project::sample();
         project.tracks[0].clips.truncate(1);

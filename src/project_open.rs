@@ -4,10 +4,11 @@ use dynamic_aero2_for_gpui::{Palette, text_input::{TextInput, TextInputEvent}};
 use gpui::{App, Context, Entity, FocusHandle, Focusable, IntoElement, PathPromptOptions, Subscription, Window, div, prelude::*, px};
 use std::path::Path;
 
-use crate::ymmp::is_ymmp;
+use crate::document::is_ymmp;
 
 pub(super) fn load(path: &Path) -> Result<Project, String> {
     if is_ymmp(path) {
+        crate::packages::require("interchange")?;
         crate::ymmp::import(path, Path::new(""))
     } else {
         Project::load(path)
@@ -16,8 +17,7 @@ pub(super) fn load(path: &Path) -> Result<Project, String> {
 
 fn preserve_unsaved(view: &mut Gallery) -> Result<(), String> {
     if view.dirty {
-        let snapshot = recovery::snapshot_path(&view.project_key, view.autosave_generation);
-        project_for_save(&view.project, view.active_scene_index).save(&snapshot)?;
+        recovery::save(&project_for_save(&view.project, view.active_scene_index), &view.project_key, view.autosave_generation)?;
         view.recoveries = recovery::list();
     }
     Ok(())
@@ -35,6 +35,25 @@ fn replace_project(view: &mut Gallery, mut project: Project) -> Result<(), Strin
     reset_scene_local_state(view);
     view.dialogue_character = None;
     Ok(())
+}
+
+pub(super) fn load_recovery(view: &mut Gallery, path: &Path, window: &mut Window, cx: &mut Context<Gallery>) {
+    view.open_menu = None;
+    window.focus(&view.focus_handle);
+    match Project::load(path) {
+        Err(error) => super::report_project_error(view, "復旧データを読み込めませんでした", error),
+        Ok(project) => match replace_project(view, project) {
+            Err(error) => super::report_project_error(view, "現在のプロジェクトを復旧用に保存できませんでした", error),
+            Ok(()) => {
+                view.dirty = true;
+                view.project_path = None;
+                view.project_key = recovery::new_session_key();
+                view.status = "復旧データを読み込みました";
+                schedule_preview(view, cx);
+            }
+        },
+    }
+    cx.notify();
 }
 
 pub(super) fn discard_scene_copy(view: &mut Gallery) {
@@ -299,7 +318,7 @@ pub(super) fn convert_with_previous(format: &str, input: &Path, output: &Path, p
 }
 
 pub(super) fn convert(view: &mut Gallery, _: &mut Window, cx: &mut Context<Gallery>) {
-    choose_project(view, true, cx);
+    if crate::file_menu::can_convert(view) { choose_project(view, true, cx); }
 }
 
 pub(super) fn open(view: &mut Gallery, _window: &mut Window, cx: &mut Context<Gallery>) {

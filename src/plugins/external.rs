@@ -11,16 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_INPUT: usize = 16 * 1024 * 1024;
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_STDERR: usize = 16 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(120);
 
-pub(crate) fn run(entry: &Path, input: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let input = serde_json::to_vec(input).map_err(|e| format!("serialize plugin input: {e}"))?;
-    if input.len() > MAX_INPUT {
-        return Err("plugin input exceeds 16 MiB".into());
-    }
+pub(crate) fn run(entry: &Path, input: &serde_json::Value, cancelled: impl Fn() -> bool) -> Result<serde_json::Value, String> {
+    let input = super::limited_input(input, Vec::new(), "plugin")?;
     let cwd = entry.parent().ok_or("plugin executable has no parent directory")?;
     let mut command = Command::new(entry);
     command
@@ -46,7 +42,7 @@ pub(crate) fn run(entry: &Path, input: &serde_json::Value) -> Result<serde_json:
 
     let deadline = Instant::now() + TIMEOUT;
     let (status, timed_out) = loop {
-        if too_large.load(Ordering::Relaxed) {
+        if cancelled() || too_large.load(Ordering::Relaxed) {
             kill_group(pid);
             break (child.wait().map_err(|e| format!("wait for plugin: {e}"))?, false);
         }
@@ -71,6 +67,7 @@ pub(crate) fn run(entry: &Path, input: &serde_json::Value) -> Result<serde_json:
         .map_err(|e| format!("read plugin stderr: {e}"))?;
     let _ = in_thread.join();
 
+    if cancelled() { return Err("Plugin disabled".into()); }
     if too_large.load(Ordering::Relaxed) {
         return Err("plugin output exceeds 1 MiB".into());
     }
@@ -147,15 +144,21 @@ mod tests {
     fn runs_direct_executable_and_parses_json() {
         let script = Script::new("cat; printf '\\n'");
         assert_eq!(
-            run(&script.0, &serde_json::json!({"ok": true})).unwrap(),
+            run(&script.0, &serde_json::json!({"ok": true}), || false).unwrap(),
             serde_json::json!({"ok": true})
         );
     }
 
     #[test]
+    fn cancellation_discards_pending_output_and_kills_the_group() {
+        let script = Script::new("sleep 5 & wait; echo '{}'");
+        assert_eq!(run(&script.0, &serde_json::Value::Null, || true).unwrap_err(), "Plugin disabled");
+    }
+
+    #[test]
     fn reports_nonzero_exit() {
         let script = Script::new("echo bad >&2; exit 7");
-        let error = run(&script.0, &serde_json::Value::Null).unwrap_err();
+        let error = run(&script.0, &serde_json::Value::Null, || false).unwrap_err();
         assert!(error.contains("bad") && error.contains("exit status: 7"), "{error}");
     }
 
@@ -163,7 +166,7 @@ mod tests {
     fn rejects_oversized_output() {
         let script = Script::new("head -c 1048577 /dev/zero");
         assert!(
-            run(&script.0, &serde_json::Value::Null)
+            run(&script.0, &serde_json::Value::Null, || false)
                 .unwrap_err()
                 .contains("exceeds 1 MiB")
         );

@@ -13,7 +13,8 @@ struct Preview {
     focus: FocusHandle,
     menu_focus: FocusHandle,
     first_action: FocusHandle,
-    revision: (u64, u64),
+    revision: (u64, u64, usize, usize),
+    backend: (svvm_core::render::Backend, u64),
     frame: u64,
     owner_frame: u64,
     end: u64,
@@ -28,6 +29,8 @@ struct Preview {
     clock: Option<gpui::Task<()>>,
     audio_task: Option<gpui::Task<()>>,
     queue: preview_queue::PreviewQueue,
+    project: Option<Arc<Project>>,
+    displayed: std::ops::Range<u64>,
     image: Option<Arc<gpui::RenderImage>>,
     error: Option<String>,
     menu_position: Option<gpui::Point<gpui::Pixels>>,
@@ -55,16 +58,27 @@ pub(super) fn open(view: &mut Gallery, index: usize, cx: &mut Context<Gallery>) 
                 cx.observe(&editor, |this: &mut Preview, _, cx| this.sync(cx)).detach();
                 cx.observe_release(&editor, |this: &mut Preview, _, cx| { this.anchor.set(None); cx.notify(); }).detach();
                 Preview {
-                    owner, anchor, focus, revision: (0, 0), frame: 0, owner_frame: 0, end: 0,
+                    owner, anchor, focus, revision: Default::default(), backend: Default::default(),
+                    frame: 0, owner_frame: 0, end: 0,
                     fps: [30, 1], playing: false, speed, zoom: None, pan: gpui::Point::default(),
                     steps: Default::default(), fit: 1., audio: None,
                     clock: None, audio_task: None, queue: Default::default(), image: None, error: None,
+                    project: None, displayed: 0..0,
                     menu_position: None, repeat: false,
                     menu_focus: cx.focus_handle(), first_action: cx.focus_handle().tab_stop(true),
                 }
             })
         }) { eprintln!("シーンプレビューを開けません: {error}"); }
     });
+}
+
+fn preview_project(cached: &mut Option<Arc<Project>>, project: &Project, active: usize, external: bool) -> Arc<Project> {
+    // Built-in renderers use the explicit frame. Plugins also see the editor
+    // playhead, which project_for_save moves back into its canonical scene.
+    if external && cached.as_ref().is_some_and(|p| p.scene(active).map(|s| s.current_frame) != Some(project.current_frame)) {
+        *cached = None;
+    }
+    cached.get_or_insert_with(|| Arc::new(project_for_save(project, active).into_owned())).clone()
 }
 
 impl Preview {
@@ -74,30 +88,49 @@ impl Preview {
         let editor_playing = editor.is_playing;
         let Some(index) = self.anchor.get() else { cx.notify(); return };
         let Some(scene) = editor.project.editor_timeline(index, editor.active_scene_index) else { return };
-        let revision = (editor.autosave_generation, editor.media_generation);
+        let revision = (editor.autosave_generation, editor.media_generation, index, editor.active_scene_index);
         let changed = self.revision != revision || !self.queue.has_requested();
+        let backend = (editor.preview_queue.backend(), editor.preview_queue.backend_revision());
+        let switched = self.backend != backend;
         let moved = self.owner_frame != scene.current_frame;
-        if !changed && !moved { return; }
+        if !changed && !switched && !moved { return; }
+        if switched {
+            self.backend = backend;
+            self.displayed = 0..0;
+            self.image = None;
+            self.error = None;
+        }
         if !self.queue.has_requested() || (moved && !self.playing) { self.frame = scene.current_frame; }
         self.owner_frame = scene.current_frame;
         self.revision = revision;
+        if changed || switched { self.project = None; }
         if changed {
             self.end = export_range::scene_frames(scene).saturating_sub(1);
             self.fps = [scene.frame_rate_num, scene.frame_rate_den];
             self.frame = self.frame.min(self.end);
             if self.playing { self.restart(cx); }
         }
-        if changed || !self.playing { self.request(changed || !editor_playing, cx); }
+        let invalidate = changed || switched;
+        if invalidate || !self.playing { self.request(invalidate || !editor_playing, cx); }
     }
 
-    fn snapshot(&self, cx: &gpui::App) -> Option<(Project, usize)> {
-        let owner = self.owner.upgrade()?;
-        let editor = owner.read(cx);
-        Some((project_for_save(&editor.project, editor.active_scene_index).into_owned(), self.anchor.get()?))
+    fn snapshot(&mut self, editor: &Gallery) -> Arc<Project> {
+        let external = self.backend.0 == svvm_core::render::Backend::Auto && crate::plugins::preview::active();
+        // Main previews may omit unrelated scenes. Only share a complete,
+        // canonical timeline; a draft or proxy must never reach scene audio.
+        if self.project.is_none() && !external
+            && let Some((project, _)) = editor.preview_queue.original(editor.autosave_generation)
+            && project.additional_scenes.len() == editor.project.additional_scenes.len()
+        {
+            self.project = Some(project);
+        }
+        preview_project(&mut self.project, &editor.project, editor.active_scene_index, external)
     }
 
     fn save_snapshot(&mut self, cx: &mut Context<Self>) {
-        let Some((project, scene)) = self.snapshot(cx) else { return };
+        let Some((owner, scene)) = self.owner.upgrade().zip(self.anchor.get()) else { return };
+        let editor = owner.read(cx);
+        let project = project_for_save(&editor.project, editor.active_scene_index).into_owned();
         let frame = self.frame;
         let prompt = cx.prompt_for_new_path(
             std::path::Path::new("."),
@@ -127,18 +160,32 @@ impl Preview {
 
     fn request(&mut self, invalidate: bool, cx: &mut Context<Self>) {
         cx.notify();
+        if !invalidate && self.playing && !self.queue.pending() && self.displayed.contains(&self.frame) {
+            return;
+        }
         if !self.queue.request(invalidate) { return; }
         cx.spawn(async move |this, cx| {
-            while let Ok(Some((job, project, scene, frame, playing))) = this.update(cx, |view, cx| {
+            while let Ok(Some((job, project, scene, frame, playing, backend))) = this.update(cx, |view, cx| {
                 let job = view.queue.next()?;
-                let (project, scene) = view.snapshot(cx)?;
-                Some((job, project, scene, view.frame, view.playing))
+                let scene = view.anchor.get()?;
+                let project = match &view.project {
+                    Some(project) if view.playing => project.clone(),
+                    _ => view.snapshot(view.owner.upgrade()?.read(cx)),
+                };
+                Some((job, project, scene, view.frame, view.playing, view.backend.0))
             }) {
-                let result = cx.background_executor().spawn(async move {
-                    preview_queue::render_frame(&project, scene, frame, playing)
+                let (result, span) = cx.background_executor().spawn(async move {
+                    let result = preview_queue::render_frame(&project, scene, frame, playing, backend);
+                    let span = if playing && result.is_ok() {
+                        preview_queue::preview_span(&project, scene, frame, backend)
+                    } else {
+                        0..0
+                    };
+                    (result, span)
                 }).await;
                 if this.update(cx, |view, cx| {
                     if !view.queue.accepts(job) { return; }
+                    view.displayed = span;
                     match result {
                         Ok(image) => { view.image = Some(image); view.error = None; }
                         Err(error) => { view.image = None; view.error = Some(error); }
@@ -154,30 +201,30 @@ impl Preview {
         self.audio_task = None;
         self.audio = None;
         if !self.playing { return; }
+        let Some((owner, scene)) = self.owner.upgrade().zip(self.anchor.get()) else { return };
+        let editor = owner.read(cx);
+        let project = self.snapshot(editor);
         let start = self.frame;
         let speed = self.speed;
         let now = Instant::now();
-        if let Some(editor) = self.owner.upgrade() {
-            let editor = editor.read(cx);
-            let volume = editor.preview_volume;
-            if !editor.preview_muted && volume > 0 && let Some((project, scene)) = self.snapshot(cx) {
-                self.audio_task = Some(cx.spawn(async move |this, cx| {
-                    let result = cx.background_executor().spawn(async move {
-                        audio::start_scene_playback(&project, scene, start, volume, speed)
-                    }).await;
-                    let _ = this.update(cx, |view, _| match result {
-                        Ok(player) => view.audio = player,
-                        Err(error) => eprintln!("Scene preview audio: {error}"),
-                    });
-                }));
-            }
+        let volume = editor.preview_volume;
+        if !editor.preview_muted && volume > 0 {
+            self.audio_task = Some(cx.spawn(async move |this, cx| {
+                let result = cx.background_executor().spawn(async move {
+                    audio::start_scene_playback(&project, scene, start, volume, speed)
+                }).await;
+                let _ = this.update(cx, |view, _| match result {
+                    Ok(player) => view.audio = player,
+                    Err(error) => eprintln!("Scene preview audio: {error}"),
+                });
+            }));
         }
         self.clock = Some(cx.spawn(async move |this, cx| {
             loop {
                 Timer::after(Duration::from_millis(16)).await;
                 if !this.update(cx, |view, cx| {
                     if let Some(player) = &mut view.audio { player.meter.update(); }
-                    let next = playback_clock::frame_at(start, now.elapsed(), view.fps[0], view.fps[1], view.end.saturating_add(1), speed);
+                    let next = svvm_core::time::frame_at(start, now.elapsed(), view.fps[0], view.fps[1], view.end.saturating_add(1), speed);
                     if next > view.end {
                         if view.repeat {
                             view.frame = 0;
@@ -226,13 +273,32 @@ impl Preview {
                 cx.notify();
                 return;
             }
-            Action::Reload => {}
+            Action::Reload => {
+                let Some(owner) = self.owner.upgrade() else { return };
+                let editor = owner.read(cx);
+                self.project = Some(Arc::new(project_for_save(&editor.project, editor.active_scene_index).into_owned()));
+            }
             Action::Repeat => { self.repeat = !self.repeat; cx.notify(); return; }
             Action::SaveFrame => { self.save_snapshot(cx); cx.notify(); return; }
         }
         self.restart(cx);
         self.request(true, cx);
     }
+}
+
+#[test]
+fn detached_preview_preserves_plugin_playhead_in_canonical_scene() {
+    let mut editor = crate::empty_timeline("main".into(), [640, 480], [30, 1], 0, 48000);
+    editor.additional_scenes.push(editor.clone());
+    editor.additional_scenes[0].current_frame = 12;
+    let mut cached = None;
+    let initial = preview_project(&mut cached, &editor, 1, false);
+    editor.current_frame = 25;
+    assert!(Arc::ptr_eq(&initial, &preview_project(&mut cached, &editor, 1, false)));
+    let plugin = preview_project(&mut cached, &editor, 1, true);
+    assert_eq!(plugin.current_frame, 12);
+    assert_eq!(plugin.scene(1).unwrap().current_frame, 25);
+    assert_eq!(initial.scene(1).unwrap().current_frame, 0);
 }
 
 impl Render for Preview {

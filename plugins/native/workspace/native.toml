@@ -1,0 +1,5 @@
+editor = "run_editor"
+group = "基本編集"
+order = 100
+label = "作業画面・ショートカット"
+status = "標準"

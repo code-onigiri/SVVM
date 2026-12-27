@@ -1,0 +1,14 @@
+requires = { "--add-dialogue" = "dialogue", "--regenerate-dialogue" = "dialogue", svvm_synthesize_dialogue = "dialogue", svvm_regenerate_dialogue = "dialogue" }
+mcp_mode = "Generate"
+group = "会話・実況"
+order = 210
+label = "音声合成・読み上げ辞書"
+status = "標準"
+cli = [
+    "--list-speakers", "--set-voice-characters", "--add-dialogue", "--add-voicevox",
+    "--regenerate-dialogue", "--import-vvproj", "--update-vvproj", "--import-aisp", "--update-aisp",
+]
+mcp = [
+    "svvm_voicevox_speakers", "svvm_set_voice_profiles", "svvm_set_pronunciation",
+    "svvm_synthesize_dialogue", "svvm_regenerate_dialogue",
+]

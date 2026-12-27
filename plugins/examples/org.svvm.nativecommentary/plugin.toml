@@ -1,0 +1,64 @@
+[plugin]
+id = "org.svvm.nativecommentary"
+name = "Native Commentary"
+description = "台本の空行を除き、1行ずつ新しいトラックに実況字幕を並べます。"
+version = "0.2.0"
+api_version = 3
+capabilities = ["timeline.edit", "ui.inspector"]
+permissions = ["native"]
+
+[inspector]
+id = "org.svvm.nativecommentary"
+label = "ゆっくり実況・字幕"
+layout = "stacked"
+top_left = false
+properties = ["y", "x", "scale", "opacity", "rotation", "z"]
+rows = [{property = "opacity", layout = "paired"}]
+actions = ["subtitles"]
+menus = ["file", "tools", "edit", "layout", "help"]
+timeline = ["actions", "add", "history", "zoom", "edit", "navigate", "selection", "snap"]
+preview = ["playback", "seek", "backward", "forward", "speed", "repeat", "zoom", "volume", "meter", "control_points"]
+
+[inspector.dock]
+media_visible = false
+dialogue_visible = true
+[inspector.dock.tree.split]
+vertical = false
+size = { ratio = 0.25 }
+children = [
+    { panel = "inspector" },
+    { split = { vertical = true, size = { ratio = 0.6 }, children = [
+        { split = { vertical = false, size = { ratio = 0.3 }, children = [{ panel = "media" }, { panel = "preview" }] } },
+        { split = { vertical = true, size = { ratio = 0.8 }, children = [{ panel = "timeline" }, { panel = "dialogue" }] } },
+    ] } },
+]
+
+[[commands]]
+id = "subtitles"
+name = "実況字幕を追加"
+kind = "native"
+# cargo build --release -p svvm_native_commentary
+# Copy the library from target/release here and use its platform-specific name.
+entry = "libsvvm_native_commentary.so"
+expose = true
+
+[[commands.parameters]]
+id = "lines"
+name = "台本（話者：セリフ、最大99行）"
+type = "string"
+default = "実況：いよいよスタートです！\n解説：最初のカーブに注目です。"
+
+[[commands.parameters]]
+id = "frame"
+name = "開始フレーム"
+type = "int"
+default = 0
+min = 0
+
+[[commands.parameters]]
+id = "duration"
+name = "1行あたりのフレーム数"
+type = "int"
+default = 90
+min = 1
+max = 3600

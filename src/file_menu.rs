@@ -11,6 +11,15 @@ pub(crate) enum Section {
     Recoveries,
 }
 
+pub(crate) fn can_convert(view: &Gallery) -> bool {
+    ["portrait", "recording", "interchange", "speech"].into_iter().any(|id| view.packages.enabled(id))
+}
+
+pub(crate) fn can_import_voice(view: &Gallery, ymmp: bool) -> bool {
+    !view.dialogue_busy && view.packages.enabled("text") && view.packages.enabled("speech")
+        && view.packages.enabled("dialogue") && (!ymmp || view.packages.enabled("interchange"))
+}
+
 pub(crate) fn section<E: IntoElement>(
     title: &'static str,
     expanded: bool,

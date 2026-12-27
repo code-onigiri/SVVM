@@ -1,0 +1,13 @@
+[package]
+name = "svvm_native_sdk"
+version = "0.1.0"
+edition = "2024"
+license = "Unlicense"
+publish = false
+
+[dependencies]
+serde_json = "=1.0.157"
+
+[[example]]
+name = "solid_preview"
+crate-type = ["cdylib"]

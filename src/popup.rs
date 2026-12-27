@@ -19,7 +19,8 @@ pub(super) struct Host {
 
 pub(super) fn sync(view: &mut Gallery, main: &mut Window, cx: &mut Context<Gallery>) -> bool {
     if !has_modal(view) {
-        if view.dialog_host.window.take().is_some() {
+        if let Some(handle) = view.dialog_host.window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
             main.focus(&view.focus_handle);
         }
         view.dialog_host = Host::default();
@@ -38,11 +39,19 @@ pub(super) fn sync(view: &mut Gallery, main: &mut Window, cx: &mut Context<Galle
                 owner_entity.update(cx, |view, _| view.dialog_host.opening = false);
                 return;
             }
+            let view = owner_entity.read(cx);
+            let height = if matches!(view.help_page, Some(crate::HelpPage::PluginResult)) {
+                (128. + 20. * view.plugin_report.lines().count() as f32).clamp(220., 368.)
+            } else if view.plugin_edit.as_ref().is_some_and(crate::plugin_editor::Edit::compact) {
+                220.
+            } else {
+                600.
+            };
             let options = WindowOptions {
                 kind: gpui::WindowKind::Floating,
                 window_decorations: Some(WindowDecorations::Client),
                 titlebar: crate::native_titlebar(),
-                window_bounds: Some(WindowBounds::centered(size(px(760.), px(600.)), cx)),
+                window_bounds: Some(WindowBounds::centered(size(px(760.), px(height)), cx)),
                 window_min_size: Some(size(px(320.), px(220.))),
                 ..Default::default()
             };
@@ -106,6 +115,8 @@ pub(super) fn has_modal(view: &Gallery) -> bool {
 fn dialog_title(view: &Gallery) -> &'static str {
     if matches!(view.help_page, Some(crate::HelpPage::Setup)) {
         "SVVM — セットアップの確認"
+    } else if matches!(view.help_page, Some(crate::HelpPage::PluginResult)) {
+        "SVVM — プラグインの実行結果"
     } else if let Some(edit) = &view.video_info_edit {
         if edit.create { "SVVM — 新規プロジェクト" } else { "SVVM — 動画設定" }
     } else {
@@ -126,16 +137,19 @@ fn cancel(owner: &WeakEntity<Gallery>, window: &mut Window, cx: &mut App) -> boo
         view.shortcut_recording = None;
         view.key_down(&escape, window, cx);
         cx.notify();
-        !has_modal(view)
+        // Defer removal to sync so the main window also releases the handle and restores focus.
+        false
     }).unwrap_or(true)
 }
 
 impl Render for DialogWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(owner) = self.owner.upgrade().filter(|v| has_modal(v.read(cx))) else {
+        let Some(owner) = self.owner.upgrade() else {
             window.remove_window();
             return div();
         };
+        // Only sync retires the host: a result may replace its configuration between renders.
+        if !has_modal(owner.read(cx)) { return div(); }
         let title = dialog_title(owner.read(cx));
         if window.window_title() != title { window.set_window_title(title); }
         let palette = owner.read(cx).theme.palette();
