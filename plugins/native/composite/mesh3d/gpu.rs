@@ -6,7 +6,7 @@ use wgpu::util::DeviceExt;
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const UNIFORM_FLOATS: usize = 344;
+const UNIFORM_FLOATS: usize = 352;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * 4;
 const UNIFORM_BINDING: u64 = UNIFORM_BYTES as u64;
 const SHADOW_SIZE: u32 = 1024;
@@ -15,7 +15,7 @@ const MAX_UVS: usize = 256;
 const MAX_LIGHTS: usize = 16;
 const ENV_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEFAULT_LIGHT_DIR: [f32; 3] = [0.4, -0.6, -0.7];
-const DEFAULT_LIGHT_INTENSITY: f32 = 3.14159265;
+const DEFAULT_LIGHT_INTENSITY: f32 = 1.0;
 
 const ATTRS: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4];
@@ -55,6 +55,8 @@ struct Uniforms {
     brush: vec4<f32>,
     options: vec4<f32>,
     maps: vec4<f32>,
+    wire_color: vec4<f32>,
+    wire_emission: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(1) @binding(0) var color_tex: texture_2d<f32>;
@@ -63,6 +65,7 @@ struct Uniforms {
 @group(2) @binding(1) var shadow_samp: sampler_comparison;
 @group(2) @binding(2) var normal_tex: texture_2d<f32>;
 @group(2) @binding(3) var rough_tex: texture_2d<f32>;
+@group(2) @binding(4) var glow_tex: texture_2d<f32>;
 @group(3) @binding(0) var env_tex: texture_2d<f32>;
 @group(3) @binding(1) var env_samp: sampler;
 
@@ -78,9 +81,10 @@ struct Out {
     @location(1) color: vec4<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) world: vec3<f32>,
+    @location(4) bary: vec3<f32>,
 };
 
-@vertex fn vs(v: In) -> Out {
+@vertex fn vs(v: In, @builtin(vertex_index) index: u32) -> Out {
     let world = (u.model * vec4<f32>(v.pos, 1.0)).xyz;
     // Camera sits at (0, 0, focal) looking down -Z; Z points toward the viewer.
     let focal = max(u.view.x, 1.0);
@@ -92,6 +96,12 @@ struct Out {
     o.color = v.color;
     o.uv = v.uv;
     o.world = world;
+    let vi = index % 3u;
+    o.bary = vec3<f32>(
+        select(0.0, 1.0, vi == 0u),
+        select(0.0, 1.0, vi == 1u),
+        select(0.0, 1.0, vi == 2u),
+    );
     return o;
 }
 
@@ -106,38 +116,181 @@ fn safe_normalize(v: vec3<f32>) -> vec3<f32> {
     return select(vec3<f32>(0.0, 0.0, 1.0), v / len, len > 1e-6);
 }
 
-// Cook-Torrance GGX; `l` lights the diffuse term, `spec_l` the specular term.
-fn pbr_direct(
+// Cook-Torrance GGX terms matching upstream LightingShaderCode.hlsl.
+fn distribution_ggx(ndh: f32, roughness: f32) -> f32 {
+    let a = max(roughness * roughness, 0.0025);
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 1e-6);
+}
+
+fn geometry_schlick_ggx(ndv: f32, roughness: f32) -> f32 {
+    let r = roughness + 1.0;
+    let k = r * r * 0.125;
+    return ndv / max(ndv * (1.0 - k) + k, 1e-5);
+}
+
+fn geometry_smith(ndv: f32, ndl: f32, roughness: f32) -> f32 {
+    return geometry_schlick_ggx(ndv, roughness) * geometry_schlick_ggx(ndl, roughness);
+}
+
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    let x = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let x2 = x * x;
+    return f0 + (vec3<f32>(1.0) - f0) * (x2 * x2 * x);
+}
+
+fn d_ggx_aniso(ndh: f32, tdh: f32, bdh: f32, ax: f32, ay: f32) -> f32 {
+    let a2 = ax * ay;
+    let v = vec3<f32>(ay * tdh, ax * bdh, a2 * ndh);
+    let w2 = a2 / max(dot(v, v), 1e-6);
+    return a2 * w2 * w2 * (1.0 / PI);
+}
+
+fn v_smith_ggx_correlated_aniso(
+    ndv: f32,
+    ndl: f32,
+    tdv: f32,
+    bdv: f32,
+    tdl: f32,
+    bdl: f32,
+    ax: f32,
+    ay: f32,
+) -> f32 {
+    let lambda_v = ndl * length(vec3<f32>(ax * tdv, ay * bdv, ndv));
+    let lambda_l = ndv * length(vec3<f32>(ax * tdl, ay * bdl, ndl));
+    return 0.5 / max(lambda_v + lambda_l, 1e-5);
+}
+
+fn d_charlie(roughness: f32, ndh: f32) -> f32 {
+    let inv_r = 1.0 / max(roughness * roughness, 0.005);
+    let sin2h = max(1.0 - ndh * ndh, 0.005);
+    return (2.0 + inv_r) * pow(sin2h, inv_r * 0.5) / (2.0 * PI);
+}
+
+fn v_ashikhmin(ndv: f32, ndl: f32) -> f32 {
+    return 1.0 / max(4.0 * (ndl + ndv - ndl * ndv), 1e-4);
+}
+
+struct DirectPbr {
+    diff: vec3<f32>,
+    spec: vec3<f32>,
+};
+
+// Upstream EvalPbrDirectExtended (no thin film / Oren-Nayar uniforms here).
+fn pbr_direct_split(
     base: vec3<f32>,
     metallic: f32,
     n: vec3<f32>,
     v: vec3<f32>,
     l: vec3<f32>,
     spec_l: vec3<f32>,
-    spec_roughness: f32,
+    roughness: f32,
     spec_scale: f32,
-) -> vec3<f32> {
-    let ndotl = max(dot(n, l), 0.0);
-    if ndotl <= 0.0001 {
-        return vec3<f32>(0.0);
-    }
-    let ndotv = max(dot(n, v), 0.001);
-    let h = safe_normalize(spec_l + v);
-    let ndoth = max(dot(n, h), 0.0);
-    let vdoth = max(dot(v, h), 0.0);
+    aniso: f32,
+    tangent: vec3<f32>,
+    bitangent: vec3<f32>,
+) -> DirectPbr {
+    let ndl = max(dot(n, l), 0.0);
     let ndl_s = max(dot(n, spec_l), 0.0);
-    let r = spec_roughness;
-    let a2 = r * r * r * r;
-    let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
-    let d = a2 / (PI * denom * denom + 1e-6);
-    let k = (r + 1.0) * (r + 1.0) / 8.0;
-    let g = (ndl_s / (ndl_s * (1.0 - k) + k + 1e-6))
-        * (ndotv / (ndotv * (1.0 - k) + k + 1e-6));
+    let ndv = max(dot(n, v), 0.001);
+    let h = safe_normalize(v + spec_l);
+    let ndh = max(dot(n, h), 0.0);
+    let vdh = max(dot(v, h), 0.0);
     let f0 = mix(vec3<f32>(0.04), base, metallic);
-    let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vdoth, 5.0);
-    let spec = (d * g) * fresnel / (4.0 * ndl_s * ndotv + 1e-4);
-    let diffuse = base * (1.0 - metallic) / PI;
-    return diffuse * ndotl + spec * ndl_s * spec_scale;
+    let fresnel = fresnel_schlick(vdh, f0);
+    var spec_term = vec3<f32>(0.0);
+    if abs(aniso) > 0.001 {
+        let a = max(roughness * roughness, 0.004);
+        let aspect = sqrt(1.0 - clamp(abs(aniso), 0.0, 0.96) * 0.9);
+        let ax = max(0.0025, a / aspect);
+        let ay = max(0.0025, a * aspect);
+        let tdh = dot(tangent, h);
+        let bdh = dot(bitangent, h);
+        let tdv = dot(tangent, v);
+        let bdv = dot(bitangent, v);
+        let tdl = dot(tangent, spec_l);
+        let bdl = dot(bitangent, spec_l);
+        let d = d_ggx_aniso(ndh, tdh, bdh, ax, ay);
+        let vis = v_smith_ggx_correlated_aniso(
+            ndv, max(ndl_s, 0.001), tdv, bdv, tdl, bdl, ax, ay,
+        );
+        spec_term = vec3<f32>(d * vis);
+    } else {
+        let d = distribution_ggx(ndh, roughness);
+        let g = geometry_smith(ndv, max(ndl_s, 0.001), roughness);
+        spec_term = vec3<f32>(d * g / max(4.0 * ndv * max(ndl_s, 0.001), 1e-4));
+    }
+    let matte_fade = mix(1.0 - smoothstep(0.80, 1.0, roughness) * 0.75, 1.0, metallic);
+    let spec = min(spec_term * fresnel * PI * spec_scale, vec3<f32>(32.0)) * matte_fade * ndl_s;
+    let kd = (vec3<f32>(1.0) - clamp(fresnel, vec3<f32>(0.0), vec3<f32>(1.0)))
+        * (1.0 - metallic);
+    let diff = kd * base * ndl;
+    return DirectPbr(diff, spec);
+}
+
+struct TangentFrame {
+    tangent: vec3<f32>,
+    bitangent: vec3<f32>,
+};
+
+// Upstream ComputeAnisoTangentFrame: derivative frame rotated by `rot`.
+fn tangent_frame(world: vec3<f32>, n: vec3<f32>, uv: vec2<f32>, rot: f32) -> TangentFrame {
+    let dp1 = dpdx(world);
+    let dp2 = dpdy(world);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    var raw_t = dp2perp * duv1.x + dp1perp * duv2.x;
+    if dot(raw_t, raw_t) > 1e-8 {
+        raw_t = safe_normalize(raw_t - n * dot(n, raw_t));
+    } else {
+        let up_ref = select(
+            vec3<f32>(0.0, 1.0, 0.0),
+            vec3<f32>(0.0, 0.0, 1.0),
+            abs(n.y) > 0.9,
+        );
+        raw_t = safe_normalize(cross(up_ref, n));
+    }
+    let raw_b = safe_normalize(cross(n, raw_t));
+    let t = raw_t * cos(rot) + raw_b * sin(rot);
+    return TangentFrame(t, cross(n, t));
+}
+
+// Upstream PerturbNormalCotangent.
+fn perturb_normal(
+    n: vec3<f32>,
+    world: vec3<f32>,
+    uv: vec2<f32>,
+    sample: vec4<f32>,
+    strength: f32,
+) -> vec3<f32> {
+    let nn = safe_normalize(n);
+    if strength <= 0.0001 {
+        return nn;
+    }
+    let xy = sample.xy * 2.0 - 1.0;
+    let z = select(
+        sqrt(max(1.0 - dot(xy, xy), 0.0)),
+        sample.z * 2.0 - 1.0,
+        sample.z > 0.05,
+    );
+    let map_n = safe_normalize(vec3<f32>(xy.x * strength, xy.y * strength, max(z, 0.001)));
+    let dp1 = dpdx(world);
+    let dp2 = dpdy(world);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let dp2perp = cross(dp2, nn);
+    let dp1perp = cross(nn, dp1);
+    let t = dp2perp * duv1.x + dp1perp * duv2.x;
+    let b = dp2perp * duv1.y + dp1perp * duv2.y;
+    let inv_max = max(dot(t, t), dot(b, b));
+    if inv_max < 1e-10 {
+        return nn;
+    }
+    let s = 1.0 / sqrt(inv_max);
+    return safe_normalize(t * s * map_n.x + b * s * map_n.y + nn * map_n.z);
 }
 
 // Equirectangular UV for a world direction (+Y up), rotated about Y by `rot`.
@@ -170,38 +323,64 @@ fn env_brdf_approx(f0: vec3<f32>, roughness: f32, ndotv: f32) -> vec3<f32> {
         base = base * t.rgb;
         alpha = alpha * t.a;
     }
+    // Upstream GPU barycentric wireframe overlay; maps.w = 0 disables.
+    var wire_fac = 0.0;
+    if u.maps.w != 0.0 {
+        let d_px = max(fwidth(v.bary), vec3<f32>(1e-6));
+        if u.maps.w > 0.0 {
+            let dist_px = v.bary / d_px;
+            let min_dist = min(dist_px.x, min(dist_px.y, dist_px.z));
+            let half_w = max(u.maps.w, 0.25) * 0.5;
+            wire_fac = 1.0 - smoothstep(max(half_w - 0.75, 0.0), half_w + 0.75, min_dist);
+        } else {
+            let d_uv = max(fwidth(v.bary), vec3<f32>(1e-5));
+            let thresh = clamp(-u.maps.w * 0.08, 0.005, 0.45);
+            let min_b = min(v.bary.x, min(v.bary.y, v.bary.z));
+            let aa = min(d_uv.x, min(d_uv.y, d_uv.z)) * 1.25;
+            wire_fac = 1.0 - smoothstep(max(thresh - aa, 0.0), thresh + aa, min_b);
+        }
+    }
+    if wire_fac > 0.0 {
+        base = mix(base, u.wire_color.rgb, wire_fac * clamp(u.wire_color.a, 0.0, 1.0));
+    }
     var a = clamp(alpha, 0.0, 1.0);
     if a == 0.0 { discard; }
 
+    var map_uv = fract(v.uv * u.brush.w);
     // Unlit must match the original tinted output exactly.
     var rgb = base;
     let unlit = clamp(u.view.y, 0.0, 1.0);
     if unlit < 1.0 {
         let nlen = length(v.normal);
         var n = select(vec3<f32>(0.0, 0.0, 1.0), v.normal / nlen, nlen > 1e-6);
-        let axis = select(vec3<f32>(0.0,1.0,0.0),vec3<f32>(1.0,0.0,0.0),abs(n.y)>0.95);
-        let tx = safe_normalize(cross(axis,n));
-        let ty = cross(n,tx);
-        let tangent = cos(u.brush.y)*tx + sin(u.brush.y)*ty;
         var uv = v.uv;
         if u.maps.z < 0.5 {
-            uv = vec2<f32>(atan2(n.x,n.z)/(2.0*PI)+0.5,acos(clamp(n.y,-1.0,1.0))/PI);
+            uv = vec2<f32>(
+                atan2(n.x, n.z) / (2.0 * PI) + 0.5,
+                acos(clamp(n.y, -1.0, 1.0)) / PI,
+            );
         }
-        let map_uv = fract(uv*u.brush.w);
-        if u.maps.x>0.5 {
-            let normal = textureSampleLevel(normal_tex,color_samp,map_uv,0.0).xyz*2.0-1.0;
-            n=safe_normalize(n*normal.z+(tx*normal.x+ty*normal.y)*u.brush.z);
+        map_uv = fract(uv * u.brush.w);
+        if u.maps.x > 0.5 {
+            let sample = textureSampleLevel(normal_tex, color_samp, map_uv, 0.0);
+            n = perturb_normal(n, v.world, v.uv, sample, u.brush.z);
         }
         let view_dir = safe_normalize(vec3<f32>(0.0, 0.0, max(u.view.x, 1.0)) - v.world);
         let metallic = clamp(u.material.x, 0.0, 1.0);
         var roughness = clamp(u.material.y, 0.04, 1.0);
-        if u.maps.y>0.5 { roughness=clamp(textureSampleLevel(rough_tex,color_samp,map_uv,0.0).r,0.04,1.0); }
-        var occlusion=0.0;
+        if u.maps.y > 0.5 {
+            roughness = clamp(textureSampleLevel(rough_tex, color_samp, map_uv, 0.0).r, 0.04, 1.0);
+        }
+        var occlusion = 0.0;
         let ndotv = max(dot(n, view_dir), 0.001);
         let f0 = mix(vec3<f32>(0.04), base, metallic);
+        let frame = tangent_frame(v.world, n, v.uv, u.brush.y);
         let shadow_idx = i32(u.env.w) - 1;
         let light_count = i32(u.flags.w);
-        var lit_rgb = vec3<f32>(0.0);
+        let sheen_w = clamp(u.coat.w, 0.0, 1.0);
+        let sss_w = clamp(u.skin.w, 0.0, 1.0);
+        var diff_rgb = vec3<f32>(0.0);
+        var spec_rgb = vec3<f32>(0.0);
 
         for (var i = 0; i < 16; i = i + 1) {
             if i >= light_count { break; }
@@ -297,8 +476,9 @@ fn env_brdf_approx(f0: vec3<f32>, roughness: f32, ndotv: f32) -> vec3<f32> {
                 }
             }
             if !(attenuation > 0.0001) { continue; }
-            let ndotl = max(dot(n, l), 0.0);
-            if ndotl <= 0.0001 { continue; }
+            let raw_ndl = dot(n, l);
+            let ndotl = max(raw_ndl, 0.0);
+            if ndotl <= 0.0001 && sss_w <= 0.001 { continue; }
 
             var shadow = 1.0;
             if kind < 0.5 && i == shadow_idx && u.flags.y > 0.5 && u.material.w > 0.0 {
@@ -311,29 +491,63 @@ fn env_brdf_approx(f0: vec3<f32>, roughness: f32, ndotv: f32) -> vec3<f32> {
             }
 
             let light_rad = color * intensity * attenuation * shadow;
-            occlusion=max(occlusion,1.0-shadow);
-            if u.brush.x>0.0 {
-                let h=safe_normalize(view_dir+spec_l);
-                let along=dot(tangent,h);
-                spec_roughness=clamp(spec_roughness*(1.0+u.brush.x*(4.0*along*along-0.5)),0.04,1.0);
-            }
-            if u.coat.x>0.0 {
-                lit_rgb+=u.coat.x*pbr_direct(vec3<f32>(0.0),0.0,n,view_dir,l,spec_l,0.12,1.0)*light_rad;
-            }
-            if u.skin.w>0.0 {
-                let wrap=clamp((dot(n,l)+0.5)/1.5,0.0,1.0);
-                lit_rgb+=base*u.skin.rgb*u.skin.w*wrap*light_rad/PI;
-            }
-            lit_rgb += pbr_direct(
+            occlusion = max(occlusion, 1.0 - shadow);
+            var direct = pbr_direct_split(
                 base, metallic, n, view_dir, l, spec_l, spec_roughness, spec_scale,
-            ) * light_rad;
+                u.brush.x, frame.tangent, frame.bitangent,
+            );
+            if sss_w > 0.001 {
+                let w = sss_w * (1.0 - metallic);
+                let wrap = 0.35;
+                let wrapped = clamp(
+                    (raw_ndl + wrap) / ((1.0 + wrap) * (1.0 + wrap)),
+                    0.0,
+                    1.0,
+                );
+                let shadow_band = clamp(wrapped - ndotl * 0.65, 0.0, 1.0);
+                let back = l + n * 0.35;
+                let h_back = select(l, safe_normalize(back), dot(back, back) > 1e-8);
+                let v_back = pow(clamp(dot(view_dir, -h_back), 0.0, 1.0), 4.0);
+                let sss_scatter = base * u.skin.rgb * (shadow_band * 0.75 + v_back * 0.45);
+                direct.diff = mix(direct.diff, direct.diff * 0.55 + sss_scatter, w);
+            }
+            if sheen_w > 0.001 {
+                let h = safe_normalize(view_dir + spec_l);
+                let ndh = max(dot(n, h), 0.0);
+                let ndl_s = max(dot(n, spec_l), 0.0);
+                let dsh = d_charlie(0.5, ndh);
+                let vsh = v_ashikhmin(ndotv, max(ndl_s, 0.001));
+                direct.spec += base * min(dsh * vsh * PI, 12.0) * ndl_s * sheen_w;
+            }
+            if u.coat.x > 0.001 {
+                let cc = clamp(u.coat.x, 0.0, 1.0);
+                let cc_rough = 0.08;
+                let h = safe_normalize(view_dir + spec_l);
+                let ndh = max(dot(n, h), 0.0);
+                let vdh = max(dot(view_dir, h), 0.0);
+                let ndl_s = max(dot(n, spec_l), 0.0);
+                let coat_f0 = vec3<f32>(0.04);
+                let fc = fresnel_schlick(vdh, coat_f0).r * cc;
+                let dc = distribution_ggx(ndh, cc_rough);
+                let gc = geometry_smith(ndotv, max(ndl_s, 0.001), cc_rough);
+                let cc_spec = min(
+                    (dc * gc * fc) / max(4.0 * ndotv * max(ndl_s, 0.001), 1e-4) * PI,
+                    32.0,
+                );
+                direct.diff *= 1.0 - fc;
+                direct.spec = direct.spec * (1.0 - fc) + vec3<f32>(cc_spec) * ndl_s;
+            }
+            diff_rgb += direct.diff * light_rad;
+            spec_rgb += direct.spec * light_rad;
         }
 
-        if u.flags.z > 0.5 {
+        let sheen_rim = pow(1.0 - clamp(ndotv, 0.0, 1.0), 3.4);
+        let env_valid = u.flags.z > 0.5;
+        let env_int = max(u.env.y, 0.0);
+        let max_mip = max(u.env.z, 0.0);
+        let amb = clamp(u.material.z, 0.0, 1.0);
+        if env_valid {
             let rot = u.env.x;
-            let env_int = max(u.env.y, 0.0);
-            let max_mip = max(u.env.z, 0.0);
-            let amb = clamp(u.material.z, 0.0, 1.0);
             let r_vec = reflect(-view_dir, n);
             let fresnel = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0)
                 * pow(1.0 - ndotv, 5.0);
@@ -351,28 +565,100 @@ fn env_brdf_approx(f0: vec3<f32>, roughness: f32, ndotv: f32) -> vec3<f32> {
                 textureSampleLevel(env_tex, env_samp, env_uv(r_vec, rot), mip).rgb,
                 vec3<f32>(256.0),
             );
-            lit_rgb += (kd * base * diffuse_env * amb
-                + spec_env * env_brdf_approx(f0, roughness, ndotv)) * env_int;
+            var env_diff = kd * base * diffuse_env * amb;
+            var env_spec = spec_env * env_brdf_approx(f0, roughness, ndotv);
+            if sss_w > 0.001 {
+                let opp = min(
+                    textureSampleLevel(env_tex, env_samp, env_uv(-n, rot), max_mip).rgb,
+                    vec3<f32>(64.0),
+                );
+                env_diff += base * u.skin.rgb * opp * sss_w * amb * 0.55;
+            }
+            if sheen_w > 0.001 {
+                env_diff += base * sheen_w * sheen_rim * diffuse_env * amb * 0.8;
+            }
+            if u.coat.x > 0.001 {
+                let cc = clamp(u.coat.x, 0.0, 1.0);
+                let cc_rough = 0.08;
+                let coat_f0 = vec3<f32>(0.04);
+                let cc_fres = fresnel_schlick(ndotv, coat_f0).r * cc;
+                let cc_mip = clamp(
+                    pow(clamp((cc_rough - 0.04) / 0.96, 0.0, 1.0), 0.85) * max_mip,
+                    0.0,
+                    max_mip,
+                );
+                let cc_env = min(
+                    textureSampleLevel(
+                        env_tex,
+                        env_samp,
+                        env_uv(reflect(-view_dir, n), rot),
+                        cc_mip,
+                    ).rgb,
+                    vec3<f32>(256.0),
+                ) * env_brdf_approx(coat_f0, cc_rough, ndotv) * cc;
+                env_diff *= 1.0 - cc_fres;
+                env_spec = env_spec * (1.0 - cc_fres) + cc_env;
+            }
+            diff_rgb += env_diff * env_int;
+            spec_rgb += env_spec * env_int;
         } else {
-            lit_rgb += base * clamp(u.material.z, 0.0, 1.0);
+            diff_rgb += base * amb;
+            if sss_w > 0.001 {
+                diff_rgb += base * u.skin.rgb * sss_w * amb * 0.55;
+            }
+            if sheen_w > 0.001 {
+                diff_rgb += base * sheen_w * sheen_rim * amb * 0.8;
+            }
         }
 
-        lit_rgb+=u.coat.w*base*pow(1.0-clamp(ndotv,0.0,1.0),3.0);
-        if u.coat.y>0.0 {
-            let f=(u.coat.z-1.0)/(u.coat.z+1.0);
-            let transmit=u.coat.y*(1.0-f*f)*(1.0-pow(1.0-clamp(ndotv,0.0,1.0),5.0));
-            if u.flags.z>0.5 {
-                let refraction=refract(-view_dir,n,1.0/u.coat.z);
-                lit_rgb=mix(lit_rgb,base*textureSampleLevel(env_tex,env_samp,env_uv(refraction,u.env.x),roughness*u.env.z).rgb*u.env.y,transmit);
-            } else {a*=1.0-transmit;}
+        var trans = u.coat.y;
+        if u.options.w > 0.5 {
+            trans = textureSampleLevel(glow_tex, color_samp, map_uv, 0.0).a;
         }
-        if u.options.x>0.5 {
-            if occlusion<=0.0 {discard;}
-            return vec4<f32>(0.0,0.0,0.0,a*occlusion);
+        trans = clamp(trans, 0.0, 1.0) * (1.0 - metallic);
+        var lit_rgb = diff_rgb + spec_rgb;
+        if trans > 0.0 {
+            let ior = clamp(select(1.5, u.coat.z, u.coat.z > 1.0), 1.01, 3.0);
+            let f = (ior - 1.0) / (ior + 1.0);
+            let transmit = trans * (1.0 - f * f)
+                * (1.0 - pow(1.0 - clamp(ndotv, 0.0, 1.0), 5.0));
+            if env_valid {
+                let refraction = refract(-view_dir, n, 1.0 / ior);
+                let refr_mip = clamp(
+                    pow(clamp((roughness - 0.04) / 0.96, 0.0, 1.0), 0.85) * max_mip,
+                    0.0,
+                    max_mip,
+                );
+                let behind = min(
+                    textureSampleLevel(
+                        env_tex,
+                        env_samp,
+                        env_uv(refraction, u.env.x),
+                        refr_mip,
+                    ).rgb,
+                    vec3<f32>(256.0),
+                );
+                lit_rgb = diff_rgb * (1.0 - transmit)
+                    + base * behind * env_int * transmit
+                    + spec_rgb;
+            } else {
+                a *= 1.0 - transmit;
+            }
+        }
+        if u.options.x > 0.5 {
+            if occlusion <= 0.0 { discard; }
+            return vec4<f32>(0.0, 0.0, 0.0, a * occlusion);
         }
         rgb = mix(lit_rgb, base, unlit);
     }
-    rgb+=u.emission.rgb*u.emission.a;
+    var em = u.emission.rgb * u.emission.a;
+    if u.options.z > 0.5 {
+        em = textureSampleLevel(glow_tex, color_samp, map_uv, 0.0).rgb * u.emission.a;
+    }
+    if wire_fac > 0.0 {
+        em += u.wire_emission.rgb * u.wire_emission.a * wire_fac;
+    }
+    rgb += em;
     // Premultiplied output; converted to straight RGBA after readback.
     return vec4<f32>(rgb * a, a);
 }
@@ -588,6 +874,7 @@ impl Gpu {
                     },
                     map_slot(2),
                     map_slot(3),
+                    map_slot(4),
                 ],
             });
             let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -653,6 +940,7 @@ impl Gpu {
                 &shadow_layout,
                 &shadow_view,
                 &shadow_sampler,
+                &white_view,
                 &white_view,
                 &white_view,
             );
@@ -882,7 +1170,9 @@ impl Gpu {
                 uv_keys.push(None);
                 continue;
             }
-            if (draw.texture.is_some() || draw.extra.maps.iter().any(Option::is_some))
+            if (draw.texture.is_some()
+                || draw.extra.maps.iter().any(Option::is_some)
+                || draw.extra.glow.is_some())
                 && draw.uv.len() == draw.mesh.len()
                 && !draw.uv.is_empty()
             {
@@ -929,10 +1219,10 @@ impl Gpu {
 
         let mut bindings = HashMap::new();
         for d in draws {
-            if d.extra.maps.iter().all(Option::is_none) {
+            let keys = map_keys(d);
+            if keys == [0; 3] {
                 continue;
             }
-            let keys = map_keys(d);
             if bindings.contains_key(&keys) {
                 continue;
             }
@@ -949,7 +1239,26 @@ impl Gpu {
                 )
                 .ok_or("Material map exceeds GPU limits")?;
             }
-            let view = |k: usize| textures.get(&k).map_or(&*white_view, |e| &e.view);
+            if let Some(image) = &d.extra.glow {
+                texture_key(
+                    textures,
+                    device,
+                    queue,
+                    texture_layout,
+                    sampler,
+                    image,
+                    frame,
+                    max_dim,
+                )
+                .ok_or("Material map exceeds GPU limits")?;
+            }
+            let view = |k: usize| {
+                if k == 0 {
+                    &*white_view
+                } else {
+                    textures.get(&k).map_or(&*white_view, |e| &e.view)
+                }
+            };
             bindings.insert(
                 keys,
                 material_bind(
@@ -959,6 +1268,7 @@ impl Gpu {
                     shadow_sampler,
                     view(keys[0]),
                     view(keys[1]),
+                    view(keys[2]),
                 ),
             );
         }
@@ -1132,7 +1442,7 @@ impl Gpu {
             });
             pass.set_pipeline(pipeline);
             let mut current_add = false;
-            let mut current_maps = [0; 2];
+            let mut current_maps = [0; 3];
             pass.set_bind_group(2, &*shadow_bind, &[]);
             let env_bind = env
                 .as_ref()
@@ -1167,15 +1477,25 @@ impl Gpu {
             }
         }
         if lighting.post.active() {
-            post.get_or_insert_with(|| super::post::Post::new(device))
-                .run(
-                    device,
-                    queue,
-                    &mut encoder,
-                    &target.texture,
-                    &target.depth,
-                    &lighting.post,
-                )?;
+            let post = post.get_or_insert_with(|| super::post::Post::new(device));
+            let mut settings = lighting.post.clone();
+            post.hull(
+                device,
+                queue,
+                &mut encoder,
+                &target.texture,
+                &target.depth,
+                draws,
+                &mut settings,
+            )?;
+            post.run(
+                device,
+                queue,
+                &mut encoder,
+                &target.texture,
+                &target.depth,
+                &settings,
+            )?;
         }
         encoder.copy_texture_to_buffer(
             target.texture.as_image_copy(),
@@ -1223,11 +1543,16 @@ impl Gpu {
     }
 }
 
-fn map_keys(d: &super::Draw) -> [usize; 2] {
-    d.extra
-        .maps
-        .each_ref()
-        .map(|m| m.as_ref().map_or(0, |m| Arc::as_ptr(m) as usize))
+fn map_keys(d: &super::Draw) -> [usize; 3] {
+    [
+        d.extra.maps[0]
+            .as_ref()
+            .map_or(0, |m| Arc::as_ptr(m) as usize),
+        d.extra.maps[1]
+            .as_ref()
+            .map_or(0, |m| Arc::as_ptr(m) as usize),
+        d.extra.glow.as_ref().map_or(0, |m| Arc::as_ptr(m) as usize),
+    ]
 }
 fn material_bind(
     device: &wgpu::Device,
@@ -1236,6 +1561,7 @@ fn material_bind(
     sampler: &wgpu::Sampler,
     normal: &wgpu::TextureView,
     rough: &wgpu::TextureView,
+    glow: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("mesh3d material"),
@@ -1256,6 +1582,10 @@ fn material_bind(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::TextureView(rough),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(glow),
             },
         ],
     })
@@ -1698,9 +2028,19 @@ fn pack_uniform(
     u[332..336].copy_from_slice(&e.brush);
     u[336] = e.catcher as u8 as f32;
     u[337] = e.cull as u8 as f32;
+    let has_glow = e.glow.is_some();
+    u[338] = (e.glow_flags[0] && has_glow) as u8 as f32;
+    u[339] = (e.glow_flags[1] && has_glow) as u8 as f32;
     u[340] = e.maps[0].is_some() as u8 as f32;
     u[341] = e.maps[1].is_some() as u8 as f32;
     u[342] = (!draw.uv.is_empty() && draw.uv.len() == draw.mesh.len()) as u8 as f32;
+    u[343] = if e.wire_width.is_finite() {
+        e.wire_width
+    } else {
+        0.0
+    };
+    u[344..348].copy_from_slice(&e.wire_color);
+    u[348..352].copy_from_slice(&e.wire_emission);
     u[0..16].copy_from_slice(&model_matrix(draw));
     let i0 = inv(sx);
     let i1 = inv(sy);
@@ -1713,7 +2053,7 @@ fn pack_uniform(
     u[36..52].copy_from_slice(&light_vp);
     u[52..56].copy_from_slice(&draw.material);
     let (light_count, shadow_index) = if lighting.lights.is_empty() {
-        // Old single-light default: direction (-0.4, 0.6, 0.7) towards the scene at intensity PI.
+        // Old single-light default: direction (-0.4, 0.6, 0.7) towards the scene at unit intensity.
         let [dx, dy, dz] = normalize(DEFAULT_LIGHT_DIR);
         let rows = [
             [0., 0., 0., 0.],
@@ -2020,6 +2360,11 @@ mod tests {
 
     fn center(pixels: &[u8]) -> [u8; 4] {
         let i = (32 * 64 + 32) * 4;
+        pixels[i..i + 4].try_into().unwrap()
+    }
+
+    fn pixel(pixels: &[u8], x: usize, y: usize) -> [u8; 4] {
+        let i = (y * 64 + x) * 4;
         pixels[i..i + 4].try_into().unwrap()
     }
 
@@ -2392,5 +2737,220 @@ mod tests {
         };
         let c = center(&gpu.render(64, 64, &[rough], &l).unwrap());
         assert!(c[0] > 10 && c[1] > 5, "{c:?}");
+    }
+
+    #[test]
+    fn uniform_packs_glow_flags_wire_and_falls_back_without_glow() {
+        let mut d = draw([0., 0.5, 0.35, 0.], 0.);
+        d.extra.glow_flags = [true, true];
+        d.extra.wire_width = 2.5;
+        d.extra.wire_color = [0.1, 0.2, 0.3, 0.4];
+        d.extra.wire_emission = [0.5, 0.6, 0.7, 0.8];
+        let u = pack_uniform(
+            &d,
+            640.,
+            480.,
+            [0.; 16],
+            false,
+            false,
+            &lighting(vec![]),
+            false,
+            0.,
+        );
+        // Flags only activate when a glow texture is actually bound.
+        assert_eq!(&u[338..340], &[0., 0.]);
+        assert_eq!(u[343], 2.5);
+        assert_eq!(&u[344..348], &[0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(&u[348..352], &[0.5, 0.6, 0.7, 0.8]);
+
+        d.extra.glow = Some(Arc::new(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([255, 0, 0, 128]),
+        )));
+        d.extra.glow_flags = [true, false];
+        let u = pack_uniform(
+            &d,
+            640.,
+            480.,
+            [0.; 16],
+            false,
+            false,
+            &lighting(vec![]),
+            false,
+            0.,
+        );
+        assert_eq!(&u[338..340], &[1., 0.]);
+        d.extra.glow_flags = [false, true];
+        let u = pack_uniform(
+            &d,
+            640.,
+            480.,
+            [0.; 16],
+            false,
+            false,
+            &lighting(vec![]),
+            false,
+            0.,
+        );
+        assert_eq!(&u[338..340], &[0., 1.]);
+        d.extra.wire_width = f32::NAN;
+        let u = pack_uniform(
+            &d,
+            640.,
+            480.,
+            [0.; 16],
+            false,
+            false,
+            &lighting(vec![]),
+            false,
+            0.,
+        );
+        assert_eq!(u[343], 0.);
+    }
+
+    #[test]
+    fn spatial_emission_uses_glow_rgb_scaled_by_intensity() {
+        let Some(mut gpu) = gpu() else { return };
+        let mut d = quad_draw([0., 0., 0.], [0., 0.5, 0.35, 0.], 1., [0., 0., 0., 1.]);
+        d.extra.emission = [1., 0., 0., 1.];
+        let red = center(&gpu.render(64, 64, &[d.clone()], &lighting(vec![])).unwrap());
+        assert_eq!(red, [255, 0, 0, 255]);
+
+        let glow = Arc::new(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([64, 128, 0, 0]),
+        ));
+        d.extra.glow = Some(glow.clone());
+        d.extra.glow_flags = [true, false];
+        d.extra.emission = [0., 0., 0., 2.0];
+        let green = center(&gpu.render(64, 64, &[d.clone()], &lighting(vec![])).unwrap());
+        assert!((120..=136).contains(&green[0]), "{green:?}");
+        assert_eq!(green[1], 255);
+        assert_eq!(green[2], 0);
+
+        // Flag false falls back to the uniform emission even with a glow bound.
+        d.extra.glow_flags = [false, false];
+        d.extra.emission = [1., 0., 0., 1.];
+        let fallback = center(&gpu.render(64, 64, &[d.clone()], &lighting(vec![])).unwrap());
+        assert_eq!(fallback, [255, 0, 0, 255]);
+
+        // Flag true without a texture also falls back to the uniform.
+        d.extra.glow = None;
+        d.extra.glow_flags = [true, false];
+        let missing = center(&gpu.render(64, 64, &[d], &lighting(vec![])).unwrap());
+        assert_eq!(missing, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn spatial_transmission_uses_glow_alpha_absolute() {
+        let Some(mut gpu) = gpu() else { return };
+        let env = Arc::new(image::Rgb32FImage::from_fn(16, 8, |x, _| {
+            if x == 7 || x == 8 {
+                image::Rgb([1.0, 1.0, 1.0])
+            } else {
+                image::Rgb([0.0, 0.0, 0.0])
+            }
+        }));
+        let l = super::super::Lighting {
+            lights: vec![directional([0., 0., -1.], [1., 1., 1.], 0.)],
+            environment: Some(env),
+            rotation: 0.,
+            intensity: 1.,
+            ..Default::default()
+        };
+        let mut d = quad_draw([0., 0., 0.], [0., 0.04, 0., 0.], 0., [1.; 4]);
+        let clear = center(&gpu.render(64, 64, &[d.clone()], &l).unwrap());
+        assert!(clear[0] < 10, "{clear:?}");
+
+        let glow = Arc::new(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([0, 0, 0, 255]),
+        ));
+        d.extra.glow = Some(glow);
+        d.extra.glow_flags = [false, true];
+        let trans = center(&gpu.render(64, 64, &[d.clone()], &l).unwrap());
+        assert!(trans[0] > 100, "{trans:?}");
+
+        // Uniform transmission with flag false matches the absolute alpha path.
+        d.extra.glow_flags = [false, false];
+        d.extra.coat[1] = 1.0;
+        let uniform = center(&gpu.render(64, 64, &[d.clone()], &l).unwrap());
+        assert_eq!(uniform, trans);
+
+        // Spatial alpha 0 overrides a uniform transmission of 1.
+        d.extra.glow = Some(Arc::new(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([0, 0, 0, 0]),
+        )));
+        d.extra.glow_flags = [false, true];
+        let off = center(&gpu.render(64, 64, &[d], &l).unwrap());
+        assert!(off[0] < 10, "{off:?}");
+    }
+
+    #[test]
+    fn wireframe_overlay_uses_barycentric_edges_and_emission() {
+        let Some(mut gpu) = gpu() else { return };
+        let mut d = quad_draw([0., 0., 0.], [0., 0.5, 0.35, 0.], 1., [0., 0., 0., 1.]);
+        // Disabled by default. The 16px quad spans pixels 24..40; (32,27) is
+        // well inside a triangle, (24,32) sits on the left edge.
+        let plain = gpu.render(64, 64, &[d.clone()], &lighting(vec![])).unwrap();
+        assert_eq!(pixel(&plain, 24, 32), [0, 0, 0, 255]);
+        assert_eq!(pixel(&plain, 32, 27), [0, 0, 0, 255]);
+
+        d.extra.wire_width = 2.0;
+        d.extra.wire_color = [0., 1., 0., 1.];
+        let wire = gpu.render(64, 64, &[d.clone()], &lighting(vec![])).unwrap();
+        assert_eq!(pixel(&wire, 32, 27), [0, 0, 0, 255]);
+        assert!(pixel(&wire, 24, 32)[1] > 100, "{:?}", pixel(&wire, 24, 32));
+
+        // Negative width selects the non-pixel barycentric threshold mode.
+        d.extra.wire_width = -1.0;
+        let uv_wire = gpu.render(64, 64, &[d.clone()], &lighting(vec![])).unwrap();
+        assert_eq!(pixel(&uv_wire, 32, 27), [0, 0, 0, 255]);
+        assert!(
+            pixel(&uv_wire, 24, 32)[1] > 100,
+            "{:?}",
+            pixel(&uv_wire, 24, 32)
+        );
+
+        // Wire emission is additive and scaled by its strength.
+        d.extra.wire_width = 2.0;
+        d.extra.wire_color = [0., 0., 0., 0.];
+        d.extra.wire_emission = [0., 0., 1., 0.5];
+        let em = gpu.render(64, 64, &[d], &lighting(vec![])).unwrap();
+        assert_eq!(pixel(&em, 32, 27), [0, 0, 0, 255]);
+        assert!(pixel(&em, 24, 32)[2] > 100, "{:?}", pixel(&em, 24, 32));
+    }
+
+    #[test]
+    fn material_sss_and_clearcoat_follow_upstream_shading() {
+        let Some(mut gpu) = gpu() else { return };
+        let l = lighting(vec![directional([0., 0., -1.], [1., 1., 1.], 1.)]);
+        let base = quad_draw([0., 0., 0.], [0., 0.5, 0., 0.], 0., [0.5, 0.5, 0.5, 1.]);
+        let plain = center(&gpu.render(64, 64, &[base.clone()], &l).unwrap());
+        assert!(plain[0] > 100 && plain[0] < 200, "{plain:?}");
+
+        let mut sss = base.clone();
+        sss.extra.skin = [1., 0.25, 0.12, 0.75];
+        let sss_px = center(&gpu.render(64, 64, &[sss.clone()], &l).unwrap());
+        let back = lighting(vec![directional([0., 0., 1.], [1.; 3], 1.)]);
+        let scatter = center(&gpu.render(64, 64, &[sss], &back).unwrap());
+        assert!(scatter[0] > scatter[1].saturating_add(5), "{scatter:?}");
+        assert!(
+            sss_px[0] > sss_px[1] && sss_px[1] > sss_px[2] && sss_px[0] < plain[0],
+            "{sss_px:?} vs {plain:?}"
+        );
+
+        let mut coat = base;
+        coat.extra.coat[0] = 1.0;
+        let coat_px = center(&gpu.render(64, 64, &[coat], &l).unwrap());
+        assert!(
+            coat_px[0] > plain[0].saturating_add(10),
+            "{coat_px:?} vs {plain:?}"
+        );
     }
 }

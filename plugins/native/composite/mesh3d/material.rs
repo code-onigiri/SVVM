@@ -13,16 +13,25 @@ pub(super) struct Extra {
     pub no_shadow: bool,
     pub additive: bool,
     pub maps: [Option<Arc<image::RgbaImage>>; 2],
+    pub glow: Option<Arc<image::RgbaImage>>,
+    pub glow_flags: [bool; 2],   // spatial emission, spatial transmission
+    pub wire_color: [f32; 4],    // linear rgb, alpha
+    pub wire_emission: [f32; 4], // linear rgb, strength
+    pub wire_width: f32,         // >0 pixels, <0 non-pixel size, 0 disabled
+}
+
+fn srgb_to_linear(x: f32) -> f32 {
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 fn linear(v: &Value) -> [f32; 4] {
     let mut c = tint(v);
     for x in &mut c[..3] {
-        *x = if *x <= 0.04045 {
-            *x / 12.92
-        } else {
-            ((*x + 0.055) / 1.055).powf(2.4)
-        }
+        *x = srgb_to_linear(*x);
     }
     c
 }
@@ -51,14 +60,14 @@ fn preset(p: &Value, local: u64, duration: u64) -> u32 {
     primitive::value(p, "Preset", 0., local, duration).round() as u32
 }
 
-pub(super) fn apply(
-    renderer: &mut Renderer,
-    draws: &mut [Draw],
-    entry: &crate::document::YmmpOpaqueEffect,
-    local: u64,
-    duration: u64,
-) -> Result<(), String> {
-    let p = &entry.value;
+struct Evaluated {
+    metal: f32,
+    rough: f32,
+    color: [f32; 4],
+    extra: Extra,
+}
+
+fn evaluate(p: &Value, local: u64, duration: u64) -> Evaluated {
     let get = |key, base| primitive::value(p, key, base, local, duration);
     let weight = |key| get(key, 0.).clamp(0., 1.);
     let mut color = linear(&p["TintColor"]);
@@ -71,7 +80,13 @@ pub(super) fn apply(
             weight("Sheen"),
         ],
         skin: if p["SubsurfaceColor"].is_null() {
-            [1., 0.223, 0.102, 0.]
+            // Upstream default Color.FromRgb(255, 130, 90).
+            [
+                1.,
+                srgb_to_linear(130. / 255.),
+                srgb_to_linear(90. / 255.),
+                0.,
+            ]
         } else {
             linear(&p["SubsurfaceColor"])
         },
@@ -84,7 +99,8 @@ pub(super) fn apply(
         catcher: p["ShadowCatcher"] == true,
         ..Default::default()
     };
-    extra.emission[3] = get("EmissiveIntensity", 0.).clamp(0., 20.);
+    // Upstream uses MathF.Max(0, ...) with no upper clamp (the animation max is 20).
+    extra.emission[3] = get("EmissiveIntensity", 0.).max(0.);
     extra.skin[3] = weight("Subsurface");
     let id = preset(p, local, duration);
     if (1..=12).contains(&id) && id != 9 {
@@ -137,6 +153,28 @@ pub(super) fn apply(
         ),
     };
     extra.coat[0] = coat;
+    Evaluated {
+        metal,
+        rough,
+        color,
+        extra,
+    }
+}
+
+pub(super) fn apply(
+    renderer: &mut Renderer,
+    draws: &mut [Draw],
+    entry: &crate::document::YmmpOpaqueEffect,
+    local: u64,
+    duration: u64,
+) -> Result<(), String> {
+    let p = &entry.value;
+    let Evaluated {
+        metal,
+        rough,
+        color,
+        mut extra,
+    } = evaluate(p, local, duration);
     for (i, key) in ["NormalMapPath", "RoughnessMapPath"]
         .into_iter()
         .enumerate()
@@ -173,4 +211,115 @@ pub(super) fn apply(
         };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn close(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-5, "{a} != {b}");
+    }
+
+    #[test]
+    fn presets_match_upstream_values() {
+        let e = evaluate(&json!({"Preset": "Glass"}), 0, 1);
+        close(e.metal, 0.);
+        close(e.rough, 0.05);
+        close(e.extra.coat[0], 0.);
+        close(e.extra.coat[1], 1.);
+        close(e.extra.coat[2], 1.45);
+        assert_eq!(e.color, [1.; 4]);
+
+        let e = evaluate(&json!({"Preset": 7, "EmissiveIntensity": 1.0}), 0, 1);
+        close(e.metal, 0.);
+        close(e.rough, 0.5);
+        close(e.extra.coat[0], 0.);
+        close(e.extra.coat[1], 0.);
+        close(e.extra.emission[3], 2.5);
+        assert_eq!(e.color, [1.; 4]);
+
+        let e = evaluate(
+            &json!({"Preset": "SubsurfaceSkin", "Subsurface": 0.1}),
+            0,
+            1,
+        );
+        close(e.metal, 0.);
+        close(e.rough, 0.42);
+        close(e.extra.coat[0], 0.12);
+        assert_eq!(e.extra.skin, [1., 0.25, 0.12, 0.75]);
+        assert_eq!(e.color, [1.; 4]);
+
+        let e = evaluate(
+            &json!({"Preset": "ShadowCatcher", "TintColor": "#FF8040"}),
+            0,
+            1,
+        );
+        assert!(e.extra.catcher);
+        close(e.metal, 0.);
+        close(e.rough, 0.9);
+        // ShadowCatcher preserves the user tint instead of forcing white.
+        close(e.color[0], srgb_to_linear(1.0));
+        close(e.color[1], srgb_to_linear(128. / 255.));
+        close(e.color[2], srgb_to_linear(64. / 255.));
+        close(e.color[3], 1.0);
+
+        let e = evaluate(
+            &json!({"Preset": "Velvet", "Sheen": 0.2, "Clearcoat": 0.4}),
+            0,
+            1,
+        );
+        close(e.extra.coat[0], 0.);
+        close(e.extra.coat[3], 0.85);
+        close(e.metal, 0.);
+        close(e.rough, 0.78);
+    }
+
+    #[test]
+    fn custom_params_match_upstream_clamps_and_defaults() {
+        let p = json!({
+            "Preset": "Custom",
+            "Metallic": 2.0,
+            "Roughness": 0.0,
+            "Clearcoat": 1.5,
+            "Transmission": 0.25,
+            "Ior": 9.0,
+            "Sheen": -1.0,
+            "Subsurface": 0.6,
+            "EmissiveColor": "#FF0000",
+            "EmissiveIntensity": 50.0,
+            "Anisotropic": 0.7,
+            "AnisotropicRotation": 90.0,
+            "NormalStrength": 9.0,
+            "UvScale": 0.001,
+        });
+        let e = evaluate(&p, 0, 1);
+        close(e.metal, 1.);
+        close(e.rough, 0.04);
+        close(e.extra.coat[0], 1.);
+        close(e.extra.coat[1], 0.25);
+        close(e.extra.coat[2], 2.5);
+        close(e.extra.coat[3], 0.);
+        close(e.extra.skin[3], 0.6);
+        close(e.extra.emission[0], 1.);
+        close(e.extra.emission[1], 0.);
+        close(e.extra.emission[3], 50.0); // no 20x upper clamp upstream
+        close(e.extra.brush[0], 0.7);
+        close(e.extra.brush[1], std::f32::consts::FRAC_PI_2);
+        close(e.extra.brush[2], 5.0);
+        close(e.extra.brush[3], 0.05);
+    }
+
+    #[test]
+    fn default_subsurface_color_is_exact_upstream_default() {
+        let e = evaluate(&json!({"Preset": "Custom"}), 0, 1);
+        close(e.extra.skin[0], 1.0);
+        close(e.extra.skin[1], 0.22322795);
+        close(e.extra.skin[2], 0.10224173);
+        close(e.extra.skin[3], 0.0);
+        assert!(e.extra.glow.is_none());
+        assert_eq!(e.extra.glow_flags, [false; 2]);
+        close(e.extra.wire_width, 0.0);
+    }
 }

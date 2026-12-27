@@ -11,7 +11,7 @@ use std::{
 };
 #[path = "mesh3d.rs"]
 mod mesh3d;
-pub(crate) use mesh3d::sample_f32 as mesh_parameter;
+pub(crate) use mesh3d::{mesh_part_names, sample_f32 as mesh_parameter};
 
 pub(crate) fn is_mesh(clip: &Clip) -> bool {
     mesh3d::matches(clip)

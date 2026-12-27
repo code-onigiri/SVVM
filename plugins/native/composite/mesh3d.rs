@@ -18,6 +18,8 @@ mod parts;
 mod post;
 #[path = "mesh3d/projection.rs"]
 mod projection;
+#[path = "mesh3d/reactive.rs"]
+mod reactive;
 #[path = "mesh3d/shading.rs"]
 mod shading;
 use material::Extra;
@@ -68,6 +70,7 @@ struct Renderer {
     gpu: Option<gpu::Gpu>,
     cache: VecDeque<Entry>,
     audio: speech::Audio,
+    mix: reactive::Window,
     environment: lighting::Environment,
     videos: video::Streams,
     images: VecDeque<(String, SystemTime, Arc<image::RgbaImage>)>,
@@ -158,9 +161,34 @@ fn same_asset(a: &Value, b: &Value) -> bool {
     let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
         return a == b;
     };
-    let geometry = |key: &str| !matches!(key, "LocalRotX" | "LocalRotY" | "LocalRotZ");
+    let geometry = |key: &str| {
+        !matches!(
+            key,
+            "LocalRotX" | "LocalRotY" | "LocalRotZ" | "PartVisibilityData"
+        )
+    };
     a.iter().all(|(k, v)| !geometry(k) || b.get(k) == Some(v))
         && b.keys().all(|k| !geometry(k) || a.contains_key(k))
+}
+
+// The UI never decodes models or waits for a GPU frame to finish.
+pub(crate) fn mesh_part_names(clip: &Clip) -> Vec<String> {
+    let Some((shape, _)) = parameters(clip) else {
+        return Vec::new();
+    };
+    let Ok(state) = STATE.try_lock() else {
+        return Vec::new();
+    };
+    state
+        .as_ref()
+        .and_then(|renderer| {
+            renderer.cache.iter().find(|entry| {
+                entry.file.as_ref().map(|(name, _, _)| name.as_str()) == clip.source.as_deref()
+                    && same_asset(&entry.shape, shape)
+            })
+        })
+        .map(|entry| entry.asset.names.clone())
+        .unwrap_or_default()
 }
 
 impl Renderer {
@@ -415,7 +443,24 @@ impl Renderer {
 
 // Resolve layer references against the unmodified pose. A references B and B
 // references A therefore never cause a recursive render.
-fn target_layers(value: &Value, layers: &mut std::collections::BTreeSet<u64>) {
+#[derive(Default)]
+struct Scene {
+    objects: Vec<(u64, Vec<Draw>)>,
+    layers: std::collections::BTreeMap<u64, Arc<image::RgbaImage>>,
+    audio: Option<reactive::Metrics>,
+    camera: Option<camera::CameraView>,
+    follow: std::cell::Cell<Option<camera::CameraView>>,
+    self_layer: Option<u64>,
+}
+
+#[derive(Default)]
+struct Needs {
+    objects: std::collections::BTreeSet<u64>,
+    layers: std::collections::BTreeSet<u64>,
+    audio: bool,
+}
+
+fn target_layers(value: &Value, needed: &mut Needs) -> Result<(), String> {
     if let Some(list) = value
         .get("Modifiers")
         .or_else(|| value.get("Items"))
@@ -423,11 +468,20 @@ fn target_layers(value: &Value, layers: &mut std::collections::BTreeSet<u64>) {
         .or_else(|| value.as_array())
     {
         for m in list {
+            if m["Enabled"] == false || m["IsEnabled"] == false {
+                continue;
+            }
             if m["TargetSource"] == 0 || m["TargetSource"] == "SceneLayer" {
-                layers.insert(m["TargetLayer"].as_u64().unwrap_or(0));
+                needed
+                    .objects
+                    .insert(m["TargetLayer"].as_u64().unwrap_or(0));
+            }
+            if let Some(graph) = m.get("GeometryNodesJson") {
+                nodes::dependencies(graph, needed)?;
             }
         }
     }
+    Ok(())
 }
 
 fn render(
@@ -448,56 +502,103 @@ fn render(
     let mut texture_bytes = 0;
     let mut lighting = lighting::sample(project, frame, &mut renderer.environment)?;
     let fps = project.frame_rate_num as f32 / project.frame_rate_den as f32;
-    let mut needed = std::collections::BTreeSet::new();
+    let mut needed = Needs::default();
+    let mut scene = Scene::default();
+    scene.camera = project
+        .tracks
+        .iter()
+        .filter(|t| t.visible)
+        .flat_map(|t| &t.clips)
+        .filter(|c| {
+            !c.hidden && c.start_frame <= frame && frame - c.start_frame < c.duration_frames
+        })
+        .find_map(|c| {
+            effects(c)
+                .find(|(k, _)| *k == "D3DCameraPathVideoEffect")
+                .map(|(_, e)| {
+                    camera::camera_view(
+                        &e.value,
+                        viewport[1],
+                        frame - c.start_frame,
+                        c.duration_frames,
+                    )
+                })
+        });
     for clip in clips {
         if let Some((shape, _)) = parameters(clip) {
+            shading::layers(shape, &mut needed.layers)?;
             let stack = &shape["ModifierStackData"];
             if let Some(raw) = stack.as_str() {
-                if raw.contains("TargetLayer")
+                if (raw.contains("TargetLayer") || raw.contains("GeometryNodesJson"))
                     && let Ok(data) =
                         serde_json::from_str(raw.strip_prefix("IMOD1:").unwrap_or(raw))
                 {
-                    target_layers(&data, &mut needed)
+                    target_layers(&data, &mut needed)?
                 }
             } else {
-                target_layers(stack, &mut needed)
+                target_layers(stack, &mut needed)?
             }
         }
-        for (_, entry) in effects(clip) {
-            target_layers(&entry.value, &mut needed)
+        for (kind, entry) in effects(clip) {
+            if kind == "D3DMaterialVideoEffect" {
+                shading::layers(&entry.value, &mut needed.layers)?;
+            }
+            target_layers(&entry.value, &mut needed)?
         }
     }
-    let mut targets = Vec::new();
-    let mut target_vertices = 0;
-    if !needed.is_empty() {
-        for track in project
-            .tracks
-            .iter()
-            .filter(|t| needed.contains(&t.id.saturating_sub(1)))
-        {
-            if let Some(c) = track.clips.iter().find(|c| {
+    if needed.audio {
+        scene.audio = renderer.mix.sample(project, frame)?
+    }
+    let mut object_ids = std::collections::HashMap::new();
+    if !needed.objects.is_empty() || !needed.layers.is_empty() {
+        for track in project.tracks.iter().filter(|t| t.visible) {
+            let layer = track.id.saturating_sub(1);
+            if !needed.objects.contains(&layer) && !needed.layers.contains(&layer) {
+                continue;
+            }
+            let Some(c) = track.clips.iter().find(|c| {
                 !c.hidden
                     && frame >= c.start_frame
                     && frame - c.start_frame < c.duration_frames
-                    && parameters(c).is_some()
-            }) {
-                let pose = renderer.draw(
+                    && !matches!(c.kind, ClipKind::Audio)
+                    && c.layer_item.is_none()
+            }) else {
+                continue;
+            };
+            let pose = if parameters(c).is_some() {
+                renderer.draw(
                     project,
                     c,
                     frame,
                     viewport,
                     fade(c, frame, project),
                     lighting.defaults,
-                )?;
-                target_vertices += pose.iter().map(|d| d.mesh.len()).sum::<usize>();
-                if target_vertices > 4_000_000 {
-                    return Err("Modifier target geometry exceeds scene limit".into());
+                )?
+            } else if c.ymmp_opaque.as_ref().is_none_or(|m| m.shape.is_none()) {
+                vec![renderer.plane(project, c, frame, [w, h], fade(c, frame, project))?]
+            } else {
+                continue;
+            };
+            if needed.layers.contains(&layer)
+                && let Some(tex) = pose.iter().find_map(|d| d.texture.as_ref())
+            {
+                if textures.insert(Arc::as_ptr(tex)) {
+                    texture_bytes += tex.len();
                 }
-                targets.push((track.id.saturating_sub(1), pose));
+                scene.layers.insert(layer, tex.clone());
+            }
+            if needed.objects.contains(&layer) {
+                vertices += pose.iter().map(|d| d.mesh.len()).sum::<usize>();
+                object_ids.insert(c.id, layer);
+                scene.objects.push((layer, pose));
+            }
+            if vertices > 4_000_000 || texture_bytes > 256 << 20 {
+                return Err("Modifier targets exceed scene limit".into());
             }
         }
     }
     for clip in clips {
+        scene.self_layer = object_ids.get(&clip.id).copied();
         let opacity = fade(clip, frame, project);
         let start = draws.len();
         let local = frame - clip.start_frame;
@@ -527,9 +628,17 @@ fn render(
         if let Some(shape) = clip.ymmp_opaque.as_ref().and_then(|m| m.shape.as_ref()) {
             let p = &shape.shape_parameter;
             if !p["ModifierStackData"].is_null() && p["ModifierStackData"] != "" {
-                deform::apply_with(&mut item, p, local, duration, &targets, &shape.sources)?;
+                deform::apply_with(&mut item, p, local, duration, &scene, &shape.sources)?;
             }
-            shading::apply(&mut item, p, local, duration, &shape.sources, fps)?;
+            shading::apply(
+                &mut item,
+                p,
+                local,
+                duration,
+                &shape.sources,
+                fps,
+                &scene.layers,
+            )?;
         }
         for (kind, entry) in effects(clip) {
             let e = &entry.value;
@@ -538,14 +647,22 @@ fn render(
                     projection::apply(&mut item, kind, e, local, duration)
                 }
                 "D3DModifierVideoEffect" | "D3DMeshDeformVideoEffect" => {
-                    deform::apply_with(&mut item, e, local, duration, &targets, &entry.sources)
+                    deform::apply_with(&mut item, e, local, duration, &scene, &entry.sources)
                 }
                 "D3DRandomPlacementVideoEffect" | "ParticleD3DVideoEffect" => {
                     instances::apply(&mut item, kind, e, local, duration, fps)
                 }
                 "D3DMaterialVideoEffect" => {
                     material::apply(renderer, &mut item, entry, local, duration).and_then(|_| {
-                        shading::apply(&mut item, e, local, duration, &entry.sources, fps)
+                        shading::apply(
+                            &mut item,
+                            e,
+                            local,
+                            duration,
+                            &entry.sources,
+                            fps,
+                            &scene.layers,
+                        )
                     })
                 }
                 "D3DCenterPointVideoEffect" => {
@@ -558,10 +675,12 @@ fn render(
         }
         draws.append(&mut item);
         vertices += draws[start..].iter().map(|d| d.mesh.len()).sum::<usize>();
-        for tex in draws[start..]
-            .iter()
-            .flat_map(|d| d.texture.iter().chain(d.extra.maps.iter().flatten()))
-        {
+        for tex in draws[start..].iter().flat_map(|d| {
+            d.texture
+                .iter()
+                .chain(d.extra.maps.iter().flatten())
+                .chain(&d.extra.glow)
+        }) {
             if textures.insert(Arc::as_ptr(tex)) {
                 texture_bytes += tex.len();
             }
@@ -570,29 +689,14 @@ fn render(
             return Err("3D scene exceeds the draw budget".into());
         }
     }
-    if let Some((clip, entry)) = project
-        .tracks
-        .iter()
-        .filter(|t| t.visible)
-        .flat_map(|t| &t.clips)
-        .filter(|c| {
-            !c.hidden && c.start_frame <= frame && frame - c.start_frame < c.duration_frames
-        })
-        .find_map(|c| {
-            effects(c)
-                .find(|(k, _)| *k == "D3DCameraPathVideoEffect")
-                .map(|(_, e)| (c, e))
-        })
-    {
-        camera::scene(
-            &mut draws,
-            &mut lighting,
-            &entry.value,
-            frame - clip.start_frame,
-            clip.duration_frames,
-            fps,
-        )?;
+    if let Some(view) = scene.follow.get().or(scene.camera) {
+        camera::apply_scene(&mut draws, &mut lighting, &view)?;
     }
+    lighting.post.light = lighting
+        .lights
+        .iter()
+        .find(|l| l[0][3] == 0. && l[2][3] > 0.)
+        .map(|l| [-l[1][0], -l[1][1], -l[1][2]]);
     draws.sort_by(|a, b| a.params[0][2].total_cmp(&b.params[0][2]));
     if renderer.gpu.is_none() {
         let gpu = gpu::Gpu::new()?;

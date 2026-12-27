@@ -8,7 +8,7 @@
 
 use super::*;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 const MAX_NODES: usize = 512;
 const MAX_LINKS: usize = 2048;
@@ -302,7 +302,7 @@ fn parse_graph(value: &Value) -> Result<Option<Graph>, String> {
         let kind = type_id(kind_raw).ok_or_else(|| {
             format!("material graph: unsupported node type {kind_raw} at node {id}")
         })?;
-        if !matches!(kind, 0..=5 | 10..=16 | 20..=26 | 30..=34 | 40..=42 | 50..=58) {
+        if !matches!(kind, 0..=5 | 10..=17 | 20..=27 | 30..=34 | 40..=42 | 50..=58) {
             return Err(format!(
                 "material graph: unsupported node type {} ({kind}) at node {id}",
                 type_name(kind)
@@ -501,6 +501,13 @@ fn out_kind(kind: u8, sock: &str) -> Kind {
                 Kind::Color
             }
         }
+        27 => {
+            if sock == "Alpha" {
+                Kind::Float
+            } else {
+                Kind::Color
+            }
+        }
         21..=26 => {
             if sock == "Color" {
                 Kind::Color
@@ -563,6 +570,69 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
         lerp(a[2], b[2], t),
     ]
 }
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.max(0.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+fn linear3(c: [f32; 3]) -> [f32; 3] {
+    [
+        srgb_to_linear(c[0]),
+        srgb_to_linear(c[1]),
+        srgb_to_linear(c[2]),
+    ]
+}
+const MAX_LAYER: u64 = 200;
+fn layer_index(node: &Node) -> u64 {
+    let raw = node.f("Layer", 0.0);
+    if !raw.is_finite() {
+        return 0;
+    }
+    raw.round().clamp(0.0, MAX_LAYER as f32) as u64
+}
+fn sample_rgba(img: &image::RgbaImage, u: f32, v: f32) -> [f32; 4] {
+    let w = img.width() as f32;
+    let h = img.height() as f32;
+    if w <= 0.0 || h <= 0.0 {
+        return [1.0, 1.0, 1.0, 1.0];
+    }
+    let px = (u - u.floor()) * (w - 1.0);
+    let py = (v - v.floor()) * (h - 1.0);
+    let x0 = px.floor() as i32;
+    let y0 = py.floor() as i32;
+    let x1 = (x0 + 1).min(w as i32 - 1);
+    let y1 = (y0 + 1).min(h as i32 - 1);
+    let tx = px - x0 as f32;
+    let ty = py - y0 as f32;
+    let read = |ix: i32, iy: i32| {
+        let p = img.get_pixel(ix.max(0) as u32, iy.max(0) as u32).0;
+        [
+            p[0] as f32 / 255.0,
+            p[1] as f32 / 255.0,
+            p[2] as f32 / 255.0,
+            p[3] as f32 / 255.0,
+        ]
+    };
+    lerp4(
+        lerp4(read(x0, y0), read(x1, y0), tx),
+        lerp4(read(x0, y1), read(x1, y1), tx),
+        ty,
+    )
+}
+fn sample_layer(
+    layers: &BTreeMap<u64, Arc<image::RgbaImage>>,
+    layer: u64,
+    u: f32,
+    v: f32,
+) -> [f32; 4] {
+    match layers.get(&layer) {
+        Some(img) => sample_rgba(img, u, v),
+        None => [1.0, 1.0, 1.0, 1.0],
+    }
+}
 
 #[derive(Clone)]
 struct Surface {
@@ -575,6 +645,7 @@ struct Surface {
     has_normal: bool,
     transmission: f32,
     emission: [f32; 3],
+    emission_linear: [f32; 3],
     coat_w: f32,
     anisotropic: f32,
     aniso_rot: f32,
@@ -594,6 +665,7 @@ impl Default for Surface {
             has_normal: false,
             transmission: 0.0,
             emission: [0.0; 3],
+            emission_linear: [0.0; 3],
             coat_w: 0.0,
             anisotropic: 0.0,
             aniso_rot: 0.0,
@@ -620,6 +692,7 @@ impl Surface {
             has_normal,
             transmission: lerp(a.transmission, b.transmission, t),
             emission: lerp3(a.emission, b.emission, t),
+            emission_linear: lerp3(a.emission_linear, b.emission_linear, t),
             coat_w: lerp(a.coat_w, b.coat_w, t),
             anisotropic: lerp(a.anisotropic, b.anisotropic, t),
             aniso_rot: lerp(a.aniso_rot, b.aniso_rot, t),
@@ -640,9 +713,11 @@ struct EvalTime {
 struct Eval<'a> {
     g: &'a Graph,
     images: &'a HashMap<String, Option<Arc<image::RgbaImage>>>,
+    layers: &'a BTreeMap<u64, Arc<image::RgbaImage>>,
     time: EvalTime,
     res: u32,
-    cache: HashMap<(i32, String, u32, u32), [f32; 4]>,
+    wire: f32,
+    cache: HashMap<(i32, String, u32, u32, u32), [f32; 4]>,
     stack: Vec<i32>,
 }
 
@@ -653,7 +728,13 @@ impl<'a> Eval<'a> {
             return ([0.0; 4], Kind::Float);
         };
         let kind = out_kind(node.kind, sock);
-        let key = (id, sock.to_owned(), u.to_bits(), v.to_bits());
+        let key = (
+            id,
+            sock.to_owned(),
+            u.to_bits(),
+            v.to_bits(),
+            self.wire.to_bits(),
+        );
         if let Some(v) = self.cache.get(&key) {
             return (*v, kind);
         }
@@ -768,6 +849,10 @@ impl<'a> Eval<'a> {
                     has_normal,
                     transmission,
                     emission: [em_col[0] * em_str, em_col[1] * em_str, em_col[2] * em_str],
+                    emission_linear: {
+                        let l = linear3([em_col[0], em_col[1], em_col[2]]);
+                        [l[0] * em_str, l[1] * em_str, l[2] * em_str]
+                    },
                     coat_w,
                     anisotropic,
                     aniso_rot,
@@ -779,10 +864,12 @@ impl<'a> Eval<'a> {
             2 => {
                 let c = self.color_in(src, "Color", [1.0; 4], u, v);
                 let str_ = self.float_in(src, "Strength", 1.0, u, v).max(0.0);
+                let l = linear3([c[0], c[1], c[2]]);
                 Surface {
                     base: [0.0, 0.0, 0.0, 1.0],
                     roughness: 1.0,
                     emission: [c[0] * str_, c[1] * str_, c[2] * str_],
+                    emission_linear: [l[0] * str_, l[1] * str_, l[2] * str_],
                     ..Default::default()
                 }
             }
@@ -811,10 +898,12 @@ impl<'a> Eval<'a> {
             }
             _ => {
                 let (val, _) = self.output(from, &from_sock, u, v);
+                let e = [val[0].max(0.0), val[1].max(0.0), val[2].max(0.0)];
                 Surface {
                     base: [0.0, 0.0, 0.0, 1.0],
                     roughness: 1.0,
-                    emission: [val[0].max(0.0), val[1].max(0.0), val[2].max(0.0)],
+                    emission: e,
+                    emission_linear: linear3(e),
                     ..Default::default()
                 }
             }
@@ -885,7 +974,22 @@ impl<'a> Eval<'a> {
                     self.color_in(node, "Color", [1.0; 4], u, v)
                 }
             }
-            17 => [0.0, 0.0, 0.0, 1.0],
+            17 => [self.wire, 0.0, 0.0, 1.0],
+            27 => {
+                let coord = self.vector_in(node, "Vector", [u, v, 0.0], u, v);
+                let layer = layer_index(node);
+                let vv = if node.b("FlipV", false) {
+                    1.0 - coord[1]
+                } else {
+                    coord[1]
+                };
+                let px = sample_layer(self.layers, layer, coord[0], vv);
+                if sock == "Alpha" {
+                    [px[3], 0.0, 0.0, 1.0]
+                } else {
+                    px
+                }
+            }
             20 => {
                 let coord = self.vector_in(node, "Vector", [u, v, 0.0], u, v);
                 let path = node.s("FilePath", "");
@@ -1434,33 +1538,7 @@ fn sample_image(
     let Some(Some(img)) = images.get(raw) else {
         return [1.0, 0.0, 1.0, 1.0];
     };
-    let w = img.width() as f32;
-    let h = img.height() as f32;
-    if w <= 0.0 || h <= 0.0 {
-        return [1.0, 0.0, 1.0, 1.0];
-    }
-    let px = (u - u.floor()) * (w - 1.0);
-    let py = (v - v.floor()) * (h - 1.0);
-    let x0 = px.floor() as i32;
-    let y0 = py.floor() as i32;
-    let x1 = (x0 + 1).min(w as i32 - 1);
-    let y1 = (y0 + 1).min(h as i32 - 1);
-    let tx = px - x0 as f32;
-    let ty = py - y0 as f32;
-    let read = |ix: i32, iy: i32| {
-        let p = img.get_pixel(ix.max(0) as u32, iy.max(0) as u32).0;
-        [
-            p[0] as f32 / 255.0,
-            p[1] as f32 / 255.0,
-            p[2] as f32 / 255.0,
-            p[3] as f32 / 255.0,
-        ]
-    };
-    lerp4(
-        lerp4(read(x0, y0), read(x1, y0), tx),
-        lerp4(read(x0, y1), read(x1, y1), tx),
-        ty,
-    )
+    sample_rgba(img, u, v)
 }
 
 fn overlay_ch(a: f32, b: f32) -> f32 {
@@ -1986,6 +2064,13 @@ struct Baked {
     base: Option<Arc<image::RgbaImage>>,
     normal: Option<Arc<image::RgbaImage>>,
     rough: Option<Arc<image::RgbaImage>>,
+    glow: Option<Arc<image::RgbaImage>>,
+    glow_flags: [bool; 2],
+    emission: [f32; 4],
+    transmission: f32,
+    wire_color: [f32; 4],
+    wire_emission: [f32; 4],
+    wire_width: f32,
     bytes: usize,
 }
 struct Cache {
@@ -2000,6 +2085,32 @@ static CACHE: Mutex<Cache> = Mutex::new(Cache {
     bytes: 0,
     image_bytes: 0,
 });
+static LAYER_HASHES: Mutex<Vec<(usize, std::sync::Weak<image::RgbaImage>, u64)>> =
+    Mutex::new(Vec::new());
+fn layer_hash(img: &Arc<image::RgbaImage>) -> u64 {
+    let ptr = Arc::as_ptr(img) as usize;
+    {
+        let mut cache = LAYER_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = cache.iter().position(|(p, _, _)| *p == ptr) {
+            if let Some(alive) = cache[i].1.upgrade()
+                && Arc::ptr_eq(&alive, img)
+            {
+                return cache[i].2;
+            }
+            cache.remove(i);
+        }
+    }
+    let mut h = hash_u64(14695981039346656037, img.width() as u64);
+    h = hash_u64(h, img.height() as u64);
+    h = hash_bytes(h, img.as_raw());
+    let mut cache = LAYER_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(p, w, _)| *p != ptr && w.strong_count() > 0);
+    cache.push((ptr, Arc::downgrade(img), h));
+    while cache.len() > 16 {
+        cache.remove(0);
+    }
+    h
+}
 
 fn load_image(
     raw: &str,
@@ -2070,6 +2181,7 @@ fn bake(
     duration: u64,
     maps: &BTreeMap<String, String>,
     fps: f32,
+    layers: &BTreeMap<u64, Arc<image::RgbaImage>>,
 ) -> Result<Arc<Baked>, String> {
     let fps = if fps.is_finite() && fps > 0.0 {
         fps
@@ -2078,11 +2190,16 @@ fn bake(
     };
     let reach = reachable(g);
     let mut time_node: Option<i32> = None;
+    let mut wire_node: Option<i32> = None;
     let mut raw_paths = Vec::new();
+    let mut layer_indices = Vec::new();
     for &id in &reach {
         if let Some(n) = g.node(id) {
             if n.kind == 13 && time_node.map_or(true, |t| id < t) {
                 time_node = Some(id);
+            }
+            if n.kind == 17 && wire_node.map_or(true, |t| id < t) {
+                wire_node = Some(id);
             }
             if n.kind == 20 {
                 let p = n.s("FilePath", "");
@@ -2090,10 +2207,15 @@ fn bake(
                     raw_paths.push(p);
                 }
             }
+            if n.kind == 27 {
+                layer_indices.push(layer_index(n));
+            }
         }
     }
     raw_paths.sort();
     raw_paths.dedup();
+    layer_indices.sort_unstable();
+    layer_indices.dedup();
     let mut images = HashMap::with_capacity(raw_paths.len());
     for raw in &raw_paths {
         images.insert(raw.clone(), load_image(raw, maps)?);
@@ -2102,6 +2224,12 @@ fn bake(
     for raw in &raw_paths {
         source_token.push_str(&image_token(raw, maps));
         source_token.push('\n');
+    }
+    for &idx in &layer_indices {
+        match layers.get(&idx) {
+            Some(img) => source_token.push_str(&format!("layer:{idx}:{:x}\n", layer_hash(img))),
+            None => source_token.push_str(&format!("layer:{idx}:missing\n")),
+        }
     }
     let (frame, res, time_key) = if let Some(tid) = time_node {
         let t = g.node(tid).unwrap();
@@ -2157,25 +2285,54 @@ fn bake(
     let mut ctx = Eval {
         g,
         images: &images,
+        layers,
         time,
         res,
+        wire: 0.0,
         cache: HashMap::new(),
         stack: Vec::new(),
     };
     let center = ctx.surface(g.out, "Surface", 0.5, 0.5);
     let spatial = analyze_spatial(g);
-    if spatial.emission {
-        return Err("material graph: spatial emission textures are unsupported".into());
-    }
-    if spatial.trans {
-        return Err("material graph: spatial transmission textures are unsupported".into());
+    let mut wire_color = [1.0, 1.0, 1.0, 1.0];
+    let mut wire_emission = [0.0; 4];
+    let mut wire_width = 0.0;
+    if let Some(wid) = wire_node {
+        let wn = g.node(wid).unwrap();
+        let size = wn.f("Size", 1.5);
+        let size = if size.is_finite() {
+            size.clamp(0.01, 20.0)
+        } else {
+            1.5
+        };
+        wire_width = if wn.b("PixelSize", true) { size } else { -size };
+        ctx.wire = 1.0;
+        ctx.cache.clear();
+        let sw = ctx.surface(g.out, "Surface", 0.5, 0.5);
+        ctx.wire = 0.0;
+        ctx.cache.clear();
+        let b = linear3([sw.base[0], sw.base[1], sw.base[2]]);
+        wire_color = [b[0], b[1], b[2], 1.0];
+        let e = sw.emission_linear;
+        let mx = e[0].max(e[1]).max(e[2]).max(0.0);
+        if mx > 1e-5 {
+            wire_emission = [e[0] / mx, e[1] / mx, e[2] / mx, mx];
+        }
     }
     let need_base = spatial.color || spatial.alpha;
     let need_orm = spatial.rough || spatial.metal;
-    let need_bake = need_base || need_orm || spatial.normal;
+    let need_glow = spatial.emission || spatial.trans;
+    let need_bake = need_base || need_orm || spatial.normal || need_glow;
     let mut base_buf = need_base.then(|| vec![0u8; (res * res * 4) as usize]);
     let mut norm_buf = spatial.normal.then(|| vec![0u8; (res * res * 4) as usize]);
     let mut rough_buf = need_orm.then(|| vec![0u8; (res * res * 4) as usize]);
+    let mut glow_buf = need_glow.then(|| vec![0u8; (res * res * 4) as usize]);
+    let mut em_lin: Vec<[f32; 3]> = if spatial.emission {
+        vec![[0.0; 3]; (res * res) as usize]
+    } else {
+        Vec::new()
+    };
+    let mut em_max = 0.0f32;
     if need_bake {
         let r = res as usize;
         for y in 0..r {
@@ -2184,7 +2341,8 @@ fn bake(
                 let u = (x as f32 + 0.5) / res as f32;
                 ctx.cache.clear();
                 let s = ctx.surface(g.out, "Surface", u, v);
-                let idx = (y * r + x) * 4;
+                let pidx = y * r + x;
+                let idx = pidx * 4;
                 if let Some(buf) = &mut base_buf {
                     buf[idx] = to_byte(s.base[0]);
                     buf[idx + 1] = to_byte(s.base[1]);
@@ -2208,9 +2366,38 @@ fn bake(
                     buf[idx + 2] = 255;
                     buf[idx + 3] = 255;
                 }
+                if spatial.emission {
+                    let e = [
+                        s.emission_linear[0].max(0.0),
+                        s.emission_linear[1].max(0.0),
+                        s.emission_linear[2].max(0.0),
+                    ];
+                    em_lin[pidx] = e;
+                    em_max = em_max.max(e[0]).max(e[1]).max(e[2]);
+                }
+                if let Some(buf) = &mut glow_buf {
+                    buf[idx + 3] = if spatial.trans {
+                        to_byte(s.transmission.clamp(0.0, 1.0))
+                    } else {
+                        255
+                    };
+                }
             }
         }
     }
+    if let Some(buf) = &mut glow_buf
+        && spatial.emission
+        && em_max > 1e-5
+    {
+        let inv = 1.0 / em_max;
+        for (pidx, e) in em_lin.iter().enumerate() {
+            let idx = pidx * 4;
+            buf[idx] = to_byte(e[0] * inv);
+            buf[idx + 1] = to_byte(e[1] * inv);
+            buf[idx + 2] = to_byte(e[2] * inv);
+        }
+    }
+    let glow = glow_buf.and_then(|b| image::RgbaImage::from_raw(res, res, b).map(Arc::new));
     let base = base_buf.and_then(|b| image::RgbaImage::from_raw(res, res, b).map(Arc::new));
     let normal = if let Some(b) = norm_buf {
         image::RgbaImage::from_raw(res, res, b).map(Arc::new)
@@ -2238,14 +2425,50 @@ fn bake(
     if rough.is_some() {
         surface.roughness = 1.0;
     }
+    let emission = if spatial.emission {
+        if em_max > 1e-5 {
+            [1.0, 1.0, 1.0, em_max]
+        } else {
+            [0.0; 4]
+        }
+    } else {
+        let mx = surface.emission[0]
+            .max(surface.emission[1])
+            .max(surface.emission[2])
+            .max(0.0);
+        if mx > 1e-5 {
+            [
+                surface.emission[0] / mx,
+                surface.emission[1] / mx,
+                surface.emission[2] / mx,
+                mx,
+            ]
+        } else {
+            [0.0; 4]
+        }
+    };
+    let transmission = if spatial.trans {
+        1.0
+    } else {
+        surface.transmission
+    };
+    let glow_flags = [spatial.emission, spatial.trans];
     let bytes = base.as_ref().map_or(0, |i| i.len())
         + normal.as_ref().map_or(0, |i| i.len())
-        + rough.as_ref().map_or(0, |i| i.len());
+        + rough.as_ref().map_or(0, |i| i.len())
+        + glow.as_ref().map_or(0, |i| i.len());
     let baked = Arc::new(Baked {
         surface,
         base,
         normal,
         rough,
+        glow,
+        glow_flags,
+        emission,
+        transmission,
+        wire_color,
+        wire_emission,
+        wire_width,
         bytes,
     });
     {
@@ -2304,21 +2527,16 @@ fn apply_base(d: &mut Draw, desired: [f32; 4]) {
 fn apply_baked(d: &mut Draw, baked: &Baked) {
     let s = &baked.surface;
     let mut extra = d.extra.clone();
-    let mx = s.emission[0].max(s.emission[1]).max(s.emission[2]).max(0.0);
-    extra.emission = if mx > 1e-5 {
-        [
-            s.emission[0] / mx,
-            s.emission[1] / mx,
-            s.emission[2] / mx,
-            mx,
-        ]
-    } else {
-        [0.0; 4]
-    };
-    extra.coat = [s.coat_w, s.transmission, s.ior, s.sheen_w];
+    extra.emission = baked.emission;
+    extra.coat = [s.coat_w, baked.transmission, s.ior, s.sheen_w];
     extra.skin = [s.sss_col[0], s.sss_col[1], s.sss_col[2], s.sss_w];
     extra.brush = [s.anisotropic, s.aniso_rot, 1.0, 1.0];
     extra.maps = [baked.normal.clone(), baked.rough.clone()];
+    extra.glow = baked.glow.clone();
+    extra.glow_flags = baked.glow_flags;
+    extra.wire_color = baked.wire_color;
+    extra.wire_emission = baked.wire_emission;
+    extra.wire_width = baked.wire_width;
     d.material[0] = s.metallic.clamp(0.0, 1.0);
     d.material[1] = if baked.rough.is_some() {
         1.0
@@ -2348,8 +2566,9 @@ fn apply_graph(
     duration: u64,
     maps: &BTreeMap<String, String>,
     fps: f32,
+    layers: &BTreeMap<u64, Arc<image::RgbaImage>>,
 ) -> Result<(), String> {
-    let baked = bake(g, local, duration, maps, fps)?;
+    let baked = bake(g, local, duration, maps, fps, layers)?;
     for d in draws {
         apply_baked(d, &baked);
     }
@@ -2388,13 +2607,20 @@ fn embedded_materials(p: &Value) -> Result<Option<(Vec<EmbMaterial>, Value)>, St
     else {
         return Ok(None);
     };
-    if !raw.contains("\"ng\"") && !raw.contains("'ng'") {
+    let plain = raw.strip_prefix('\u{feff}').unwrap_or(raw).trim();
+    let plain = plain.strip_prefix("IMSH1:").map(str::trim).unwrap_or(plain);
+    if (plain.starts_with('{') || plain.starts_with('['))
+        && !plain.contains("\"ng\"")
+        && !plain.contains("'ng'")
+    {
         return Ok(None);
     }
-    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw).trim();
-    let text = text.strip_prefix("IMSH1:").map(str::trim).unwrap_or(text);
+    let text = super::model::embedded_text(raw)?;
+    if !text.contains("\"ng\"") && !text.contains("'ng'") {
+        return Ok(None);
+    }
     let dto: Value =
-        serde_json::from_str(text).map_err(|e| format!("EmbeddedMeshData JSON: {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("EmbeddedMeshData JSON: {e}"))?;
     let Some(obj) = dto.as_object() else {
         return Ok(None);
     };
@@ -2507,6 +2733,74 @@ fn embedded_geometry(dto: &Value, mat_count: usize) -> Option<(Vec<[f32; 2]>, Ve
     }
 }
 
+fn embedded_used_materials(dto: &Value, mat_count: usize) -> HashSet<usize> {
+    let mut used = HashSet::new();
+    let Some(faces) = dto.get("f").and_then(Value::as_array) else {
+        return used;
+    };
+    if mat_count == 0 {
+        return used;
+    }
+    let fm = dto.get("fm").and_then(Value::as_array);
+    for (fi, face) in faces.iter().enumerate() {
+        let Some(corners) = face.as_array() else {
+            continue;
+        };
+        if corners.len() < 3 {
+            continue;
+        }
+        let mat = fm
+            .and_then(|a| a.get(fi))
+            .and_then(int_val)
+            .unwrap_or(0)
+            .clamp(0, mat_count as i64 - 1) as usize;
+        used.insert(mat);
+    }
+    used
+}
+
+/// Collect the zero-based layer indices referenced by material node graphs in
+/// `p`. Shapes without a graph contribute nothing, so large embedded geometry
+/// is only decoded when it can contain a graph; results are bounded by the
+/// node and material limits (`MAX_NODES`, `MAX_LAYER`).
+pub(super) fn layers(p: &Value, needed: &mut BTreeSet<u64>) -> Result<(), String> {
+    fn collect(g: &Graph, needed: &mut BTreeSet<u64>) {
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        if let Some(l) = g.link(g.out, "Surface") {
+            queue.push_back(l.from);
+        }
+        while let Some(id) = queue.pop_front() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(n) = g.node(id) else { continue };
+            if n.kind == 27 {
+                needed.insert(layer_index(n));
+            }
+            if let Some(links) = g.inputs.get(&id) {
+                for l in links {
+                    queue.push_back(l.from);
+                }
+            }
+        }
+    }
+    if let Some(g) = direct_graph(p)? {
+        collect(&g, needed);
+        return Ok(());
+    }
+    let Some((mats, dto)) = embedded_materials(p)? else {
+        return Ok(());
+    };
+    let used = embedded_used_materials(&dto, mats.len());
+    for &i in &used {
+        if let Some(g) = mats.get(i).and_then(|m| m.graph.as_ref()) {
+            collect(g, needed);
+        }
+    }
+    Ok(())
+}
+
 /// Apply material node graphs carried by a whole shape or effect.
 ///
 /// Shape graphs live in `EmbeddedMeshData` JSON material `m[i].ng`; effect /
@@ -2514,6 +2808,7 @@ fn embedded_geometry(dto: &Value, mat_count: usize) -> Option<(Vec<[f32; 2]>, Ve
 /// `MaterialNodeGraphJson`, `ShaderGraph`, `MaterialGraph`, or the object
 /// itself. Missing graphs return `Ok(())` without touching draws. `fps` is the
 /// project/clip frame rate used by `TimeInfo` and its `UpdateFps` quantization.
+/// `layers` holds the rendered target-layer images indexed from zero.
 pub(super) fn apply(
     draws: &mut [Draw],
     p: &Value,
@@ -2521,12 +2816,13 @@ pub(super) fn apply(
     duration: u64,
     maps: &BTreeMap<String, String>,
     fps: f32,
+    layers: &BTreeMap<u64, Arc<image::RgbaImage>>,
 ) -> Result<(), String> {
     if draws.is_empty() {
         return Ok(());
     }
     if let Some(g) = direct_graph(p)? {
-        return apply_graph(draws, &g, local, duration, maps, fps);
+        return apply_graph(draws, &g, local, duration, maps, fps, layers);
     }
     let Some((mats, dto)) = embedded_materials(p)? else {
         return Ok(());
@@ -2590,7 +2886,7 @@ pub(super) fn apply(
             draws[0].uv = Arc::new(uv);
         }
         if let Some(g) = mats.get(idx).and_then(|m| m.graph.as_ref()) {
-            apply_graph(draws, g, local, duration, maps, fps)?;
+            apply_graph(draws, g, local, duration, maps, fps, layers)?;
         }
         return Ok(());
     }
@@ -2619,7 +2915,7 @@ pub(super) fn apply(
             return Err("material graph: cannot map embedded material node graphs to draws".into());
         };
         if let Some(g) = mats.get(idx).and_then(|m| m.graph.as_ref()) {
-            let baked = bake(g, local, duration, maps, fps)?;
+            let baked = bake(g, local, duration, maps, fps, layers)?;
             apply_baked(d, &baked);
         }
     }
@@ -2659,6 +2955,16 @@ mod tests {
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4
     }
+    fn run(
+        draws: &mut [Draw],
+        p: &Value,
+        local: u64,
+        duration: u64,
+        maps: &BTreeMap<String, String>,
+        fps: f32,
+    ) -> Result<(), String> {
+        apply(draws, p, local, duration, maps, fps, &BTreeMap::new())
+    }
 
     #[test]
     fn scalar_principled_dispatches_material_extra() {
@@ -2676,7 +2982,7 @@ mod tests {
         );
         let maps = BTreeMap::new();
         let mut one = [draw(tri([1.0; 4]), vec![])];
-        apply(&mut one, &p, 0, 10, &maps, 30.0).unwrap();
+        run(&mut one, &p, 0, 10, &maps, 30.0).unwrap();
         let d = &one[0];
         assert!(close(d.material[0], 0.25) && close(d.material[1], 0.35));
         assert!(close(d.extra.coat[0], 0.5) && close(d.extra.coat[1], 0.1));
@@ -2696,7 +3002,7 @@ mod tests {
 
         // A uniform embedded material colour is replaced, not multiplied twice.
         let mut colored = [draw(tri([0.8, 0.2, 0.1, 1.0]), vec![])];
-        apply(&mut colored, &p, 0, 10, &maps, 30.0).unwrap();
+        run(&mut colored, &p, 0, 10, &maps, 30.0).unwrap();
         assert!(close(colored[0].params[3][0], 1.0) && close(colored[0].params[3][1], 1.0));
     }
 
@@ -2727,7 +3033,7 @@ mod tests {
             tri([1.0; 4]),
             vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
         )];
-        apply(&mut one, &p, 0, 10, &maps, 30.0).unwrap();
+        run(&mut one, &p, 0, 10, &maps, 30.0).unwrap();
         let a = &one[0];
         let base = a.texture.as_ref().expect("baked base colour");
         let normal = a.extra.maps[0].as_ref().expect("baked normal");
@@ -2752,7 +3058,7 @@ mod tests {
             tri([1.0; 4]),
             vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
         )];
-        apply(&mut two, &p, 0, 10, &maps, 30.0).unwrap();
+        run(&mut two, &p, 0, 10, &maps, 30.0).unwrap();
         assert!(Arc::ptr_eq(
             a.texture.as_ref().unwrap(),
             two[0].texture.as_ref().unwrap()
@@ -2783,7 +3089,7 @@ mod tests {
         let mut maps = BTreeMap::new();
         maps.insert("tex.png".to_owned(), path.to_string_lossy().into_owned());
         let mut one = [draw(tri([1.0; 4]), vec![])];
-        apply(&mut one, &p, 0, 10, &maps, 30.0).unwrap();
+        run(&mut one, &p, 0, 10, &maps, 30.0).unwrap();
         let tex = one[0].texture.as_ref().expect("baked image colour");
         let px = tex.get_pixel(0, 0).0;
         assert!(
@@ -2792,7 +3098,7 @@ mod tests {
         );
 
         let mut untouched = [draw(tri([1.0; 4]), vec![])];
-        let err = apply(&mut untouched, &p, 0, 10, &BTreeMap::new(), 30.0).unwrap_err();
+        let err = run(&mut untouched, &p, 0, 10, &BTreeMap::new(), 30.0).unwrap_err();
         assert!(err.contains("relinked"), "{err}");
     }
 
@@ -2821,7 +3127,7 @@ mod tests {
             .mesh;
         let p = json!({"EmbeddedMeshData": data});
         let mut one = [draw(mesh, vec![])];
-        apply(&mut one, &p, 0, 10, &BTreeMap::new(), 30.0).unwrap();
+        run(&mut one, &p, 0, 10, &BTreeMap::new(), 30.0).unwrap();
         let d = &one[0];
         assert_eq!(d.uv.len(), 3);
         assert!((d.uv[0][0] - 0.1).abs() < 1e-6 && (d.uv[2][1] - 0.8).abs() < 1e-6);
@@ -2846,9 +3152,9 @@ mod tests {
         );
         let maps = BTreeMap::new();
         let mut a = [draw(tri([1.0; 4]), vec![])];
-        apply(&mut a, &p, 15, 120, &maps, 60.0).unwrap();
+        run(&mut a, &p, 15, 120, &maps, 60.0).unwrap();
         let mut b = [draw(tri([1.0; 4]), vec![])];
-        apply(&mut b, &p, 15, 120, &maps, 30.0).unwrap();
+        run(&mut b, &p, 15, 120, &maps, 30.0).unwrap();
         assert!(
             close(a[0].params[3][0], 0.25),
             "15 frames at 60 fps = 0.25s"
@@ -2870,13 +3176,6 @@ mod tests {
             ),
             (
                 graph(
-                    json!([{"Id": 1, "Type": 27}, {"Id": 2, "Type": 0}]),
-                    json!([{"FromNodeId": 1, "FromSocket": "Color", "ToNodeId": 2, "ToSocket": "Surface"}]),
-                ),
-                "LayerTexture",
-            ),
-            (
-                graph(
                     json!([{"Id": 1, "Type": 1}, {"Id": 2, "Type": 0}]),
                     json!([{"FromNodeId": 1, "FromSocket": "BSDF", "ToNodeId": 2, "ToSocket": "Surface"}, {"FromNodeId": 2, "FromSocket": "Surface", "ToNodeId": 1, "ToSocket": "BaseColor"}]),
                 ),
@@ -2890,15 +3189,200 @@ mod tests {
                 "Surface",
             ),
         ] {
-            let err = apply(&mut d, &p, 0, 10, &maps, 30.0).unwrap_err();
+            let err = run(&mut d, &p, 0, 10, &maps, 30.0).unwrap_err();
             assert!(err.contains(needle), "{err} should contain {needle}");
         }
         let many: Vec<Value> = (0..=MAX_NODES)
             .map(|i| json!({"Id": i, "Type": 1}))
             .collect();
-        let err = apply(&mut d, &graph(json!(many), json!([])), 0, 10, &maps, 30.0).unwrap_err();
+        let err = run(&mut d, &graph(json!(many), json!([])), 0, 10, &maps, 30.0).unwrap_err();
         assert!(err.contains("exceeds 512"), "{err}");
         // Absence of a graph is a no-op.
-        apply(&mut d, &json!({"ShapeKind": 1}), 0, 10, &maps, 30.0).unwrap();
+        run(&mut d, &json!({"ShapeKind": 1}), 0, 10, &maps, 30.0).unwrap();
+    }
+
+    #[test]
+    fn layer_texture_samples_zero_based_layers_and_refreshes_cache() {
+        let p = graph(
+            json!([
+                {"Id": 1, "Type": 27, "FloatParams": {"Layer": 1.0}},
+                {"Id": 2, "Type": 1},
+                {"Id": 3, "Type": 0}
+            ]),
+            json!([
+                {"FromNodeId": 1, "FromSocket": "Color", "ToNodeId": 2, "ToSocket": "BaseColor"},
+                {"FromNodeId": 2, "FromSocket": "BSDF", "ToNodeId": 3, "ToSocket": "Surface"}
+            ]),
+        );
+        let mut needed = BTreeSet::new();
+        layers(&p, &mut needed).unwrap();
+        assert_eq!(needed.into_iter().collect::<Vec<_>>(), vec![1]);
+        let mut needed = BTreeSet::new();
+        layers(&json!({"ShapeKind": 1}), &mut needed).unwrap();
+        assert!(needed.is_empty());
+
+        let red = Arc::new(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([255, 0, 0, 255]),
+        ));
+        let green = Arc::new(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([0, 255, 0, 255]),
+        ));
+        let maps = BTreeMap::new();
+        let mut layer_map = BTreeMap::new();
+        layer_map.insert(1u64, red);
+        let mut d = [draw(tri([1.0; 4]), vec![])];
+        apply(&mut d, &p, 0, 10, &maps, 30.0, &layer_map).unwrap();
+        let tex = d[0].texture.as_ref().expect("baked layer colour");
+        assert_eq!(tex.get_pixel(0, 0).0, [255, 0, 0, 255]);
+
+        layer_map.insert(1, green);
+        apply(&mut d, &p, 0, 10, &maps, 30.0, &layer_map).unwrap();
+        let tex = d[0].texture.as_ref().expect("refreshed layer colour");
+        assert_eq!(
+            tex.get_pixel(0, 0).0,
+            [0, 255, 0, 255],
+            "cache must key on layer pixels"
+        );
+    }
+
+    #[test]
+    fn bakes_spatial_emission_and_transmission_into_glow() {
+        let p = graph(
+            json!([
+                {"Id": 1, "Type": 21, "FloatParams": {"Scale": 4.0}},
+                {"Id": 2, "Type": 1, "FloatParams": {"EmissionStrength": 2.0}},
+                {"Id": 3, "Type": 0}
+            ]),
+            json!([
+                {"FromNodeId": 1, "FromSocket": "Color", "ToNodeId": 2, "ToSocket": "EmissionColor"},
+                {"FromNodeId": 1, "FromSocket": "Fac", "ToNodeId": 2, "ToSocket": "Transmission"},
+                {"FromNodeId": 2, "FromSocket": "BSDF", "ToNodeId": 3, "ToSocket": "Surface"}
+            ]),
+        );
+        let mut d = [draw(tri([1.0; 4]), vec![])];
+        run(&mut d, &p, 0, 10, &BTreeMap::new(), 30.0).unwrap();
+        let e = &d[0].extra;
+        assert_eq!(e.glow_flags, [true, true]);
+        let glow = e.glow.as_ref().expect("glow map");
+        assert_eq!((glow.width(), glow.height()), (64, 64));
+        assert!(close(e.emission[0], 1.0) && close(e.emission[1], 1.0));
+        assert!(close(e.emission[2], 1.0) && e.emission[3] > 0.0);
+        assert!(close(e.coat[1], 1.0));
+        let first = glow.get_pixel(0, 0).0;
+        let (mut rgb_vary, mut alpha_vary, mut peak) = (false, false, 0u8);
+        for pixel in glow.pixels() {
+            let px = pixel.0;
+            rgb_vary |= px[..3] != first[..3];
+            alpha_vary |= px[3] != first[3];
+            peak = peak.max(px[0]).max(px[1]).max(px[2]);
+        }
+        assert!(rgb_vary, "emission map varies spatially");
+        assert!(alpha_vary, "transmission map varies spatially");
+        assert_eq!(peak, 255, "emission is normalised to the peak channel");
+    }
+
+    #[test]
+    fn wireframe_populates_overlay_fields() {
+        let p = graph(
+            json!([
+                {"Id": 1, "Type": 17, "FloatParams": {"Size": 2.0}},
+                {"Id": 2, "Type": 30,
+                 "ColorParams": {"A": [0.0, 0.0, 0.0, 1.0], "B": [0.1, 0.95, 0.65, 1.0]}},
+                {"Id": 3, "Type": 1,
+                 "ColorParams": {"BaseColor": [0.08, 0.09, 0.12, 1.0]},
+                 "FloatParams": {"Roughness": 0.35, "EmissionStrength": 2.5}},
+                {"Id": 4, "Type": 0}
+            ]),
+            json!([
+                {"FromNodeId": 1, "FromSocket": "Fac", "ToNodeId": 2, "ToSocket": "Fac"},
+                {"FromNodeId": 2, "FromSocket": "Color", "ToNodeId": 3, "ToSocket": "EmissionColor"},
+                {"FromNodeId": 3, "FromSocket": "BSDF", "ToNodeId": 4, "ToSocket": "Surface"}
+            ]),
+        );
+        let mut d = [draw(tri([1.0; 4]), vec![])];
+        run(&mut d, &p, 0, 10, &BTreeMap::new(), 30.0).unwrap();
+        let e = &d[0].extra;
+        assert!(close(e.wire_width, 2.0));
+        assert!(close(e.wire_color[3], 1.0));
+        let expected_em = srgb_to_linear(0.95) * 2.5;
+        assert!(
+            close(e.wire_emission[3], expected_em),
+            "{:?}",
+            e.wire_emission
+        );
+        assert!(close(e.wire_emission[1], 1.0));
+        assert!(e.wire_emission[0] < e.wire_emission[1]);
+        assert_eq!(
+            e.emission, [0.0; 4],
+            "solid interior keeps the wire=0 surface"
+        );
+
+        let p = graph(
+            json!([
+                {"Id": 1, "Type": 17, "FloatParams": {"Size": 1.5}, "BoolParams": {"PixelSize": false}},
+                {"Id": 2, "Type": 1},
+                {"Id": 3, "Type": 0}
+            ]),
+            json!([
+                {"FromNodeId": 1, "FromSocket": "Fac", "ToNodeId": 2, "ToSocket": "EmissionStrength"},
+                {"FromNodeId": 2, "FromSocket": "BSDF", "ToNodeId": 3, "ToSocket": "Surface"}
+            ]),
+        );
+        let mut d = [draw(tri([1.0; 4]), vec![])];
+        run(&mut d, &p, 0, 10, &BTreeMap::new(), 30.0).unwrap();
+        assert!(close(d[0].extra.wire_width, -1.5));
+    }
+
+    #[test]
+    fn compressed_embedded_graphs_decode_and_collect_layers() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        let ng = json!({
+            "BakeResolution": 64,
+            "Nodes": [
+                {"Id": 1, "Type": 27, "FloatParams": {"Layer": 2.0}},
+                {"Id": 2, "Type": 1},
+                {"Id": 3, "Type": 0}
+            ],
+            "Links": [
+                {"FromNodeId": 1, "FromSocket": "Color", "ToNodeId": 2, "ToSocket": "BaseColor"},
+                {"FromNodeId": 2, "FromSocket": "BSDF", "ToNodeId": 3, "ToSocket": "Surface"}
+            ]
+        });
+        let dto = json!({
+            "p": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            "u": [0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            "m": [{"n": "M", "bc": [1.0, 1.0, 1.0, 1.0], "ng": ng}],
+            "f": [[0, 1, 2]],
+            "fm": [0],
+            "fu": [[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]]
+        });
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(dto.to_string().as_bytes()).unwrap();
+        let data = format!("IMSH1:{}", STANDARD.encode(enc.finish().unwrap()));
+        let p = json!({"EmbeddedMeshData": data});
+        let mut needed = BTreeSet::new();
+        layers(&p, &mut needed).unwrap();
+        assert_eq!(needed.into_iter().collect::<Vec<_>>(), vec![2]);
+        let mesh = super::super::model::embedded_parts(&data)
+            .unwrap()
+            .remove(0)
+            .mesh;
+        let blue = Arc::new(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([0, 0, 255, 255]),
+        ));
+        let mut layer_map = BTreeMap::new();
+        layer_map.insert(2u64, blue);
+        let mut d = [draw(mesh, vec![])];
+        apply(&mut d, &p, 0, 10, &BTreeMap::new(), 30.0, &layer_map).unwrap();
+        let tex = d[0].texture.as_ref().expect("compressed graph baked");
+        assert_eq!(tex.get_pixel(0, 0).0, [0, 0, 255, 255]);
     }
 }

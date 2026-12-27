@@ -15,11 +15,12 @@ const MAX_TRACK_JSON: usize = 256 << 10;
 pub(super) struct Timeline {
     base: Vec<(usize, [f32; 3], [f32; 4])>,
     keyed: Vec<(usize, Vec<(f32, [f32; 3], [f32; 4])>)>,
+    has_any: bool,
 }
 
 impl Timeline {
     pub(super) fn has_any_pose(&self) -> bool {
-        !self.base.is_empty() || !self.keyed.is_empty()
+        self.has_any
     }
 
     pub(super) fn bytes(&self) -> usize {
@@ -163,6 +164,7 @@ pub(super) fn eval_bone_tracks(
     delta_t: &mut [[f32; 3]],
     delta_q: &mut [[f32; 4]],
 ) {
+    let duration = duration.max(1);
     let count = delta_t.len();
     for_each_entry(shape, "BoneTracks", |entry| {
         if !entry_flag(entry, "IsEnabled", true) {
@@ -177,9 +179,15 @@ pub(super) fn eval_bone_tracks(
         let value = |key: &str| super::super::primitive::value(entry, key, 0.0, local, duration);
         let pos = [value("PosX"), value("PosY"), value("PosZ")];
         let rot_deg = [value("RotX"), value("RotY"), value("RotZ")];
-        let pos_max = pos[0].abs().max(pos[1].abs()).max(pos[2].abs());
-        let rot_max = rot_deg[0].abs().max(rot_deg[1].abs()).max(rot_deg[2].abs());
-        if pos_max < 1e-10 && rot_max < 1e-7 {
+        let pos_sq = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+        let rot = euler_to_quat([
+            rot_deg[0].to_radians(),
+            rot_deg[1].to_radians(),
+            rot_deg[2].to_radians(),
+        ]);
+        let has_pos = pos_sq > 1e-10;
+        let has_rot = rot[3].abs() < 0.999999;
+        if !has_pos && !has_rot {
             return;
         }
         let Some(bone) = resolve(name) else {
@@ -188,16 +196,15 @@ pub(super) fn eval_bone_tracks(
         if bone >= count {
             return;
         }
-        let rot = euler_to_quat([
-            rot_deg[0].to_radians(),
-            rot_deg[1].to_radians(),
-            rot_deg[2].to_radians(),
-        ]);
-        let t = &mut delta_t[bone];
-        t[0] += pos[0];
-        t[1] += pos[1];
-        t[2] += pos[2];
-        delta_q[bone] = normalize_quat(quat_mul(delta_q[bone], rot));
+        if has_pos {
+            let t = &mut delta_t[bone];
+            t[0] += pos[0];
+            t[1] += pos[1];
+            t[2] += pos[2];
+        }
+        if has_rot {
+            delta_q[bone] = normalize_quat(quat_mul(delta_q[bone], rot));
+        }
     });
 }
 
@@ -256,7 +263,11 @@ pub(super) fn parse_timeline(
     if encoded.len() > MAX_TIMELINE_RAW {
         return None;
     }
-    let gz = STANDARD.decode(encoded.trim()).ok()?;
+    let cleaned: String = encoded
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let gz = STANDARD.decode(&cleaned).ok()?;
     if gz.len() > MAX_TIMELINE_GZ {
         return None;
     }
@@ -271,6 +282,7 @@ pub(super) fn parse_timeline(
     }
     let value: Value = serde_json::from_slice(&json).ok()?;
     let object = value.as_object()?;
+    let mut has_any = false;
     let mut base_map: HashMap<usize, ([f32; 3], [f32; 4])> = HashMap::new();
     if let Some(entries) = object.get("b").and_then(Value::as_array) {
         if entries.len() > MAX_TIMELINE_BASE {
@@ -278,6 +290,7 @@ pub(super) fn parse_timeline(
         }
         for entry in entries {
             if let Some((name, pos, rot)) = read_entry(entry) {
+                has_any = true;
                 if let Some(bone) = resolve(&name) {
                     base_map.insert(bone, (pos, rot));
                 }
@@ -304,6 +317,9 @@ pub(super) fn parse_timeline(
             };
             if entries.len() > MAX_TRACK_ENTRIES {
                 return None;
+            }
+            if !entries.is_empty() {
+                has_any = true;
             }
             for entry in entries {
                 let Some((name, pos, rot)) = read_entry(entry) else {
@@ -341,7 +357,11 @@ pub(super) fn parse_timeline(
         })
         .collect();
     keyed.sort_by_key(|entry| entry.0);
-    Some(Timeline { base, keyed })
+    Some(Timeline {
+        base,
+        keyed,
+        has_any,
+    })
 }
 
 // ---------------------------------------------------------------------------

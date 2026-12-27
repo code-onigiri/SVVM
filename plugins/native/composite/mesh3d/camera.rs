@@ -918,7 +918,7 @@ fn draw_rotation(rx: f32, ry: f32, rz: f32) -> M3 {
     ]
 }
 
-fn decompose_rotation(m: M3) -> [f32; 3] {
+pub(super) fn decompose_rotation(m: M3) -> [f32; 3] {
     let sy = (-m[2][0]).clamp(-1.0, 1.0);
     let cy = (1.0 - sy * sy).max(0.0).sqrt();
     if cy > 1e-6 {
@@ -951,13 +951,14 @@ fn perspective_distance(fov_deg: f64, screen_h: f32) -> f32 {
     }
 }
 
-struct CameraView {
-    view: M3,
-    eye: [f32; 3],
-    focal: f32,
+#[derive(Clone, Copy)]
+pub(super) struct CameraView {
+    pub view: M3,
+    pub eye: [f32; 3],
+    pub focal: f32,
 }
 
-fn camera_view(effect: &Value, screen_h: f32, local: u64, duration: u64) -> CameraView {
+pub(super) fn camera_view(effect: &Value, screen_h: f32, local: u64, duration: u64) -> CameraView {
     let state = evaluate_camera(effect, local, duration);
     let focal = perspective_distance(state.fov, screen_h);
     // Saved YMM camera space (X right, Y down, Z away) -> native world
@@ -1055,6 +1056,7 @@ fn apply_camera_path(
 
 /// Applies the camera path view to both the scene draws and the lights so
 /// geometry and lighting share one camera-space frame.
+#[cfg(test)]
 pub(super) fn scene(
     draws: &mut [Draw],
     lighting: &mut super::Lighting,
@@ -1077,9 +1079,20 @@ pub(super) fn scene(
         }
     }
     let screen_h = draws.first().map(|d| d.params[4][1]).unwrap_or(1080.0);
-    let camera = camera_view(effect, screen_h, local, duration);
-    apply_view_draws(draws, &camera)?;
-    apply_view_lights(&mut lighting.lights, &camera)
+    apply_scene(
+        draws,
+        lighting,
+        &camera_view(effect, screen_h, local, duration),
+    )
+}
+
+pub(super) fn apply_scene(
+    draws: &mut [Draw],
+    lighting: &mut super::Lighting,
+    camera: &CameraView,
+) -> Result<(), String> {
+    apply_view_draws(draws, camera)?;
+    apply_view_lights(&mut lighting.lights, camera)
 }
 
 fn apply_center_point(

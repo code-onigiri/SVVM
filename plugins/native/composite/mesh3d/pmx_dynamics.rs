@@ -1,10 +1,15 @@
-use super::{Bone, Mat3, rotate};
+use super::{Bone, Mat3, euler_to_quat, quat_from_axis_angle, quat_to_euler, quat_to_mat, rotate};
 
 const MAX_PHYS_BODIES: usize = 256;
 const MAX_COLLIDERS: usize = 128;
 const MAX_LOOKBACK: i64 = 45;
 const DT: f32 = 1.0 / 30.0;
 const DT2: f32 = DT * DT;
+const SUBSTEPS: usize = 2;
+const COLLISION_PASSES: usize = 5;
+const DEFAULT_MAX_SWING: f32 = 55.0 * std::f32::consts::PI / 180.0;
+const MIN_SWING: f32 = 3.0 * std::f32::consts::PI / 180.0;
+const MAX_SWING: f32 = 65.0 * std::f32::consts::PI / 180.0;
 
 pub(super) struct IkLink {
     pub bone: i32,
@@ -25,6 +30,7 @@ pub(super) struct RigidBody {
     pub shape: u8,
     pub size: [f32; 3],
     pub pos: [f32; 3],
+    pub rot: [f32; 3],
     pub lin_damp: f32,
     pub mode: u8,
 }
@@ -68,6 +74,7 @@ impl Default for Settings {
 struct DynBody {
     bone: usize,
     lever: [f32; 3],
+    lever_len: f32,
     mode: u8,
     group: u8,
     mask: u16,
@@ -75,12 +82,14 @@ struct DynBody {
     drag_base: f32,
     stiffness: f32,
     max_swing: f32,
+    limits: Option<([f32; 3], [f32; 3])>,
     parent: i32,
 }
 
 struct Collider {
     bone: usize,
     offset: [f32; 3],
+    half: Option<[f32; 3]>,
     radius: f32,
     group: u8,
     mask: u16,
@@ -115,6 +124,11 @@ fn len(a: [f32; 3]) -> f32 {
     dot(a, a).sqrt()
 }
 
+fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let d = sub(a, b);
+    dot(d, d)
+}
+
 fn normalize(a: [f32; 3]) -> Option<[f32; 3]> {
     let l = len(a);
     if l > 1e-6 && l.is_finite() {
@@ -136,6 +150,42 @@ fn rotate_axis(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
     ]
 }
 
+fn from_to_quat(from: [f32; 3], to: [f32; 3]) -> [f32; 4] {
+    let d = dot(from, to).clamp(-1.0, 1.0);
+    if d > 0.99999 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let axis = cross(from, to);
+    if let Some(axis) = normalize(axis) {
+        quat_from_axis_angle(axis, d.acos())
+    } else {
+        let ortho = if from[1].abs() < 0.9 {
+            cross(from, [0.0, 1.0, 0.0])
+        } else {
+            cross(from, [1.0, 0.0, 0.0])
+        };
+        quat_from_axis_angle(
+            normalize(ortho).unwrap_or([1.0, 0.0, 0.0]),
+            std::f32::consts::PI,
+        )
+    }
+}
+
+fn body_axis(rot: [f32; 3]) -> [f32; 3] {
+    let v = rotate_axis([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], rot[2]);
+    let v = rotate_axis(v, [1.0, 0.0, 0.0], rot[0]);
+    rotate_axis(v, [0.0, 1.0, 0.0], rot[1])
+}
+
+fn capsule_half(body: &RigidBody) -> Option<[f32; 3]> {
+    if body.shape != 2 || body.size[1] <= 1e-6 {
+        return None;
+    }
+    let up = body_axis(body.rot);
+    let half = body.size[1].abs() * 0.5;
+    Some([up[0] * half, up[1] * half, -up[2] * half])
+}
+
 fn body_radius(body: &RigidBody, min_radius: f32) -> f32 {
     let r = match body.shape {
         0 => body.size[0].abs(),
@@ -148,6 +198,87 @@ fn body_radius(body: &RigidBody, min_radius: f32) -> f32 {
 
 fn max_abs(v: [f32; 3]) -> f32 {
     v[0].abs().max(v[1].abs()).max(v[2].abs())
+}
+
+fn nearest_on_segment(a: [f32; 3], b: [f32; 3], p: [f32; 3]) -> [f32; 3] {
+    let ab = sub(b, a);
+    let len_sq = dot(ab, ab);
+    if len_sq < 1e-12 {
+        return a;
+    }
+    let t = (dot(sub(p, a), ab) / len_sq).clamp(0.0, 1.0);
+    add(a, scale(ab, t))
+}
+
+fn is_ancestor_bone(bones: &[Bone], anc_bone: i32, desc_bone: i32) -> bool {
+    if anc_bone < 0
+        || desc_bone < 0
+        || anc_bone as usize >= bones.len()
+        || desc_bone as usize >= bones.len()
+    {
+        return false;
+    }
+    let mut cur = bones[desc_bone as usize].parent;
+    let mut guard = 0;
+    while cur >= 0 && (cur as usize) < bones.len() && guard < 64 {
+        if cur == anc_bone {
+            return true;
+        }
+        cur = bones[cur as usize].parent;
+        guard += 1;
+    }
+    false
+}
+
+fn limit_direction(
+    head: [f32; 3],
+    tail: [f32; 3],
+    rest_dir: [f32; 3],
+    arm_len: f32,
+    body: &DynBody,
+) -> [f32; 3] {
+    let cur = sub(tail, head);
+    let cur_len = len(cur);
+    if cur_len < 1e-5 {
+        return tail;
+    }
+    let mut dir = scale(cur, 1.0 / cur_len);
+    let mut clamped = false;
+    let angle = dot(dir, rest_dir).clamp(-1.0, 1.0).acos();
+    if angle > body.max_swing {
+        if let Some(axis) = normalize(cross(dir, rest_dir)) {
+            dir = rotate_axis(dir, axis, angle - body.max_swing);
+            if let Some(next) = normalize(dir) {
+                dir = next;
+            }
+            clamped = true;
+        }
+    }
+    if let Some((min, max)) = body.limits {
+        let q = from_to_quat(rest_dir, dir);
+        let mut e = quat_to_euler(q);
+        let mut changed = false;
+        for k in 0..3 {
+            let c = e[k].clamp(min[k], max[k]);
+            if (c - e[k]).abs() > 1e-7 {
+                e[k] = c;
+                changed = true;
+            }
+        }
+        if changed {
+            let qc = euler_to_quat(e);
+            dir = rotate(quat_to_mat(qc), rest_dir);
+            if let Some(next) = normalize(dir) {
+                dir = next;
+            }
+            clamped = true;
+        }
+    }
+    if clamped {
+        add(head, scale(dir, arm_len))
+    } else {
+        tail
+    }
 }
 
 pub(super) fn simulate(
@@ -215,6 +346,7 @@ pub(super) fn simulate_with(
                 colliders.push(Collider {
                     bone,
                     offset,
+                    half: capsule_half(body),
                     radius,
                     group: body.group,
                     mask: body.mask,
@@ -231,25 +363,55 @@ pub(super) fn simulate_with(
         if len(lever) < 1e-5 {
             lever = bones[bone].tail;
         }
+        let lever_len = len(lever);
         let mut stiffness = 24.0f32;
-        let mut max_swing = std::f32::consts::PI * 0.75;
+        let mut max_swing = DEFAULT_MAX_SWING;
+        let mut limits = None;
         let mut parent = -1i32;
+        let mut chosen: Option<&Joint> = None;
         for joint in joints {
             if joint.rb_b != bi as i32 {
                 continue;
             }
+            let new_anc = joint.rb_a >= 0
+                && (joint.rb_a as usize) < bodies.len()
+                && is_ancestor_bone(bones, bodies[joint.rb_a as usize].bone, body.bone);
+            let replace = match chosen {
+                None => true,
+                Some(old) => {
+                    let old_anc = old.rb_a >= 0
+                        && (old.rb_a as usize) < bodies.len()
+                        && is_ancestor_bone(bones, bodies[old.rb_a as usize].bone, body.bone);
+                    !old_anc && new_anc
+                }
+            };
+            if replace {
+                chosen = Some(joint);
+            }
+        }
+        if let Some(joint) = chosen {
             let spring = max_abs(joint.spring_rot);
             if spring > 1e-4 {
                 stiffness = (spring * 2.0 + 4.0).clamp(1.0, 200.0);
             }
-            let lim = max_abs(joint.rot_min).max(max_abs(joint.rot_max));
-            if lim > 1e-3 {
-                max_swing = lim.clamp(0.05, std::f32::consts::PI * 0.95);
+            let valid_limits = joint
+                .rot_min
+                .iter()
+                .zip(joint.rot_max.iter())
+                .all(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi);
+            if valid_limits {
+                let lim = max_abs(joint.rot_min).max(max_abs(joint.rot_max));
+                if lim > 1e-3 {
+                    max_swing = lim.clamp(MIN_SWING, MAX_SWING);
+                    limits = Some((
+                        [joint.rot_min[0], joint.rot_min[1], -joint.rot_max[2]],
+                        [joint.rot_max[0], joint.rot_max[1], -joint.rot_min[2]],
+                    ));
+                }
             }
             if joint.rb_a >= 0 && (joint.rb_a as usize) < bodies.len() {
                 parent = joint.rb_a;
             }
-            break;
         }
         let radius = body_radius(body, min_radius);
         let damp = (1.0 - body.lin_damp.clamp(0.0, 1.0) * 0.15).clamp(0.7, 0.999);
@@ -259,6 +421,7 @@ pub(super) fn simulate_with(
         dyns.push(DynBody {
             bone,
             lever,
+            lever_len,
             mode: body.mode,
             group: body.group,
             mask: body.mask,
@@ -266,6 +429,7 @@ pub(super) fn simulate_with(
             drag_base,
             stiffness,
             max_swing,
+            limits,
             parent,
         });
         // Dynamic bodies also collide with other bodies (PMX dynamic colliders).
@@ -273,6 +437,7 @@ pub(super) fn simulate_with(
             colliders.push(Collider {
                 bone,
                 offset,
+                half: capsule_half(body),
                 radius,
                 group: body.group,
                 mask: body.mask,
@@ -302,6 +467,7 @@ pub(super) fn simulate_with(
     let mut anchors = vec![[0.0f32; 3]; count];
     let mut heads = vec![[0.0f32; 3]; count];
     let mut arms = vec![[0.0f32; 3]; count];
+    let mut col_static = vec![([0.0f32; 3], [0.0f32; 3]); colliders.len()];
 
     let mut last = pose_at(start as f32)?;
     for i in 0..count {
@@ -311,8 +477,8 @@ pub(super) fn simulate_with(
         pos[i] = anchor;
         prev[i] = anchor;
     }
-    let mut collider_world: Vec<([f32; 3], f32, u8, u16, i32, usize)> =
-        Vec::with_capacity(colliders.len());
+    let step_force = DT2 / SUBSTEPS as f32;
+    let keep_power = 2.0 / SUBSTEPS as f32;
     for step in (start + 1)..=t {
         let settings = settings_at(step as f32);
         let stiffness_scale = if settings.stiffness.is_finite() {
@@ -351,94 +517,196 @@ pub(super) fn simulate_with(
             heads[i] = last.0[d.bone];
             anchors[i] = add(heads[i], arms[i]);
         }
-        collider_world.clear();
-        for c in &colliders {
-            let center = if c.slot >= 0 && (c.slot as usize) < count {
-                pos[c.slot as usize]
-            } else {
-                add(last.0[c.bone], rotate(last.1[c.bone], c.offset))
-            };
-            collider_world.push((center, c.radius, c.group, c.mask, c.slot, c.bone));
+        for (ci, c) in colliders.iter().enumerate() {
+            if c.slot < 0 {
+                let rotm = last.1[c.bone];
+                let center = add(last.0[c.bone], rotate(rotm, c.offset));
+                let end = match c.half {
+                    Some(h) => add(center, rotate(rotm, h)),
+                    None => center,
+                };
+                col_static[ci] = (center, end);
+            }
         }
-        for i in 0..count {
-            let d = &dyns[i];
-            let old_p = pos[i];
-            let anchor = anchors[i];
-            let mut target = anchor;
-            let ps = parent_slot[i];
-            if ps >= 0 && (ps as usize) < count {
-                let pj = ps as usize;
-                target = add(anchor, sub(pos[pj], anchors[pj]));
-            }
-            let eff_drag = (d.drag_base * drag_scale).clamp(0.02, 0.98);
-            let keep = (1.0 - eff_drag).powf(2.0);
-            let eff_stiff = (d.stiffness * stiffness_scale).clamp(0.0, 200.0);
-            let vel = scale(sub(old_p, prev[i]), keep);
-            let spring = scale(sub(target, old_p), eff_stiff * DT2);
-            let mut ext = [0.0, -gravity_mag * gravity_scale, 0.0];
-            if wind_mag > 1e-4 {
-                let gust = 0.5
-                    + 0.5
-                        * (0.65 * (time_sec * 2.3 + i as f32 * 1.17).sin()
-                            + 0.35 * (time_sec * 5.1 + i as f32 * 0.73).sin());
-                let accel = wind_mag * (0.55 + 0.90 * gust) * 0.85 * gravity_mag / 0.25;
-                ext[0] += wind_dir[0] * accel;
-                ext[1] += wind_dir[1] * accel;
-                ext[2] += wind_dir[2] * accel;
-            }
-            let grav = scale(ext, DT2);
-            let mut next = add(add(old_p, vel), add(spring, grav));
-            // Joint angular limit relative to the animated arm.
-            if len(arms[i]) > 1e-5 && len(sub(next, heads[i])) > 1e-5 {
-                let cur = sub(next, heads[i]);
-                let cl = len(cur);
-                if let (Some(cur_dir), Some(rest_dir)) = (normalize(cur), normalize(arms[i])) {
-                    let ang = dot(cur_dir, rest_dir).clamp(-1.0, 1.0).acos();
-                    if ang > d.max_swing {
-                        let desired = if let Some(axis) = normalize(cross(cur_dir, rest_dir)) {
-                            rotate_axis(cur_dir, axis, ang - d.max_swing)
-                        } else {
-                            let refv = if rest_dir[0].abs() < 0.9 {
-                                [1.0, 0.0, 0.0]
+        for _sub in 0..SUBSTEPS {
+            for i in 0..count {
+                let d = &dyns[i];
+                let old_p = pos[i];
+                let head = heads[i];
+                let anchor = anchors[i];
+                let rest_dir = normalize(arms[i]);
+                let mut target = anchor;
+                let ps = parent_slot[i];
+                if ps >= 0 && (ps as usize) < count {
+                    let pj = ps as usize;
+                    target = add(anchor, sub(pos[pj], anchors[pj]));
+                }
+                let eff_drag = (d.drag_base * drag_scale).clamp(0.02, 0.98);
+                let keep = (1.0 - eff_drag).powf(keep_power);
+                let eff_stiff = (d.stiffness * stiffness_scale).clamp(0.0, 200.0);
+                let mut vel = sub(old_p, prev[i]);
+                if d.lever_len > 1e-5 {
+                    let max_in = d.lever_len * 0.18;
+                    let vl = len(vel);
+                    if vl > max_in && vl.is_finite() {
+                        vel = scale(vel, max_in / vl);
+                    }
+                }
+                vel = scale(vel, keep);
+                let spring = scale(sub(target, old_p), eff_stiff * step_force);
+                let mut ext = [0.0, -gravity_mag * gravity_scale, 0.0];
+                if wind_mag > 1e-4 {
+                    let gust = 0.5
+                        + 0.5
+                            * (0.65 * (time_sec * 2.3 + i as f32 * 1.17).sin()
+                                + 0.35 * (time_sec * 5.1 + i as f32 * 0.73).sin());
+                    let accel = wind_mag * (0.55 + 0.90 * gust) * 0.85 * gravity_mag / 0.25;
+                    ext[0] += wind_dir[0] * accel;
+                    ext[1] += wind_dir[1] * accel;
+                    ext[2] += wind_dir[2] * accel;
+                }
+                let grav = scale(ext, step_force);
+                let mut next = add(add(old_p, vel), add(spring, grav));
+                if let Some(rest_dir) = rest_dir {
+                    if d.lever_len > 1e-5 {
+                        next = limit_direction(head, next, rest_dir, d.lever_len, d);
+                    }
+                }
+                let pre_col = next;
+                let prev_tail = old_p;
+                if !colliders.is_empty() {
+                    for _pass in 0..COLLISION_PASSES {
+                        let mut pushed_any = false;
+                        for ci in 0..colliders.len() {
+                            let c = &colliders[ci];
+                            if c.radius <= 0.0 {
+                                continue;
+                            }
+                            if d.group >= 16 || c.group >= 16 || d.group == c.group {
+                                continue;
+                            }
+                            if c.slot == i as i32 || c.bone == d.bone {
+                                continue;
+                            }
+                            if (d.mask & (1u16 << c.group)) == 0
+                                || (c.mask & (1u16 << d.group)) == 0
+                            {
+                                continue;
+                            }
+                            let (center, cap_end) = if c.slot >= 0 {
+                                let slot = c.slot as usize;
+                                if slot >= count {
+                                    continue;
+                                }
+                                let center = pos[slot];
+                                let end = match c.half {
+                                    Some(h) => add(center, rotate(last.1[c.bone], h)),
+                                    None => center,
+                                };
+                                (center, end)
                             } else {
-                                [0.0, 1.0, 0.0]
+                                col_static[ci]
                             };
-                            let axis = normalize(cross(rest_dir, refv)).unwrap_or([1.0, 0.0, 0.0]);
-                            rotate_axis(rest_dir, axis, d.max_swing)
-                        };
-                        next = add(heads[i], scale(desired, cl));
+                            let keep_dist = c.radius + d.radius;
+                            if keep_dist <= 1e-6 {
+                                continue;
+                            }
+                            let check_mid = d.lever_len > keep_dist * 0.45;
+                            let start_s = if check_mid { 0 } else { 1 };
+                            for s in start_s..2 {
+                                let frac = if s == 0 { 0.70 } else { 1.0 };
+                                let sample = if s == 1 {
+                                    next
+                                } else {
+                                    add(head, scale(sub(next, head), frac))
+                                };
+                                let near = if c.half.is_some() {
+                                    nearest_on_segment(center, cap_end, sample)
+                                } else {
+                                    center
+                                };
+                                let apart = sub(sample, near);
+                                let dist_sq = dot(apart, apart);
+                                if dist_sq >= keep_dist * keep_dist {
+                                    continue;
+                                }
+                                let dist = if dist_sq > 1e-10 { dist_sq.sqrt() } else { 0.0 };
+                                let prev_sample = if s == 1 {
+                                    prev_tail
+                                } else {
+                                    add(head, scale(sub(prev_tail, head), frac))
+                                };
+                                let prev_near = if c.half.is_some() {
+                                    nearest_on_segment(center, cap_end, prev_sample)
+                                } else {
+                                    center
+                                };
+                                let prev_apart = sub(prev_sample, prev_near);
+                                let prev_sq = dot(prev_apart, prev_apart);
+                                let push_dir = if prev_sq > (keep_dist * 0.5) * (keep_dist * 0.5)
+                                    && dot(apart, prev_apart) < 0.0
+                                {
+                                    normalize(prev_apart).unwrap_or([0.0, 1.0, 0.0])
+                                } else if dist > 1e-5 {
+                                    scale(apart, 1.0 / dist)
+                                } else {
+                                    normalize(add(sub(sample, head), [0.0, 1e-5, 0.0]))
+                                        .unwrap_or([0.0, 1.0, 0.0])
+                                };
+                                if s == 0 {
+                                    let nudged = add(next, scale(push_dir, keep_dist - dist));
+                                    if let Some(dir) = normalize(sub(nudged, head)) {
+                                        next = add(head, scale(dir, d.lever_len));
+                                    } else {
+                                        next = nudged;
+                                    }
+                                } else {
+                                    let pushed = add(near, scale(push_dir, keep_dist));
+                                    if let Some(dir) = normalize(sub(pushed, head)) {
+                                        next = add(head, scale(dir, d.lever_len));
+                                    } else {
+                                        next = pushed;
+                                    }
+                                }
+                                pushed_any = true;
+                            }
+                        }
+                        if !pushed_any {
+                            break;
+                        }
                     }
                 }
-            }
-            let mut new_prev = old_p;
-            for &(center, radius, group, mask, slot, col_bone) in &collider_world {
-                if slot == i as i32 || col_bone == d.bone {
-                    continue;
-                }
-                if d.group >= 16 || group >= 16 || d.group == group {
-                    continue;
-                }
-                if (d.mask & (1u16 << group)) == 0 || (mask & (1u16 << d.group)) == 0 {
-                    continue;
-                }
-                let r = radius + d.radius;
-                let diff = sub(next, center);
-                let dist = len(diff);
-                if dist < r {
-                    let nrm = normalize(diff).unwrap_or([0.0, 1.0, 0.0]);
-                    let pushed = add(center, scale(nrm, r));
-                    let mut v = sub(next, old_p);
-                    let vn = dot(v, nrm);
-                    if vn < 0.0 {
-                        v = sub(v, scale(nrm, vn));
+                if d.lever_len > 1e-5 {
+                    let cur = sub(next, head);
+                    let cur_len = len(cur);
+                    if (cur_len - d.lever_len).abs() > 1e-5 {
+                        if let Some(dir) = normalize(cur) {
+                            next = add(head, scale(dir, d.lever_len));
+                        } else {
+                            next = anchor;
+                        }
                     }
-                    next = pushed;
-                    new_prev = sub(next, v);
                 }
-            }
-            if next.iter().all(|x| x.is_finite()) {
-                prev[i] = new_prev;
-                pos[i] = next;
+                let hit = dist_sq(next, pre_col) > 1e-10;
+                let mut actual_disp = sub(next, old_p);
+                if hit {
+                    actual_disp = scale(actual_disp, 0.25);
+                }
+                if d.lever_len > 1e-5 {
+                    let max_out = d.lever_len * 0.14;
+                    let dl = len(actual_disp);
+                    if dl > max_out && dl.is_finite() {
+                        actual_disp = scale(actual_disp, max_out / dl);
+                    }
+                }
+                let new_prev = sub(next, actual_disp);
+                if next.iter().all(|x| x.is_finite()) && new_prev.iter().all(|x| x.is_finite()) {
+                    prev[i] = new_prev;
+                    pos[i] = next;
+                } else {
+                    prev[i] = anchor;
+                    pos[i] = anchor;
+                }
             }
         }
     }

@@ -1044,7 +1044,7 @@ fn inflate_zlib(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(out))
 }
 
-fn embedded_text(data: &str) -> Result<String, String> {
+pub(super) fn embedded_text(data: &str) -> Result<String, String> {
     if data.len() > MAX_EMBEDDED_SOURCE {
         return Err("EmbeddedMeshData exceeds source size limit".to_string());
     }

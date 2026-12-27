@@ -1291,7 +1291,7 @@ pub(super) fn apply(
     local: u64,
     duration: u64,
 ) -> Result<(), String> {
-    let scene: Vec<(u64, Vec<Draw>)> = Vec::new();
+    let scene = Scene::default();
     let maps = BTreeMap::new();
     apply_with(draws, effect, local, duration, &scene, &maps)
 }
@@ -1307,7 +1307,7 @@ pub(super) fn apply_with(
     effect: &Value,
     local: u64,
     duration: u64,
-    scene: &[(u64, Vec<Draw>)],
+    scene: &Scene,
     maps: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     let root = unwrap_params(effect);
@@ -1462,7 +1462,7 @@ fn apply_modifier_draws(
     mods: &[Mod],
     local: u64,
     duration: u64,
-    scene: &[(u64, Vec<Draw>)],
+    scene: &Scene,
     maps: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     let mut mesh = from_draws(draws);
@@ -1481,7 +1481,7 @@ fn apply_modifier_draws(
             // Preserve stack order: hand the current mesh to the geometry
             // node evaluator as draws, then continue with the result.
             *draws = to_draws(&mesh);
-            super::nodes::apply(draws, &m.geometry_nodes, local, duration)?;
+            super::nodes::evaluate(draws, &m.geometry_nodes, local, duration, scene)?;
             mesh = from_draws(draws);
             continue;
         }
@@ -1490,7 +1490,14 @@ fn apply_modifier_draws(
         }
         let before = mesh.tris.len();
         let requester = mesh.surfaces.first().and_then(|s| draw_world(&s.template));
-        let next = apply_one(&mesh, m, scene, maps, requester.as_ref(), &mut images);
+        let next = apply_one(
+            &mesh,
+            m,
+            &scene.objects,
+            maps,
+            requester.as_ref(),
+            &mut images,
+        );
         if next.tris.len() > before && next.tris.len() > MAX_FACES {
             // Upstream stops evaluating the stack once a growing modifier
             // exceeds the output budget.
@@ -1884,12 +1891,12 @@ fn apply_solidify(mesh: &Mesh, m: &Mod) -> Mesh {
 // ── Array ───────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy)]
-struct Mat {
-    m: [[f32; 4]; 4],
+pub(super) struct Mat {
+    pub(super) m: [[f32; 4]; 4],
 }
 
 impl Mat {
-    fn identity() -> Self {
+    pub(super) fn identity() -> Self {
         Self {
             m: [
                 [1.0, 0.0, 0.0, 0.0],
@@ -1940,7 +1947,7 @@ impl Mat {
         r.m[1][1] = c;
         r
     }
-    fn mul(self, b: Self) -> Self {
+    pub(super) fn mul(self, b: Self) -> Self {
         let mut out = [[0.0f32; 4]; 4];
         for i in 0..4 {
             for j in 0..4 {
@@ -1953,14 +1960,14 @@ impl Mat {
         }
         Self { m: out }
     }
-    fn point(self, p: V3) -> V3 {
+    pub(super) fn point(self, p: V3) -> V3 {
         [
             p[0] * self.m[0][0] + p[1] * self.m[1][0] + p[2] * self.m[2][0] + self.m[3][0],
             p[0] * self.m[0][1] + p[1] * self.m[1][1] + p[2] * self.m[2][1] + self.m[3][1],
             p[0] * self.m[0][2] + p[1] * self.m[1][2] + p[2] * self.m[2][2] + self.m[3][2],
         ]
     }
-    fn normal(self, n: V3) -> V3 {
+    pub(super) fn normal(self, n: V3) -> V3 {
         [
             n[0] * self.m[0][0] + n[1] * self.m[1][0] + n[2] * self.m[2][0],
             n[0] * self.m[0][1] + n[1] * self.m[1][1] + n[2] * self.m[2][1],
@@ -1974,7 +1981,7 @@ impl Mat {
             + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
     }
     /// Inverse of the row-vector affine transform `p' = p * self`.
-    fn inverse(self) -> Option<Self> {
+    pub(super) fn inverse(self) -> Option<Self> {
         let a = self.m;
         let det = self.det3();
         if !det.is_finite() || det.abs() < 1e-8 {
@@ -2013,7 +2020,7 @@ impl Mat {
 }
 
 /// Row-vector world matrix from a draw's `params` (matching `gpu::model_matrix`).
-fn draw_world(draw: &Draw) -> Option<Mat> {
+pub(super) fn draw_world(draw: &Draw) -> Option<Mat> {
     let p = &draw.params;
     let t = [p[0][0], p[0][1], p[0][2]];
     let mut s = [p[1][0], p[1][1], p[1][2]];
@@ -4504,6 +4511,18 @@ fn apply_boolean(
     let Some(target) = resolve_target(m, unit, requester, scene) else {
         return mesh.clone();
     };
+    combine(mesh, target, op)
+}
+
+pub(super) fn boolean(a: &mut Vec<Draw>, b: &[Draw], op: i32) -> Result<(), String> {
+    if a.iter().chain(b).map(|d| d.mesh.len() / 3).sum::<usize>() > MAX_FACES {
+        return Err("MeshBoolean exceeds triangle budget".into());
+    }
+    *a = to_draws(&combine(&from_draws(a), from_draws(b), op));
+    Ok(())
+}
+
+fn combine(mesh: &Mesh, target: Mesh, op: i32) -> Mesh {
     if target.tris.is_empty() && mesh.tris.is_empty() {
         return mesh.clone();
     }
@@ -5651,7 +5670,10 @@ mod tests {
         set_world(&mut requester, [10.0, 0.0, 0.0], [1.0; 3], [0.0; 3]);
         let mut target = cube_draw(1.0);
         set_world(&mut target, [12.0, 0.0, 0.0], [1.0; 3], [0.0; 3]);
-        let scene = vec![(7u64, vec![target])];
+        let scene = Scene {
+            objects: vec![(7u64, vec![target])],
+            ..Default::default()
+        };
         let effect = json!({"Modifiers": [{
             "$type": "D3DBooleanModifier", "Operation": 1,
             "TargetSource": 0, "TargetLayer": 7
@@ -5673,7 +5695,10 @@ mod tests {
 
         let mut bad = cube_draw(1.0);
         bad.params[0][0] = f32::NAN;
-        let bad_scene = vec![(7u64, vec![bad])];
+        let bad_scene = Scene {
+            objects: vec![(7u64, vec![bad])],
+            ..Default::default()
+        };
         let mut draws = vec![requester];
         apply_with(&mut draws, &effect, 0, 1, &bad_scene, &BTreeMap::new()).unwrap();
         assert_eq!(tris_of(&draws[0]).len(), 12);
@@ -5685,7 +5710,10 @@ mod tests {
         set_world(&mut requester, [0.0, 0.0, 5.0], [1.0; 3], [0.0; 3]);
         let mut target = cube_draw(1.0);
         set_world(&mut target, [0.0, 0.0, 5.0], [1.0; 3], [0.0; 3]);
-        let scene = vec![(3u64, vec![target])];
+        let scene = Scene {
+            objects: vec![(3u64, vec![target])],
+            ..Default::default()
+        };
         let effect = json!({"Modifiers": [{
             "$type": "D3DShrinkwrapModifier", "Mode": 0, "Snap": 0,
             "TargetSource": 0, "TargetLayer": 3, "Offset": 0.0, "Mix": 1.0
@@ -5712,7 +5740,15 @@ mod tests {
 
         // The raw path exists, but without a maps entry it must not be opened.
         let mut draws = vec![quad_draw(0.1, 0.1, 0.9, 0.9, 0.0)];
-        apply_with(&mut draws, &effect, 0, 1, &[], &BTreeMap::new()).unwrap();
+        apply_with(
+            &mut draws,
+            &effect,
+            0,
+            1,
+            &Scene::default(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
         for v in draws[0].mesh.iter() {
             assert!(close(v[2], 0.0));
         }
@@ -5720,7 +5756,7 @@ mod tests {
         let mut maps = BTreeMap::new();
         maps.insert(raw.clone(), raw.clone());
         let mut draws = vec![quad_draw(0.1, 0.1, 0.9, 0.9, 0.0)];
-        apply_with(&mut draws, &effect, 0, 1, &[], &maps).unwrap();
+        apply_with(&mut draws, &effect, 0, 1, &Scene::default(), &maps).unwrap();
         for v in draws[0].mesh.iter() {
             assert!(close(v[2], 0.5));
         }

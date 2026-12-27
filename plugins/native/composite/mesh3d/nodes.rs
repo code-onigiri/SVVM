@@ -2,11 +2,12 @@
 //!
 //! Native port of `Viewport3D/GeometryNodes/GeometryNodeEvaluator.cs`: only the
 //! subgraph reachable from the group output is evaluated, in topological order,
-//! so cycles and long chains cannot recurse without bound. Nodes needing scene
-//! context (other layers, audio, camera, layer textures, boolean solving) are
-//! rejected with descriptive errors when reachable.
+//! so cycles and long chains cannot recurse without bound.
+#[path = "node_scene.rs"]
+mod scene;
 use super::*;
 use serde_json::{Map, Value};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 const MAX_SOURCE: usize = 4 << 20;
 const MAX_NODES: usize = 512;
@@ -15,6 +16,8 @@ const MAX_FACES: usize = 120_000;
 const MAX_VERTS: usize = 150_000;
 const MAX_POINTS: usize = 4000;
 const MAX_DEPTH: i32 = 64;
+// ponytail: shared per-apply proximity check budget; add a BVH if large targets need full accuracy.
+const PROX_BUDGET: usize = 2_000_000;
 const FPS: f32 = 30.0;
 const DEG: f32 = std::f32::consts::PI / 180.0;
 const TAU: f32 = std::f32::consts::TAU;
@@ -701,7 +704,7 @@ fn parse_graph(data: &Value) -> Result<Option<Graph>, String> {
         let Some(to_id) = get_ci(eo, "ToNodeId").and_then(as_i32) else {
             continue;
         };
-        if from_id == to_id || !nodes.contains_key(&from_id) || !nodes.contains_key(&to_id) {
+        if !nodes.contains_key(&from_id) || !nodes.contains_key(&to_id) {
             continue;
         }
         let (Some(Value::String(fs)), Some(Value::String(ts))) =
@@ -805,6 +808,11 @@ enum Def {
 fn def(kind: u32, s: &str) -> Def {
     use Def::*;
     match (kind, s) {
+        (112, "gain") => F(1.5),
+        (112, "band") => F(0.2),
+        (112, "wavepos") => F(0.5),
+        (324, "enable") => B(true),
+        (503, "scale") => F(1.),
         (200, "size") => V(O),
         (200, "verticesx" | "verticesy" | "verticesz") => I(2),
         (201, "segments") => I(24),
@@ -833,11 +841,29 @@ fn def(kind: u32, s: &str) -> Def {
         (300, "scale") => V(O),
         (302, "selection") => B(true),
         (302, "position" | "offset") => V(Z),
+        (303, "level") => I(1),
+        (304, "selection" | "individual") => B(true),
+        (304, "offsetscale") => F(0.25),
         (305, "selection" | "shadesmooth") => B(true),
+        (306, "selection") => B(true),
+        (307, "selection") => B(true),
+        (307, "materialindex") => I(0),
+        (309, "thickness") => F(0.08),
+        (309, "offset") => F(0.),
         (310, "angle") => F(45.),
         (313, "radius") => F(0.08),
         (313, "resolution") => I(12),
         (313, "fillcaps") => B(true),
+        (314, "selection") => B(false),
+        (315, "selection") => B(true),
+        (315, "scale") => F(0.85),
+        (318, "sourceposition") => V(Z),
+        (319, "count") => I(32),
+        (319, "length") => F(0.1),
+        (320, "selection") => B(true),
+        (320, "radius") => F(0.08),
+        (321, "distance") => F(0.001),
+        (322, "selection") => B(true),
         (400, "count") => I(50),
         (400, "seed") => I(0),
         (401, "selection") => B(true),
@@ -856,6 +882,9 @@ fn def(kind: u32, s: &str) -> Def {
         (502, "randomness") => F(1.),
         (600, "a") => F(0.),
         (600, "b") => F(1.),
+        (606, "fac") => F(0.5),
+        (608, "vector") => V([0., 1., 0.]),
+        (608, "factor") => F(1.),
         (601, "value") => F(0.5),
         (601, "frommin" | "tomin") => F(0.),
         (601, "frommax" | "tomax") => F(1.),
@@ -951,10 +980,16 @@ struct FC {
     t: Time,
 }
 struct Ctx<'a> {
+    scene: &'a Scene,
+    world: deform::Mat,
+    inverse: deform::Mat,
+    unit: f32,
+    paths: HashMap<i32, (V3, V3)>,
     graph: &'a Graph,
     input: Geo,
     cache: HashMap<(i32, String), Geo>,
     time: Time,
+    budget: Cell<usize>,
 }
 fn has_link(ctx: &Ctx, id: i32, sock: &str) -> bool {
     ctx.graph.in_links.contains_key(&(id, nk(sock)))
@@ -1280,6 +1315,276 @@ fn voro_s(ctx: &Ctx, node: &Node, f: FC, d: i32) -> f32 {
         fi(ctx, node, "Randomness", f, d).clamp(0., 1.),
     )
 }
+fn linked_geo<'a>(ctx: &'a Ctx, id: i32, sock: &str) -> Option<&'a Geo> {
+    let (fid, fs) = link_of(ctx, id, sock)?;
+    ctx.cache.get(&(*fid, fs.clone()))
+}
+fn geo_bounds(geo: &Geo) -> (V3, V3) {
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    let mut any = false;
+    for v in &geo.vs {
+        for i in 0..3 {
+            lo[i] = lo[i].min(v.p[i]);
+            hi[i] = hi[i].max(v.p[i]);
+        }
+        any = true;
+    }
+    for p in &geo.pts {
+        for i in 0..3 {
+            lo[i] = lo[i].min(p.p[i]);
+            hi[i] = hi[i].max(p.p[i]);
+        }
+        any = true;
+    }
+    if any { (lo, hi) } else { (Z, Z) }
+}
+fn closest_on_tri(p: V3, a: V3, b: V3, c: V3) -> V3 {
+    let (ab, ac, ap) = (vs(b, a), vs(c, a), vs(p, a));
+    let (d1, d2) = (vd(ab, ap), vd(ac, ap));
+    if d1 <= 0. && d2 <= 0. {
+        return a;
+    }
+    let bp = vs(p, b);
+    let (d3, d4) = (vd(ab, bp), vd(ac, bp));
+    if d3 >= 0. && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0. && d1 >= 0. && d3 <= 0. {
+        return va(a, vm(ab, d1 / (d1 - d3)));
+    }
+    let cp = vs(p, c);
+    let (d5, d6) = (vd(ab, cp), vd(ac, cp));
+    if d6 >= 0. && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0. && d2 >= 0. && d6 <= 0. {
+        return va(a, vm(ac, d2 / (d2 - d6)));
+    }
+    let vaa = d3 * d6 - d5 * d4;
+    if vaa <= 0. && (d4 - d3) >= 0. && (d5 - d6) >= 0. {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return va(b, vm(vs(c, b), w));
+    }
+    let denom = 1. / (vaa + vb + vc);
+    va(a, va(vm(ab, vb * denom), vm(ac, vc * denom)))
+}
+fn proximity(ctx: &Ctx, node: &Node, f: FC, depth: i32) -> (V3, f32) {
+    let Some(tg) = linked_geo(ctx, node.id, "Target") else {
+        return (f.p, 0.);
+    };
+    let src = if has_link(ctx, node.id, "SourcePosition") {
+        vi(ctx, node, "SourcePosition", f, depth)
+    } else {
+        f.p
+    };
+    let points_only = node
+        .str("TargetElement", "Faces")
+        .eq_ignore_ascii_case("Points");
+    let mut budget = ctx.budget.get();
+    let (mut best, mut best_d2, mut found) = (src, f32::MAX, false);
+    if !points_only && !tg.fs.is_empty() {
+        for face in &tg.fs {
+            if budget == 0 {
+                ctx.budget.set(0);
+                return if found {
+                    (best, best_d2.sqrt())
+                } else {
+                    (src, 0.)
+                };
+            }
+            budget -= 1;
+            let ids = face.v;
+            if ids.iter().any(|&i| i as usize >= tg.vs.len()) {
+                continue;
+            }
+            let cp = closest_on_tri(
+                src,
+                tg.vs[ids[0] as usize].p,
+                tg.vs[ids[1] as usize].p,
+                tg.vs[ids[2] as usize].p,
+            );
+            let d = vs(src, cp);
+            let d2 = vd(d, d);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = cp;
+                found = true;
+            }
+        }
+        ctx.budget.set(budget);
+        return if found {
+            (best, best_d2.sqrt())
+        } else {
+            (src, 0.)
+        };
+    }
+    for p in tg.pts.iter().map(|p| p.p).chain(tg.vs.iter().map(|v| v.p)) {
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+        let d = vs(src, p);
+        let d2 = vd(d, d);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = p;
+            found = true;
+        }
+    }
+    ctx.budget.set(budget);
+    if found {
+        (best, best_d2.sqrt())
+    } else {
+        (src, 0.)
+    }
+}
+fn qslerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let mut b = b;
+    let mut dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if dot < 0. {
+        dot = -dot;
+        b = [-b[0], -b[1], -b[2], -b[3]];
+    }
+    if dot > 0.9995 {
+        return qnorm([
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+            a[3] + (b[3] - a[3]) * t,
+        ]);
+    }
+    let theta = dot.clamp(-1., 1.).acos();
+    let sin_t = theta.sin();
+    if sin_t.abs() < 1e-6 {
+        return a;
+    }
+    let (w0, w1) = (((1. - t) * theta).sin() / sin_t, (t * theta).sin() / sin_t);
+    qnorm([
+        a[0] * w0 + b[0] * w1,
+        a[1] * w0 + b[1] * w1,
+        a[2] * w0 + b[2] * w1,
+        a[3] * w0 + b[3] * w1,
+    ])
+}
+fn align_euler(ctx: &Ctx, node: &Node, f: FC, depth: i32) -> V3 {
+    let dir = vi(ctx, node, "Vector", f, depth);
+    let factor = fi(ctx, node, "Factor", f, depth).clamp(0., 1.);
+    let src_axis = match node.str("Axis", "Y").as_str() {
+        "X" => UX,
+        "Z" => UZ,
+        _ => UY,
+    };
+    let dst_axis = vn(dir, src_axis);
+    let q = qbetween(src_axis, dst_axis);
+    let q = if factor < 1. {
+        qslerp([0., 0., 0., 1.], q, factor)
+    } else {
+        q
+    };
+    qeuler(qnorm(q))
+}
+struct RampStop {
+    pos: f32,
+    br: f32,
+    col: V3,
+}
+fn ramp_stops(raw: &str) -> Vec<RampStop> {
+    let mut out = Vec::new();
+    for item in raw.split(';').filter(|s| !s.trim().is_empty()) {
+        let parts: Vec<&str> = item.split(':').collect();
+        let parse = |i: usize| {
+            parts
+                .get(i)
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|x| x.is_finite())
+        };
+        let rgb = if parts.len() >= 4 {
+            match (parse(0), parse(1), parse(2), parse(3)) {
+                (Some(p), Some(r), Some(g), Some(b)) => {
+                    let (r, g, b) = (r.clamp(0., 1.), g.clamp(0., 1.), b.clamp(0., 1.));
+                    Some(RampStop {
+                        pos: p.clamp(0., 1.),
+                        br: 0.2126 * r + 0.7152 * g + 0.0722 * b,
+                        col: [r, g, b],
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(stop) = rgb {
+            out.push(stop);
+        } else if parts.len() >= 2 {
+            if let (Some(p), Some(v)) = (parse(0), parse(1)) {
+                let v = v.clamp(0., 1.);
+                out.push(RampStop {
+                    pos: p.clamp(0., 1.),
+                    br: v,
+                    col: [v; 3],
+                });
+            }
+        }
+    }
+    if out.is_empty() {
+        return vec![
+            RampStop {
+                pos: 0.,
+                br: 0.,
+                col: [0.; 3],
+            },
+            RampStop {
+                pos: 1.,
+                br: 1.,
+                col: [1.; 3],
+            },
+        ];
+    }
+    out.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+    out
+}
+fn color_ramp(ctx: &Ctx, node: &Node, f: FC, depth: i32) -> (f32, V3) {
+    let fac = fi(ctx, node, "Fac", f, depth);
+    let stops = ramp_stops(&node.str("RampStops", ""));
+    let interp = node.str("Interpolation", "Linear");
+    let ff = fac.clamp(0., 1.);
+    let first = &stops[0];
+    if ff <= first.pos || stops.len() == 1 {
+        return (first.br, first.col);
+    }
+    let last = &stops[stops.len() - 1];
+    if ff >= last.pos {
+        return (last.br, last.col);
+    }
+    for i in 0..stops.len() - 1 {
+        let (a, b) = (&stops[i], &stops[i + 1]);
+        if ff <= b.pos {
+            if interp.eq_ignore_ascii_case("Constant") {
+                return (a.br, a.col);
+            }
+            let span = b.pos - a.pos;
+            let mut t = if span > 1e-6 {
+                ((ff - a.pos) / span).clamp(0., 1.)
+            } else {
+                0.
+            };
+            if interp.eq_ignore_ascii_case("Ease") {
+                t = t * t * (3. - 2. * t);
+            }
+            return (
+                a.br + (b.br - a.br) * t,
+                [
+                    a.col[0] + (b.col[0] - a.col[0]) * t,
+                    a.col[1] + (b.col[1] - a.col[1]) * t,
+                    a.col[2] + (b.col[2] - a.col[2]) * t,
+                ],
+            );
+        }
+    }
+    (last.br, last.col)
+}
 fn eval_f32(ctx: &Ctx, id: i32, socket: &str, f: FC, depth: i32) -> f32 {
     if depth > MAX_DEPTH {
         return 0.;
@@ -1288,6 +1593,23 @@ fn eval_f32(ctx: &Ctx, id: i32, socket: &str, f: FC, depth: i32) -> f32 {
         return 0.;
     };
     match node.kind {
+        110 | 113 | 324 => {
+            let v = scene::vector(ctx, node, socket, f, depth);
+            if node.kind == 113 && socket == "distance" {
+                vdist(f.p, v)
+            } else {
+                avg(v)
+            }
+        }
+        112 => scene::sound(ctx, node, socket, f, depth),
+        503 => {
+            let [r, g, b, a] = scene::sample(ctx, node, f, depth);
+            if socket == "alpha" {
+                a
+            } else {
+                0.2126 * r + 0.7152 * g + 0.0722 * b
+            }
+        }
         102 => match socket {
             "frame" => f.t.frame,
             "progress" => f.t.progress,
@@ -1423,6 +1745,15 @@ fn eval_f32(ctx: &Ctx, id: i32, socket: &str, f: FC, depth: i32) -> f32 {
             }
         }
         103 | 104 | 108 | 111 | 400 => avg(eval_vec(ctx, id, socket, f, depth)),
+        317 | 608 => avg(eval_vec(ctx, id, socket, f, depth)),
+        318 => {
+            let (pos, dist) = proximity(ctx, node, f, depth);
+            if socket == "position" { avg(pos) } else { dist }
+        }
+        606 => {
+            let (val, col) = color_ramp(ctx, node, f, depth);
+            if socket == "color" { avg(col) } else { val }
+        }
         _ => 0.,
     }
 }
@@ -1434,6 +1765,16 @@ fn eval_vec(ctx: &Ctx, id: i32, socket: &str, f: FC, depth: i32) -> V3 {
         return Z;
     };
     match node.kind {
+        110 | 113 | 324 => scene::vector(ctx, node, socket, f, depth),
+        112 => [scene::sound(ctx, node, socket, f, depth); 3],
+        503 => {
+            let [r, g, b, a] = scene::sample(ctx, node, f, depth);
+            match socket {
+                "alpha" => [a; 3],
+                "value" => [0.2126 * r + 0.7152 * g + 0.0722 * b; 3],
+                _ => [r, g, b],
+            }
+        }
         103 => f.p,
         104 => f.n,
         111 => [f.uv[0], f.uv[1], 0.],
@@ -1531,6 +1872,21 @@ fn eval_vec(ctx: &Ctx, id: i32, socket: &str, f: FC, depth: i32) -> V3 {
                 f.n
             }
         }
+        317 => {
+            let (lo, hi) = linked_geo(ctx, node.id, "Geometry")
+                .map(geo_bounds)
+                .unwrap_or((Z, Z));
+            if socket == "max" { hi } else { lo }
+        }
+        318 => {
+            let (pos, dist) = proximity(ctx, node, f, depth);
+            if socket == "distance" { [dist; 3] } else { pos }
+        }
+        606 => {
+            let (val, col) = color_ramp(ctx, node, f, depth);
+            if socket == "value" { [val; 3] } else { col }
+        }
+        608 => align_euler(ctx, node, f, depth),
         _ => [eval_f32(ctx, id, socket, f, depth); 3],
     }
 }
@@ -1742,7 +2098,847 @@ fn prim_circle(verts: i32, r: f32, mats: Vec<Draw>) -> Geo {
     g.recalc();
     g
 }
-fn eval_geo_node(ctx: &mut Ctx, node: &Node) -> Result<Geo, String> {
+fn prim_uvsphere(seg: i32, rings: i32, r: f32, mats: Vec<Draw>) -> Geo {
+    let mut g = Geo {
+        mats,
+        ..Default::default()
+    };
+    let (segs, rc) = (seg.clamp(3, 64), rings.clamp(3, 48));
+    let top = g.vs.len() as u32;
+    addv(&mut g, [0., r, 0.], [0.5, 0.], Z);
+    let grid = g.vs.len() as u32;
+    for rr in 1..rc {
+        let phi = std::f32::consts::PI * rr as f32 / rc as f32;
+        let (y, rad) = (phi.cos() * r, phi.sin() * r);
+        for s in 0..segs {
+            let th = TAU * s as f32 / segs as f32;
+            addv(
+                &mut g,
+                [th.cos() * rad, y, -th.sin() * rad],
+                [s as f32 / segs as f32, rr as f32 / rc as f32],
+                Z,
+            );
+        }
+    }
+    let bot = g.vs.len() as u32;
+    addv(&mut g, [0., -r, 0.], [0.5, 1.], Z);
+    for s in 0..segs {
+        let s1 = (s + 1) % segs;
+        pusht(&mut g, top, grid + s as u32, grid + s1 as u32, 0, true);
+    }
+    for rr in 0..rc - 2 {
+        let row0 = grid + (rr * segs) as u32;
+        let row1 = grid + ((rr + 1) * segs) as u32;
+        for s in 0..segs {
+            let s1 = (s + 1) % segs;
+            pushq(
+                &mut g,
+                row0 + s as u32,
+                row1 + s as u32,
+                row1 + s1 as u32,
+                row0 + s1 as u32,
+                0,
+                true,
+            );
+        }
+    }
+    let last = grid + ((rc - 2) * segs) as u32;
+    for s in 0..segs {
+        let s1 = (s + 1) % segs;
+        pusht(&mut g, bot, last + s1 as u32, last + s as u32, 0, true);
+    }
+    g.recalc();
+    g
+}
+fn prim_icosphere(sub: i32, r: f32, mats: Vec<Draw>) -> Geo {
+    let mut g = Geo {
+        mats,
+        ..Default::default()
+    };
+    let t = (1. + 5f32.sqrt()) * 0.5;
+    let raw = [
+        [-1., t, 0.],
+        [1., t, 0.],
+        [-1., -t, 0.],
+        [1., -t, 0.],
+        [0., -1., t],
+        [0., 1., t],
+        [0., -1., -t],
+        [0., 1., -t],
+        [t, 0., -1.],
+        [t, 0., 1.],
+        [-t, 0., -1.],
+        [-t, 0., 1.],
+    ];
+    let uv_of = |d: V3| -> V2 {
+        [
+            (-d[2]).atan2(d[0]) / (2. * std::f32::consts::PI) + 0.5,
+            d[1].clamp(-1., 1.).acos() / std::f32::consts::PI,
+        ]
+    };
+    for d in raw {
+        let d = vn(d, UY);
+        addv(&mut g, vm(d, r), uv_of(d), d);
+    }
+    let mut tris: Vec<[u32; 3]> = vec![
+        [0, 11, 5],
+        [0, 5, 1],
+        [0, 1, 7],
+        [0, 7, 10],
+        [0, 10, 11],
+        [1, 5, 9],
+        [5, 11, 4],
+        [11, 10, 2],
+        [10, 7, 6],
+        [7, 1, 8],
+        [3, 9, 4],
+        [3, 4, 2],
+        [3, 2, 6],
+        [3, 6, 8],
+        [3, 8, 9],
+        [4, 9, 5],
+        [2, 4, 11],
+        [6, 2, 10],
+        [8, 6, 7],
+        [9, 8, 1],
+    ];
+    let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
+    for _ in 0..sub.clamp(0, 4) {
+        let mut next = Vec::with_capacity(tris.len() * 4);
+        for &[a, b, c] in &tris {
+            let mut mid = |x: u32, y: u32| -> u32 {
+                let key = if x < y { (x, y) } else { (y, x) };
+                if let Some(&m) = mids.get(&key) {
+                    return m;
+                }
+                let d = vn(va(g.vs[x as usize].p, g.vs[y as usize].p), UY);
+                let id = g.vs.len() as u32;
+                addv(&mut g, vm(d, r), uv_of(d), d);
+                mids.insert(key, id);
+                id
+            };
+            let ab = mid(a, b);
+            let bc = mid(b, c);
+            let ca = mid(c, a);
+            next.push([a, ab, ca]);
+            next.push([b, bc, ab]);
+            next.push([c, ca, bc]);
+            next.push([ab, bc, ca]);
+        }
+        tris = next;
+    }
+    for &[a, b, c] in &tris {
+        let (pa, pb, pc) = (g.vs[a as usize].p, g.vs[b as usize].p, g.vs[c as usize].p);
+        let centroid = vm(va(va(pa, pb), pc), 1. / 3.);
+        let (v1, v2) = if vd(vc(vs(pb, pa), vs(pc, pa)), centroid) < 0. {
+            (c, b)
+        } else {
+            (b, c)
+        };
+        pusht(&mut g, a, v1, v2, 0, true);
+    }
+    g.recalc();
+    g
+}
+fn prim_cylinder(verts: i32, r: f32, h: f32, mats: Vec<Draw>) -> Geo {
+    let mut g = Geo {
+        mats,
+        ..Default::default()
+    };
+    let segs = verts.clamp(3, 64);
+    let (hh, rr) = (h * 0.5, r);
+    let top = g.vs.len() as u32;
+    for s in 0..segs {
+        let th = TAU * s as f32 / segs as f32;
+        addv(
+            &mut g,
+            [th.cos() * rr, hh, -th.sin() * rr],
+            [s as f32 / segs as f32, 0.],
+            Z,
+        );
+    }
+    let bot = g.vs.len() as u32;
+    for s in 0..segs {
+        let th = TAU * s as f32 / segs as f32;
+        addv(
+            &mut g,
+            [th.cos() * rr, -hh, -th.sin() * rr],
+            [s as f32 / segs as f32, 1.],
+            Z,
+        );
+    }
+    for s in 0..segs {
+        let s1 = (s + 1) % segs;
+        pushq(
+            &mut g,
+            top + s as u32,
+            bot + s as u32,
+            bot + s1 as u32,
+            top + s1 as u32,
+            0,
+            true,
+        );
+    }
+    let (mut ti, mut tu, mut bi, mut bu) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for s in 0..segs {
+        let th = TAU * s as f32 / segs as f32;
+        ti.push(top + s as u32);
+        tu.push([0.5 + 0.5 * th.cos(), 0.5 + 0.5 * th.sin()]);
+        let bs = segs - 1 - s;
+        let bth = TAU * bs as f32 / segs as f32;
+        bi.push(bot + bs as u32);
+        bu.push([0.5 + 0.5 * bth.cos(), 0.5 + 0.5 * bth.sin()]);
+    }
+    pushpoly(&mut g, &ti, &tu, 0, false);
+    pushpoly(&mut g, &bi, &bu, 0, false);
+    g.recalc();
+    g
+}
+fn prim_cone(verts: i32, r: f32, h: f32, mats: Vec<Draw>) -> Geo {
+    let mut g = Geo {
+        mats,
+        ..Default::default()
+    };
+    let segs = verts.clamp(3, 64);
+    let (hh, rr) = (h * 0.5, r);
+    let tip = g.vs.len() as u32;
+    addv(&mut g, [0., hh, 0.], [0.5, 0.], Z);
+    let bot = g.vs.len() as u32;
+    for s in 0..segs {
+        let th = TAU * s as f32 / segs as f32;
+        addv(
+            &mut g,
+            [th.cos() * rr, -hh, -th.sin() * rr],
+            [s as f32 / segs as f32, 1.],
+            Z,
+        );
+    }
+    for s in 0..segs {
+        let s1 = (s + 1) % segs;
+        pusht(&mut g, tip, bot + s as u32, bot + s1 as u32, 0, true);
+    }
+    let (mut bi, mut bu) = (Vec::new(), Vec::new());
+    for s in (0..segs).rev() {
+        let th = TAU * s as f32 / segs as f32;
+        bi.push(bot + s as u32);
+        bu.push([0.5 + 0.5 * th.cos(), 0.5 + 0.5 * th.sin()]);
+    }
+    pushpoly(&mut g, &bi, &bu, 0, false);
+    g.recalc();
+    g
+}
+fn subdivide_once(src: &Geo, catmull: bool) -> Option<Geo> {
+    let vc = src.vs.len();
+    let fc = src.fs.len();
+    if fc == 0 {
+        return Some(src.clone());
+    }
+    if fc.saturating_mul(6) > MAX_FACES {
+        return None;
+    }
+    let mut face_pos = Vec::with_capacity(fc);
+    let mut face_uv = Vec::with_capacity(fc);
+    let mut v_faces: Vec<Vec<usize>> = vec![Vec::new(); vc];
+    let mut edges: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    let mut v_edges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); vc];
+    for (fi, f) in src.fs.iter().enumerate() {
+        if f.v.iter().any(|&i| i as usize >= vc) {
+            return None;
+        }
+        let p = vm(
+            va(
+                va(src.vs[f.v[0] as usize].p, src.vs[f.v[1] as usize].p),
+                src.vs[f.v[2] as usize].p,
+            ),
+            1. / 3.,
+        );
+        let uv = [
+            (f.uv[0][0] + f.uv[1][0] + f.uv[2][0]) / 3.,
+            (f.uv[0][1] + f.uv[1][1] + f.uv[2][1]) / 3.,
+        ];
+        face_pos.push(p);
+        face_uv.push(uv);
+        for k in 0..3 {
+            let a = f.v[k];
+            let b = f.v[(k + 1) % 3];
+            v_faces[a as usize].push(fi);
+            let key = if a < b { (a, b) } else { (b, a) };
+            edges.entry(key).or_default().push(fi);
+            if !v_edges[a as usize].contains(&key) {
+                v_edges[a as usize].push(key);
+            }
+            if !v_edges[b as usize].contains(&key) {
+                v_edges[b as usize].push(key);
+            }
+        }
+    }
+    let new_vc = vc + fc + edges.len();
+    if new_vc > MAX_VERTS {
+        return None;
+    }
+    let mut dst = Geo {
+        mats: src.mats.clone(),
+        pts: Vec::new(),
+        vs: Vec::with_capacity(new_vc),
+        fs: Vec::with_capacity(fc * 6),
+    };
+    for vi in 0..vc {
+        let mut nv = src.vs[vi];
+        if catmull && v_faces[vi].len() >= 2 && v_edges[vi].len() >= 2 {
+            let inc = &v_edges[vi];
+            let mut avg_m = Z;
+            let mut boundary: Vec<u32> = Vec::new();
+            for &key in inc {
+                let (e0, e1) = key;
+                avg_m = va(
+                    avg_m,
+                    vm(va(src.vs[e0 as usize].p, src.vs[e1 as usize].p), 0.5),
+                );
+                if edges.get(&key).is_some_and(|l| l.len() == 1) {
+                    boundary.push(if e0 == vi as u32 { e1 } else { e0 });
+                }
+            }
+            if boundary.is_empty() {
+                let k = v_faces[vi].len();
+                if k >= 3 && inc.len() == k {
+                    let mut avg_f = Z;
+                    for &fi in &v_faces[vi] {
+                        avg_f = va(avg_f, face_pos[fi]);
+                    }
+                    avg_f = vm(avg_f, 1. / k as f32);
+                    avg_m = vm(avg_m, 1. / inc.len() as f32);
+                    nv.p = vm(
+                        va(va(avg_f, vm(avg_m, 2.)), vm(nv.p, k as f32 - 3.)),
+                        1. / k as f32,
+                    );
+                }
+            }
+        }
+        dst.vs.push(nv);
+    }
+    let face_base = dst.vs.len() as u32;
+    for fi in 0..fc {
+        dst.vs.push(V {
+            p: face_pos[fi],
+            n: Z,
+            c: [1.; 4],
+            uv: face_uv[fi],
+        });
+    }
+    let mut edge_idx: HashMap<(u32, u32), u32> = HashMap::with_capacity(edges.len());
+    for (&key, fl) in &edges {
+        let (e0, e1) = key;
+        let p = if catmull && fl.len() == 2 {
+            vm(
+                va(
+                    va(src.vs[e0 as usize].p, src.vs[e1 as usize].p),
+                    va(face_pos[fl[0]], face_pos[fl[1]]),
+                ),
+                0.25,
+            )
+        } else {
+            vm(va(src.vs[e0 as usize].p, src.vs[e1 as usize].p), 0.5)
+        };
+        let uv = [
+            (src.vs[e0 as usize].uv[0] + src.vs[e1 as usize].uv[0]) * 0.5,
+            (src.vs[e0 as usize].uv[1] + src.vs[e1 as usize].uv[1]) * 0.5,
+        ];
+        let id = dst.vs.len() as u32;
+        dst.vs.push(V {
+            p,
+            n: Z,
+            c: [1.; 4],
+            uv,
+        });
+        edge_idx.insert(key, id);
+    }
+    let ekey = |x: u32, y: u32| if x < y { (x, y) } else { (y, x) };
+    let mid = |x: V2, y: V2| -> V2 { [(x[0] + y[0]) * 0.5, (x[1] + y[1]) * 0.5] };
+    for (fi, f) in src.fs.iter().enumerate() {
+        let [a, b, c] = f.v;
+        let fp = face_base + fi as u32;
+        let uvf = face_uv[fi];
+        let uv = f.uv;
+        let e_ab = *edge_idx.get(&ekey(a, b))?;
+        let e_bc = *edge_idx.get(&ekey(b, c))?;
+        let e_ca = *edge_idx.get(&ekey(c, a))?;
+        let smooth = if catmull { true } else { f.smooth };
+        let uv_ab = mid(uv[0], uv[1]);
+        let uv_bc = mid(uv[1], uv[2]);
+        let uv_ca = mid(uv[2], uv[0]);
+        pushquv(
+            &mut dst,
+            [a, e_ab, fp, e_ca],
+            [uv[0], uv_ab, uvf, uv_ca],
+            f.mat,
+            smooth,
+        );
+        pushquv(
+            &mut dst,
+            [b, e_bc, fp, e_ab],
+            [uv[1], uv_bc, uvf, uv_ab],
+            f.mat,
+            smooth,
+        );
+        pushquv(
+            &mut dst,
+            [c, e_ca, fp, e_bc],
+            [uv[2], uv_ca, uvf, uv_bc],
+            f.mat,
+            smooth,
+        );
+    }
+    dst.recalc();
+    Some(dst)
+}
+fn subdivide_mesh(mut geo: Geo, levels: i32, catmull: bool) -> Geo {
+    let pts = geo.pts.clone();
+    for _ in 0..levels.clamp(0, 3) {
+        let Some(next) = subdivide_once(&geo, catmull) else {
+            break;
+        };
+        geo = next;
+    }
+    geo.pts = pts;
+    geo
+}
+fn split_faces(geo: &Geo) -> Result<Geo, String> {
+    if geo.fs.len() > MAX_FACES || geo.fs.len().saturating_mul(3) > MAX_VERTS {
+        return Err("GeometryNodesJson output exceeds the geometry budget".into());
+    }
+    let mut dst = Geo {
+        mats: geo.mats.clone(),
+        ..Default::default()
+    };
+    dst.vs.reserve(geo.fs.len() * 3);
+    dst.fs.reserve(geo.fs.len());
+    for f in &geo.fs {
+        if f.v.iter().any(|&i| i as usize >= geo.vs.len()) {
+            continue;
+        }
+        let mut ids = [0u32; 3];
+        for k in 0..3 {
+            let mut v = geo.vs[f.v[k] as usize];
+            v.uv = f.uv[k];
+            ids[k] = dst.vs.len() as u32;
+            dst.vs.push(v);
+        }
+        dst.fs.push(F {
+            v: ids,
+            uv: f.uv,
+            mat: f.mat,
+            smooth: f.smooth,
+            n: f.n,
+        });
+    }
+    dst.recalc();
+    Ok(dst)
+}
+fn solidify_mesh(geo: &Geo, thickness: f32, offset: f32) -> Geo {
+    if geo.fs.is_empty() || geo.vs.len() < 3 || thickness.abs() < 1e-6 {
+        return geo.clone();
+    }
+    let mut work = geo.clone();
+    work.recalc();
+    let vc = work.vs.len();
+    let mut vert_dir_sum = vec![Z; vc];
+    let mut v_faces: Vec<Vec<usize>> = vec![Vec::new(); vc];
+    let mut directed: HashSet<(u32, u32)> = HashSet::with_capacity(work.fs.len() * 3);
+    let mut boundary_order: Vec<(u32, u32, usize, bool)> = Vec::new();
+    for (fi, f) in work.fs.iter().enumerate() {
+        if f.v.iter().any(|&i| i as usize >= vc) {
+            return geo.clone();
+        }
+        let fnrm = f.n;
+        for k in 0..3 {
+            let a = f.v[k];
+            let b = f.v[(k + 1) % 3];
+            let prev = f.v[(k + 2) % 3];
+            let pa = work.vs[a as usize].p;
+            let e1 = vn(vs(work.vs[b as usize].p, pa), UX);
+            let e2 = vn(vs(work.vs[prev as usize].p, pa), UZ);
+            let angle = vd(e1, e2).clamp(-1., 1.).acos();
+            vert_dir_sum[a as usize] = va(vert_dir_sum[a as usize], vm(fnrm, angle.max(0.05)));
+            v_faces[a as usize].push(fi);
+            directed.insert((a, b));
+            boundary_order.push((a, b, f.mat, f.smooth));
+        }
+    }
+    let mut dirs = vec![UY; vc];
+    let mut scales = vec![1f32; vc];
+    for i in 0..vc {
+        let s = vert_dir_sum[i];
+        dirs[i] = if vd(s, s) > 1e-10 {
+            vn(s, UY)
+        } else {
+            vn(work.vs[i].n, UY)
+        };
+        if !v_faces[i].is_empty() {
+            let mut dot_sum = 0f32;
+            for &fi in &v_faces[i] {
+                dot_sum += vd(dirs[i], work.fs[fi].n).max(0.);
+            }
+            let cos_avg = dot_sum / v_faces[i].len() as f32;
+            scales[i] = if cos_avg > 0.25 {
+                (1. / cos_avg).min(2.5)
+            } else {
+                1.
+            };
+        }
+    }
+    let (t, off) = (thickness, offset);
+    let shift_outer = t * (off + 1.) * 0.5;
+    let shift_inner = t * (off - 1.) * 0.5;
+    let flip = t < 0.;
+    let est_faces = work.fs.len() * 2 + boundary_order.len() * 2;
+    if est_faces > MAX_FACES || vc.saturating_mul(2) > MAX_VERTS {
+        return geo.clone();
+    }
+    let mut dst = Geo {
+        mats: geo.mats.clone(),
+        pts: geo.pts.clone(),
+        vs: Vec::with_capacity(vc * 2),
+        fs: Vec::with_capacity(est_faces),
+    };
+    for i in 0..vc {
+        let mut v = work.vs[i];
+        v.p = va(v.p, vm(dirs[i], shift_outer * scales[i]));
+        dst.vs.push(v);
+    }
+    for i in 0..vc {
+        let mut v = work.vs[i];
+        v.p = va(v.p, vm(dirs[i], shift_inner * scales[i]));
+        dst.vs.push(v);
+    }
+    let vo = vc as u32;
+    for f in &work.fs {
+        let mut outer = *f;
+        if flip {
+            outer.v.swap(0, 2);
+            outer.uv.swap(0, 2);
+        }
+        dst.fs.push(outer);
+        let mut inner = *f;
+        for k in 0..3 {
+            inner.v[k] += vo;
+        }
+        if !flip {
+            inner.v.reverse();
+            inner.uv.reverse();
+        }
+        dst.fs.push(inner);
+    }
+    for &(a, b, mat, smooth) in &boundary_order {
+        if directed.contains(&(b, a)) {
+            continue;
+        }
+        let (oa, ob, ia, ib) = (a, b, vo + a, vo + b);
+        let verts = if !flip {
+            [ob, oa, ia, ib]
+        } else {
+            [oa, ob, ib, ia]
+        };
+        let uvs = [
+            dst.vs[verts[0] as usize].uv,
+            dst.vs[verts[1] as usize].uv,
+            dst.vs[verts[2] as usize].uv,
+            dst.vs[verts[3] as usize].uv,
+        ];
+        pushquv(&mut dst, verts, uvs, mat, smooth);
+    }
+    dst.recalc();
+    dst
+}
+fn merge_by_distance(geo: &Geo, dist: f32) -> Geo {
+    let cell = dist.max(1e-5);
+    let inv = 1. / cell;
+    let dist_sq = dist * dist;
+    let mut buckets: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+    let mut dst = Geo {
+        mats: geo.mats.clone(),
+        pts: geo.pts.clone(),
+        ..Default::default()
+    };
+    let mut remap = vec![0usize; geo.vs.len()];
+    // ponytail: cap pairwise merge checks; the 3x3 bucket grid covers normal meshes.
+    let mut checks = 0usize;
+    for (i, v) in geo.vs.iter().enumerate() {
+        let p = v.p;
+        let gx = (p[0] * inv).floor() as i64;
+        let gy = (p[1] * inv).floor() as i64;
+        let gz = (p[2] * inv).floor() as i64;
+        let mut matched: Option<usize> = None;
+        let mut best_d2 = dist_sq;
+        'search: for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(list) = buckets.get(&(gx + dx, gy + dy, gz + dz)) {
+                        for &cand in list {
+                            if checks >= 4_000_000 {
+                                break 'search;
+                            }
+                            checks += 1;
+                            let d = vs(p, dst.vs[cand].p);
+                            let d2 = vd(d, d);
+                            if d2 <= best_d2 {
+                                best_d2 = d2;
+                                matched = Some(cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(m) = matched {
+            remap[i] = m;
+        } else {
+            let id = dst.vs.len();
+            dst.vs.push(*v);
+            remap[i] = id;
+            buckets.entry((gx, gy, gz)).or_default().push(id);
+        }
+    }
+    for f in &geo.fs {
+        if f.v.iter().any(|&i| i as usize >= remap.len()) {
+            continue;
+        }
+        let (mut ids, mut uvs): (Vec<u32>, Vec<V2>) = (Vec::new(), Vec::new());
+        for k in 0..3 {
+            let mapped = remap[f.v[k] as usize] as u32;
+            if ids.last() == Some(&mapped) {
+                continue;
+            }
+            ids.push(mapped);
+            uvs.push(f.uv[k]);
+        }
+        if ids.len() >= 2 && ids.last() == ids.first() {
+            ids.pop();
+            uvs.pop();
+        }
+        if ids.len() >= 3 {
+            pushpoly(&mut dst, &ids, &uvs, f.mat, f.smooth);
+        }
+    }
+    dst.recalc();
+    dst
+}
+fn extract_points(geo: &Geo) -> Vec<P> {
+    if !geo.pts.is_empty() {
+        return geo.pts.clone();
+    }
+    let cap = geo.vs.len().min(MAX_POINTS);
+    let mut out = Vec::with_capacity(cap);
+    for i in 0..cap {
+        let v = geo.vs[i];
+        let n = vn(v.n, UY);
+        out.push(P {
+            p: v.p,
+            n,
+            rot: deuler(n),
+            scale: O,
+            radius: 0.,
+            index: i as i32,
+        });
+    }
+    out
+}
+fn delete_geometry(ctx: &Ctx, node: &Node, mut geo: Geo, f: FC, d: i32) -> Geo {
+    if !geo.fs.is_empty() {
+        geo.recalc();
+    }
+    let has_sel = has_link(ctx, node.id, "Selection");
+    let def_sel = bi(ctx, node, "Selection", f, d);
+    let point_domain = node.str("Domain", "Face").eq_ignore_ascii_case("Point");
+    if !point_domain {
+        let mut out = Geo {
+            mats: geo.mats.clone(),
+            pts: geo.pts.clone(),
+            ..Default::default()
+        };
+        let mut vmap: HashMap<u32, u32> = HashMap::new();
+        for fi in 0..geo.fs.len() {
+            let face = geo.fs[fi];
+            if face.v.iter().any(|&i| i as usize >= geo.vs.len()) {
+                continue;
+            }
+            let fc = fctx(ctx.time, &geo, &face, fi);
+            let del = if has_sel {
+                bi(ctx, node, "Selection", fc, d)
+            } else {
+                def_sel
+            };
+            if del {
+                continue;
+            }
+            let mut nf = face;
+            for k in 0..3 {
+                let old = face.v[k];
+                let nv = if let Some(&m) = vmap.get(&old) {
+                    m
+                } else {
+                    let id = out.vs.len() as u32;
+                    out.vs.push(geo.vs[old as usize]);
+                    vmap.insert(old, id);
+                    id
+                };
+                nf.v[k] = nv;
+            }
+            out.fs.push(nf);
+        }
+        out.recalc();
+        return out;
+    }
+    let vc = geo.vs.len();
+    let mut keep = vec![false; vc];
+    let mut vmap = vec![u32::MAX; vc];
+    let mut out = Geo {
+        mats: geo.mats.clone(),
+        ..Default::default()
+    };
+    for vi in 0..vc {
+        let v = geo.vs[vi];
+        let vc_f = vctx(ctx.time, &v, vi);
+        let del = if has_sel {
+            bi(ctx, node, "Selection", vc_f, d)
+        } else {
+            def_sel
+        };
+        if !del {
+            keep[vi] = true;
+            vmap[vi] = out.vs.len() as u32;
+            out.vs.push(v);
+        }
+    }
+    for face in &geo.fs {
+        if face
+            .v
+            .iter()
+            .any(|&i| i as usize >= vc || !keep[i as usize])
+        {
+            continue;
+        }
+        let mut nf = *face;
+        for k in 0..3 {
+            nf.v[k] = vmap[face.v[k] as usize];
+        }
+        out.fs.push(nf);
+    }
+    for pi in 0..geo.pts.len() {
+        let p = geo.pts[pi];
+        let pc = pctx(ctx.time, &p, pi);
+        let del = if has_sel {
+            bi(ctx, node, "Selection", pc, d)
+        } else {
+            def_sel
+        };
+        if !del {
+            out.pts.push(p);
+        }
+    }
+    out.recalc();
+    out
+}
+fn separate_geometry(ctx: &Ctx, node: &Node, mut geo: Geo, f: FC, d: i32, want_sel: bool) -> Geo {
+    if !geo.fs.is_empty() {
+        geo.recalc();
+    }
+    let has_sel = has_link(ctx, node.id, "Selection");
+    let def_sel = bi(ctx, node, "Selection", f, d);
+    let point_domain = node.str("Domain", "Face").eq_ignore_ascii_case("Point");
+    if !point_domain {
+        let mut out = Geo {
+            mats: geo.mats.clone(),
+            pts: if want_sel {
+                geo.pts.clone()
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        };
+        let mut vmap: HashMap<u32, u32> = HashMap::new();
+        for fi in 0..geo.fs.len() {
+            let face = geo.fs[fi];
+            if face.v.iter().any(|&i| i as usize >= geo.vs.len()) {
+                continue;
+            }
+            let fc = fctx(ctx.time, &geo, &face, fi);
+            let sel = if has_sel {
+                bi(ctx, node, "Selection", fc, d)
+            } else {
+                def_sel
+            };
+            if sel != want_sel {
+                continue;
+            }
+            let mut nf = face;
+            for k in 0..3 {
+                let old = face.v[k];
+                let nv = if let Some(&m) = vmap.get(&old) {
+                    m
+                } else {
+                    let id = out.vs.len() as u32;
+                    out.vs.push(geo.vs[old as usize]);
+                    vmap.insert(old, id);
+                    id
+                };
+                nf.v[k] = nv;
+            }
+            out.fs.push(nf);
+        }
+        out.recalc();
+        return out;
+    }
+    let vc = geo.vs.len();
+    let mut keep = vec![false; vc];
+    let mut vmap = vec![u32::MAX; vc];
+    let mut out = Geo {
+        mats: geo.mats.clone(),
+        ..Default::default()
+    };
+    for vi in 0..vc {
+        let v = geo.vs[vi];
+        let vc_f = vctx(ctx.time, &v, vi);
+        let sel = if has_sel {
+            bi(ctx, node, "Selection", vc_f, d)
+        } else {
+            def_sel
+        };
+        if sel == want_sel {
+            keep[vi] = true;
+            vmap[vi] = out.vs.len() as u32;
+            out.vs.push(v);
+        }
+    }
+    for face in &geo.fs {
+        if face
+            .v
+            .iter()
+            .any(|&i| i as usize >= vc || !keep[i as usize])
+        {
+            continue;
+        }
+        let mut nf = *face;
+        for k in 0..3 {
+            nf.v[k] = vmap[face.v[k] as usize];
+        }
+        out.fs.push(nf);
+    }
+    for pi in 0..geo.pts.len() {
+        let p = geo.pts[pi];
+        let pc = pctx(ctx.time, &p, pi);
+        let sel = if has_sel {
+            bi(ctx, node, "Selection", pc, d)
+        } else {
+            def_sel
+        };
+        if sel == want_sel {
+            out.pts.push(p);
+        }
+    }
+    out.recalc();
+    out
+}
+fn eval_geo_node(ctx: &mut Ctx, node: &Node, sock: &str) -> Result<Geo, String> {
     let f = FC {
         t: ctx.time,
         ..Default::default()
@@ -1756,6 +2952,29 @@ fn eval_geo_node(ctx: &mut Ctx, node: &Node) -> Result<Geo, String> {
             ii(ctx, node, "VerticesX", f, d).clamp(2, 32),
             ii(ctx, node, "VerticesY", f, d).clamp(2, 32),
             ii(ctx, node, "VerticesZ", f, d).clamp(2, 32),
+            default_mat(&ctx.input),
+        ),
+        201 => prim_uvsphere(
+            ii(ctx, node, "Segments", f, d).clamp(3, 64),
+            ii(ctx, node, "Rings", f, d).clamp(3, 48),
+            fi(ctx, node, "Radius", f, d).clamp(0.01, 50.),
+            default_mat(&ctx.input),
+        ),
+        202 => prim_icosphere(
+            ii(ctx, node, "Subdivisions", f, d).clamp(0, 4),
+            fi(ctx, node, "Radius", f, d).clamp(0.01, 50.),
+            default_mat(&ctx.input),
+        ),
+        203 => prim_cylinder(
+            ii(ctx, node, "Vertices", f, d).clamp(3, 64),
+            fi(ctx, node, "Radius", f, d).clamp(0.01, 50.),
+            fi(ctx, node, "Depth", f, d).clamp(0.01, 100.),
+            default_mat(&ctx.input),
+        ),
+        204 => prim_cone(
+            ii(ctx, node, "Vertices", f, d).clamp(3, 64),
+            fi(ctx, node, "Radius", f, d).clamp(0.01, 50.),
+            fi(ctx, node, "Depth", f, d).clamp(0.01, 100.),
             default_mat(&ctx.input),
         ),
         205 => prim_torus(
@@ -1947,6 +3166,83 @@ fn eval_geo_node(ctx: &mut Ctx, node: &Node) -> Result<Geo, String> {
             }
             geo
         }
+        303 => {
+            let geo = input_geo(ctx, node.id, "Mesh");
+            let levels = ii(ctx, node, "Level", f, d).clamp(0, 3);
+            if levels <= 0 || geo.fs.is_empty() {
+                return Ok(geo);
+            }
+            let catmull = !node.str("Mode", "Catmull").eq_ignore_ascii_case("Simple");
+            subdivide_mesh(geo, levels, catmull)
+        }
+        304 => {
+            let mut geo = input_geo(ctx, node.id, "Mesh");
+            if geo.fs.is_empty() {
+                return Ok(geo);
+            }
+            geo.recalc();
+            let has_sel = has_link(ctx, node.id, "Selection");
+            let def_sel = bi(ctx, node, "Selection", f, d);
+            let individual = bi(ctx, node, "Individual", f, d);
+            let mut dst = Geo {
+                vs: geo.vs.clone(),
+                fs: Vec::new(),
+                pts: geo.pts.clone(),
+                mats: geo.mats.clone(),
+            };
+            for fi_idx in 0..geo.fs.len() {
+                let face = geo.fs[fi_idx];
+                let fc = fctx(ctx.time, &geo, &face, fi_idx);
+                let sel = if has_sel {
+                    bi(ctx, node, "Selection", fc, d)
+                } else {
+                    def_sel
+                };
+                if !sel {
+                    if dst.fs.len() + 1 > MAX_FACES {
+                        break;
+                    }
+                    dst.fs.push(face);
+                    continue;
+                }
+                let dist = fi(ctx, node, "OffsetScale", fc, d);
+                let sides = individual || dist.abs() > 1e-6;
+                let need_f = 1 + if sides { 6 } else { 0 };
+                if dst.fs.len() + need_f > MAX_FACES || dst.vs.len() + 3 > MAX_VERTS {
+                    break;
+                }
+                let push = vm(fc.n, dist);
+                let mut cap = [0u32; 3];
+                for k in 0..3 {
+                    let orig = geo.vs[face.v[k] as usize];
+                    let id = dst.vs.len() as u32;
+                    dst.vs.push(V {
+                        p: va(orig.p, push),
+                        n: fc.n,
+                        c: orig.c,
+                        uv: face.uv[k],
+                    });
+                    cap[k] = id;
+                }
+                pushf(&mut dst, cap, face.uv, face.mat, face.smooth);
+                if sides {
+                    for k in 0..3 {
+                        let kn = (k + 1) % 3;
+                        let uv0 = face.uv[k];
+                        let uv1 = face.uv[kn];
+                        pushquv(
+                            &mut dst,
+                            [face.v[k], face.v[kn], cap[kn], cap[k]],
+                            [uv0, uv1, uv1, uv0],
+                            face.mat,
+                            false,
+                        );
+                    }
+                }
+            }
+            dst.recalc();
+            dst
+        }
         305 => {
             let mut geo = input_geo(ctx, node.id, "Geometry");
             let (hs, ds, smooth) = (
@@ -1966,6 +3262,68 @@ fn eval_geo_node(ctx: &mut Ctx, node: &Node) -> Result<Geo, String> {
                 }
             }
             geo
+        }
+        306 => {
+            let mut geo = input_geo(ctx, node.id, "Mesh");
+            if geo.fs.is_empty() {
+                return Ok(geo);
+            }
+            geo.recalc();
+            let has_sel = has_link(ctx, node.id, "Selection");
+            let def_sel = bi(ctx, node, "Selection", f, d);
+            for fi_idx in 0..geo.fs.len() {
+                let face = geo.fs[fi_idx];
+                let sel = if has_sel {
+                    let fc = fctx(ctx.time, &geo, &face, fi_idx);
+                    bi(ctx, node, "Selection", fc, d)
+                } else {
+                    def_sel
+                };
+                if !sel {
+                    continue;
+                }
+                geo.fs[fi_idx].v.swap(0, 2);
+                geo.fs[fi_idx].uv.swap(0, 2);
+            }
+            geo.recalc();
+            geo
+        }
+        307 => {
+            let mut geo = input_geo(ctx, node.id, "Geometry");
+            let has_sel = has_link(ctx, node.id, "Selection");
+            let def_sel = bi(ctx, node, "Selection", f, d);
+            let max_mat = geo.mats.len().saturating_sub(1) as i32;
+            let def_mat = ii(ctx, node, "MaterialIndex", f, d).clamp(0, max_mat) as usize;
+            for fi_idx in 0..geo.fs.len() {
+                let face = geo.fs[fi_idx];
+                if has_sel {
+                    let fc = fctx(ctx.time, &geo, &face, fi_idx);
+                    if !bi(ctx, node, "Selection", fc, d) {
+                        continue;
+                    }
+                    geo.fs[fi_idx].mat =
+                        ii(ctx, node, "MaterialIndex", fc, d).clamp(0, max_mat) as usize;
+                } else if def_sel {
+                    geo.fs[fi_idx].mat = def_mat;
+                }
+            }
+            geo
+        }
+        308 => {
+            let mut geo = input_geo(ctx, node.id, "Mesh");
+            if !geo.fs.is_empty() {
+                geo.recalc();
+            }
+            geo
+        }
+        309 => {
+            let geo = input_geo(ctx, node.id, "Mesh");
+            if geo.fs.is_empty() {
+                return Ok(geo);
+            }
+            let thickness = fi(ctx, node, "Thickness", f, d);
+            let offset = fi(ctx, node, "Offset", f, d);
+            solidify_mesh(&geo, thickness, offset)
         }
         310 => {
             let mut geo = input_geo(ctx, node.id, "Mesh");
@@ -2054,7 +3412,27 @@ fn eval_geo_node(ctx: &mut Ctx, node: &Node) -> Result<Geo, String> {
             geo.recalc();
             geo
         }
-        311 => return Err("GeometryNodesJson: MeshBoolean is not supported natively".into()),
+        311 => {
+            let mut g1 = input_geo(ctx, node.id, "Mesh1");
+            let g2 = input_geo(ctx, node.id, "Mesh2");
+            if g1.fs.is_empty() || g2.fs.is_empty() {
+                return Ok(g1);
+            }
+            let op = match node.str("BoolOp", "Difference").as_str() {
+                "Union" => 1,
+                "Intersect" => 2,
+                _ => 0,
+            };
+            let mut ad = to_draws(&mut g1);
+            let mut g2m = g2;
+            let bd = to_draws(&mut g2m);
+            super::deform::boolean(&mut ad, &bd, op)?;
+            let mut out = from_draws(&ad);
+            if !out.fs.is_empty() {
+                out.recalc();
+            }
+            out
+        }
         313 => {
             let curve = input_geo(ctx, node.id, "Curve");
             let mut path: Vec<V3> = if curve.pts.len() >= 2 {
@@ -2177,6 +3555,156 @@ fn eval_geo_node(ctx: &mut Ctx, node: &Node) -> Result<Geo, String> {
             mesh.recalc();
             mesh
         }
+        314 => delete_geometry(ctx, node, input_geo(ctx, node.id, "Geometry"), f, d),
+        315 => {
+            let mut geo = input_geo(ctx, node.id, "Geometry");
+            if geo.fs.is_empty() {
+                return Ok(geo);
+            }
+            geo.recalc();
+            let mut dst = split_faces(&geo)?;
+            dst.pts = geo.pts.clone();
+            let has_sel = has_link(ctx, node.id, "Selection");
+            let def_sel = bi(ctx, node, "Selection", f, d);
+            for fi_idx in 0..dst.fs.len() {
+                let face = dst.fs[fi_idx];
+                let fc = fctx(ctx.time, &dst, &face, fi_idx);
+                let sel = if has_sel {
+                    bi(ctx, node, "Selection", fc, d)
+                } else {
+                    def_sel
+                };
+                if !sel {
+                    continue;
+                }
+                let scale = fi(ctx, node, "Scale", fc, d).clamp(0., 10.);
+                for k in 0..3 {
+                    let vi = face.v[k] as usize;
+                    if vi < dst.vs.len() {
+                        dst.vs[vi].p = va(fc.p, vm(vs(dst.vs[vi].p, fc.p), scale));
+                    }
+                }
+            }
+            dst.recalc();
+            dst
+        }
+        316 => {
+            let geo = input_geo(ctx, node.id, "Mesh");
+            if geo.fs.is_empty() {
+                return Ok(geo);
+            }
+            split_faces(&geo)?
+        }
+        317 => {
+            let (lo, hi, mat) = match linked_geo(ctx, node.id, "Geometry") {
+                Some(g) => {
+                    let (l, h) = geo_bounds(g);
+                    (l, h, g.mats.first().cloned().unwrap_or_else(default_draw))
+                }
+                None => (Z, Z, default_draw()),
+            };
+            let center = vm(va(lo, hi), 0.5);
+            let size = vs(hi, lo);
+            let box_size = [size[0].max(1e-4), size[1].max(1e-4), size[2].max(1e-4)];
+            let mut boxg = prim_cube(box_size, 2, 2, 2, vec![mat]);
+            for v in &mut boxg.vs {
+                v.p = va(v.p, center);
+            }
+            boxg.recalc();
+            boxg
+        }
+        319 => {
+            let geo = input_geo(ctx, node.id, "Curve");
+            let src_pts = extract_points(&geo);
+            if src_pts.len() < 2 {
+                return Ok(geo);
+            }
+            let mut cum = vec![0f32; src_pts.len()];
+            let mut total = 0f32;
+            for i in 1..src_pts.len() {
+                total += vdist(src_pts[i - 1].p, src_pts[i].p);
+                cum[i] = total;
+            }
+            if total <= 1e-6 {
+                return Ok(geo);
+            }
+            let target = if node.str("Mode", "Count").eq_ignore_ascii_case("Length") {
+                let step = fi(ctx, node, "Length", f, d).max(0.005);
+                ((total / step).ceil() as i32 + 1).clamp(2, MAX_POINTS as i32) as usize
+            } else {
+                ii(ctx, node, "Count", f, d).clamp(2, MAX_POINTS as i32) as usize
+            };
+            let mut out = Vec::with_capacity(target);
+            let mut seg = 0usize;
+            for i in 0..target {
+                let dist = if target > 1 {
+                    total * i as f32 / (target - 1) as f32
+                } else {
+                    0.
+                };
+                while seg + 1 < cum.len() - 1 && cum[seg + 1] < dist {
+                    seg += 1;
+                }
+                let s0 = cum[seg];
+                let s1 = cum[(seg + 1).min(cum.len() - 1)];
+                let span = s1 - s0;
+                let t = if span > 1e-6 {
+                    ((dist - s0) / span).clamp(0., 1.)
+                } else {
+                    0.
+                };
+                let a = src_pts[seg];
+                let b = src_pts[(seg + 1).min(src_pts.len() - 1)];
+                out.push(P {
+                    p: vl3(a.p, b.p, t),
+                    n: vn(vl3(a.n, b.n, t), UY),
+                    rot: vl3(a.rot, b.rot, t),
+                    scale: vl3(a.scale, b.scale, t),
+                    radius: a.radius + (b.radius - a.radius) * t,
+                    index: i as i32,
+                });
+            }
+            Geo {
+                pts: out,
+                ..Default::default()
+            }
+        }
+        320 => {
+            let mut geo = input_geo(ctx, node.id, "Curve");
+            let mut pts = extract_points(&geo);
+            let has_sel = has_link(ctx, node.id, "Selection");
+            let def_sel = bi(ctx, node, "Selection", f, d);
+            for i in 0..pts.len() {
+                let p = pts[i];
+                let pc = pctx(ctx.time, &p, i);
+                let sel = if has_sel {
+                    bi(ctx, node, "Selection", pc, d)
+                } else {
+                    def_sel
+                };
+                if sel {
+                    pts[i].radius = fi(ctx, node, "Radius", pc, d).max(0.001);
+                }
+            }
+            geo.pts = pts;
+            geo
+        }
+        321 => {
+            let geo = input_geo(ctx, node.id, "Geometry");
+            let dist = fi(ctx, node, "Distance", f, d).max(0.);
+            if dist <= 0. || geo.vs.is_empty() {
+                return Ok(geo);
+            }
+            merge_by_distance(&geo, dist)
+        }
+        322 => separate_geometry(
+            ctx,
+            node,
+            input_geo(ctx, node.id, "Geometry"),
+            f,
+            d,
+            !sock.eq_ignore_ascii_case("inverted"),
+        ),
         323 => {
             let mut geo = input_geo(ctx, node.id, "Geometry");
             if geo.fs.is_empty() && !geo.pts.is_empty() {
@@ -2363,7 +3891,8 @@ fn eval_geo_node(ctx: &mut Ctx, node: &Node) -> Result<Geo, String> {
             }
             out
         }
-        503 => return Err("GeometryNodesJson: LayerTexture is not supported natively".into()),
+        110 => scene::geometry(ctx, node, f)?,
+        324 => scene::follow(ctx, node, f),
         610 => {
             let cond = bi(ctx, node, "Switch", f, d);
             input_geo(ctx, node.id, if cond { "TrueGeo" } else { "FalseGeo" })
@@ -2371,58 +3900,83 @@ fn eval_geo_node(ctx: &mut Ctx, node: &Node) -> Result<Geo, String> {
         _ => Geo::default(),
     })
 }
-fn supported(k: u32) -> bool {
-    matches!(k, 0|1|102..=109|111|200|205..=207|210..=212|300..=302|305|310|313|323|400..=402|500..=502|600..=605|607|609|610)
-}
 fn geo_producer(k: u32) -> bool {
-    matches!(k, 0|200|205..=207|210..=212|300..=302|305|310|313|323|400..=402|610)
+    matches!(k, 0|110|200..=207|210..=212|300..=311|313..=317|319..=324|400..=402|610)
 }
-fn unsupported_reason(k: u32) -> &'static str {
-    match k {
-        110 => "ObjectInfo requires scene layer context",
-        112 => "AudioReactive requires timeline audio",
-        113 => "CameraInfo requires a scene camera",
-        201..=204 => "primitive is not supported natively",
-        303 | 304 | 314..=317 | 319 | 320 => "geometry operation is not supported natively",
-        306 | 307 => "geometry operation is not supported natively",
-        309 => "Solidify is not supported natively",
-        311 => "MeshBoolean requires a boolean solver",
-        318 => "GeometryProximity is not supported natively",
-        321 => "MergeByDistance is not supported natively",
-        322 => "SeparateGeometry is not supported natively",
-        324 => "CameraFollowCurve requires a camera context",
-        503 => "LayerTexture requires layer image sampling",
-        606 | 608 => "field operation is not supported natively",
-        _ => "unsupported node type",
+
+fn reachable(graph: &Graph, root_id: i32) -> HashSet<i32> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![root_id];
+    while let Some(id) = stack.pop() {
+        if seen.insert(id)
+            && let Some(ins) = graph.to_links.get(&id)
+        {
+            stack.extend(ins.iter().map(|(from, _)| *from));
+        }
     }
+    seen
 }
-pub(super) fn apply(
+
+pub(super) fn dependencies(data: &Value, needed: &mut Needs) -> Result<(), String> {
+    let Some(graph) = parse_graph(data)? else {
+        return Ok(());
+    };
+    let Some(output) = graph
+        .nodes
+        .values()
+        .filter(|n| n.kind == 1)
+        .map(|n| n.id)
+        .min()
+    else {
+        return Ok(());
+    };
+    for id in reachable(&graph, output) {
+        let n = &graph.nodes[&id];
+        let layers = match n.kind {
+            110 => &mut needed.objects,
+            503 => &mut needed.layers,
+            112 => {
+                needed.audio = true;
+                continue;
+            }
+            _ => continue,
+        };
+        if graph.in_links.contains_key(&(id, "layer".into())) {
+            layers.extend(0..100)
+        } else {
+            layers.insert(n.i32("Layer", 0).clamp(0, 99) as u64);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn apply(draws: &mut Vec<Draw>, data: &Value, local: u64, duration: u64) -> Result<(), String> {
+    evaluate(draws, data, local, duration, &Scene::default())
+}
+pub(super) fn evaluate(
     draws: &mut Vec<Draw>,
     data: &Value,
     local: u64,
     duration: u64,
+    scene: &Scene,
 ) -> Result<(), String> {
     let Some(graph) = parse_graph(data)? else {
         return Ok(());
     };
-    let Some(out_id) = graph.nodes.values().find(|n| n.kind == 1).map(|n| n.id) else {
+    let Some(out_id) = graph
+        .nodes
+        .values()
+        .filter(|n| n.kind == 1)
+        .map(|n| n.id)
+        .min()
+    else {
         return Ok(());
     };
     let Some((root_id, root_sock)) = graph.in_links.get(&(out_id, nk("Geometry"))).cloned() else {
         return Ok(());
     };
-    let mut reachable = HashSet::new();
-    let mut stack = vec![root_id];
-    while let Some(id) = stack.pop() {
-        if !reachable.insert(id) {
-            continue;
-        }
-        if let Some(ins) = graph.to_links.get(&id) {
-            for (from, _) in ins {
-                stack.push(*from);
-            }
-        }
-    }
+    let reachable = reachable(&graph, root_id);
     let mut indeg: HashMap<i32, usize> = reachable.iter().map(|&id| (id, 0)).collect();
     let mut out_adj: HashMap<i32, Vec<i32>> = HashMap::new();
     for &id in &reachable {
@@ -2458,23 +4012,54 @@ pub(super) fn apply(
     }
     for &id in &order {
         let n = &graph.nodes[&id];
-        if !supported(n.kind) {
+        if !TYPES.iter().any(|&(_, k)| k == n.kind) {
             return Err(format!(
-                "GeometryNodesJson: node {} ({}) is not supported: {}",
-                n.id,
-                n.label,
-                unsupported_reason(n.kind)
+                "GeometryNodesJson: unsupported node {} ({})",
+                n.id, n.label
             ));
         }
     }
+    if draws.iter().map(|d| d.mesh.len()).sum::<usize>() > MAX_FACES * 3 {
+        return Err("GeometryNodesJson: input exceeds triangle limit".into());
+    }
+    let world = draws
+        .first()
+        .and_then(deform::draw_world)
+        .unwrap_or_else(deform::Mat::identity);
+    let unit = draws.first().map_or(1., |d| d.extra.unit);
+    let unit = if unit > 0. { unit } else { 1. };
+    let mut input = from_draws(draws);
+    if unit != 1. {
+        for v in &mut input.vs {
+            v.p = vm(v.p, 1. / unit)
+        }
+    }
     let mut ctx = Ctx {
+        world,
+        inverse: world.inverse().unwrap_or_else(deform::Mat::identity),
+        unit,
+        scene,
+        paths: HashMap::new(),
         graph: &graph,
-        input: from_draws(draws),
+        input,
         cache: HashMap::new(),
         time: Time::new(local, duration, draws.first().map_or(FPS, |d| d.extra.fps)),
+        budget: Cell::new(PROX_BUDGET),
+    };
+    let mut cached = 0usize;
+    let mut store = |ctx: &mut Ctx, id: i32, socket: String, g: Geo| -> Result<(), String> {
+        cached += g.vs.len() * size_of::<V>()
+            + g.fs.len() * size_of::<F>()
+            + g.pts.len() * size_of::<P>()
+            + g.mats.len() * size_of::<Draw>();
+        if cached > 128 << 20 {
+            return Err("Geometry node outputs exceed memory budget".into());
+        }
+        ctx.cache.insert((id, socket), g);
+        Ok(())
     };
     for &id in &order {
-        let node = graph.nodes[&id].clone();
+        let node = &graph.nodes[&id];
         if !geo_producer(node.kind) {
             continue;
         }
@@ -2484,21 +4069,33 @@ pub(super) fn apply(
         if sockets.is_empty() {
             continue;
         }
-        let g = eval_geo_node(&mut ctx, &node)?;
-        for sock in sockets {
-            ctx.cache.insert((id, sock), g.clone());
+        if sockets.len() > 8 {
+            return Err("Geometry node exceeds output socket limit".into());
+        }
+        if node.kind == 322 {
+            for sock in sockets {
+                let g = eval_geo_node(&mut ctx, node, &sock)?;
+                store(&mut ctx, id, sock, g)?;
+            }
+        } else {
+            let g = eval_geo_node(&mut ctx, node, "")?;
+            for sock in sockets.iter().skip(1) {
+                store(&mut ctx, id, sock.clone(), g.clone())?;
+            }
+            store(&mut ctx, id, sockets[0].clone(), g)?;
         }
     }
-    let mut payload = ctx
-        .cache
-        .get(&(root_id, root_sock))
-        .cloned()
-        .unwrap_or_default();
+    let mut payload = ctx.cache.remove(&(root_id, root_sock)).unwrap_or_default();
     if payload.fs.is_empty() && !payload.pts.is_empty() {
         if payload.mats.is_empty() {
             payload.mats = default_mat(&ctx.input);
         }
         point_markers(&mut payload)?;
+    }
+    if unit != 1. {
+        for v in &mut payload.vs {
+            v.p = vm(v.p, unit)
+        }
     }
     *draws = to_draws(&mut payload);
     Ok(())
@@ -2682,16 +4279,76 @@ mod tests {
         assert_eq!(tris(&d), 50 * 12);
     }
     #[test]
+    fn scene_refs_are_relative_ignore_self_and_skip_unreachable_audio() {
+        let graph = graph(
+            vec![
+                gn(1, 110, json!({"IntParams":{"Layer":7}})),
+                gn(2, 1, json!({})),
+                gn(3, 112, json!({})),
+            ],
+            vec![link(1, "Geometry", 2, "Geometry")],
+        );
+        let mut needed = Needs::default();
+        dependencies(&graph, &mut needed).unwrap();
+        assert!(!needed.audio && needed.objects.contains(&7));
+        let mut target = quad();
+        target.params[0][0] = 12.;
+        let mut scene = Scene {
+            objects: vec![(7, vec![target])],
+            ..Default::default()
+        };
+        let mut owner = quad();
+        owner.params[0][0] = 10.;
+        let mut d = vec![owner];
+        evaluate(&mut d, &graph, 0, 1, &scene).unwrap();
+        assert_eq!(bounds(&d).0[0], 1.5);
+        scene.self_layer = Some(7);
+        evaluate(&mut d, &graph, 0, 1, &scene).unwrap();
+        assert!(d.is_empty());
+    }
+    #[test]
+    fn scene_camera_and_layer_texture_drive_geometry() {
+        let mut scene = Scene::default();
+        scene.layers.insert(
+            2,
+            Arc::new(image::RgbaImage::from_pixel(
+                1,
+                1,
+                image::Rgba([255, 0, 0, 255]),
+            )),
+        );
+        let graph = graph(
+            vec![
+                gn(1, 0, json!({})),
+                gn(2, 503, json!({"IntParams":{"Layer":2}})),
+                gn(3, 302, json!({"BoolParams":{"Selection":true}})),
+                gn(4, 324, json!({"StringParams":{"LookMode":"Origin"}})),
+                gn(5, 1, json!({})),
+            ],
+            vec![
+                link(1, "Geometry", 3, "Geometry"),
+                link(2, "Color", 3, "Offset"),
+                link(3, "Geometry", 4, "Geometry"),
+                link(4, "Geometry", 5, "Geometry"),
+            ],
+        );
+        let mut draws = vec![quad()];
+        evaluate(&mut draws, &graph, 0, 1, &scene).unwrap();
+        let view = scene.follow.get().unwrap();
+        assert_eq!(view.eye, [0.5, 0.5, 0.]);
+        assert!(vd(view.eye, view.view[2]) > 0.7);
+    }
+    #[test]
     fn errors_cycles_and_reachable_only() {
         let unsupported = graph(
-            vec![gn(1, 110, json!({})), gn(2, 1, json!({}))],
+            vec![gn(1, 99999, json!({})), gn(2, 1, json!({}))],
             vec![link(1, "Geometry", 2, "Geometry")],
         );
         let mut d = vec![quad()];
         assert!(
             apply(&mut d, &unsupported, 0, 1)
                 .unwrap_err()
-                .contains("ObjectInfo")
+                .contains("unsupported node")
         );
         let cyc = graph(
             vec![
@@ -2718,5 +4375,398 @@ mod tests {
         let mut d = vec![quad()];
         assert!(apply(&mut d, &un, 0, 1).is_ok());
         assert!(apply(&mut d, &Value::String("IGN1:{bad".into()), 0, 1).is_err());
+    }
+    #[test]
+    fn primitives_uv_ico_cyl_cone() {
+        let run = |kind: u32, params: Value| {
+            let g = graph(
+                vec![gn(1, kind, params), gn(2, 1, json!({}))],
+                vec![link(1, "Mesh", 2, "Geometry")],
+            );
+            let mut d = vec![quad()];
+            apply(&mut d, &g, 0, 1).unwrap();
+            (tris(&d), bounds(&d))
+        };
+        let (t, (lo, hi)) = run(
+            201,
+            json!({"IntParams":{"Segments":8,"Rings":6},"FloatParams":{"Radius":1.}}),
+        );
+        assert_eq!(t, 80);
+        assert!((lo[1] + 1.).abs() < 1e-4 && (hi[1] - 1.).abs() < 1e-4);
+        assert!((lo[0] + 1.).abs() < 1e-4 && (hi[0] - 1.).abs() < 1e-4);
+        let (t, (lo, hi)) = run(
+            202,
+            json!({"IntParams":{"Subdivisions":1},"FloatParams":{"Radius":1.}}),
+        );
+        assert_eq!(t, 80);
+        assert!(hi[1] <= 1.0001 && lo[1] >= -1.0001 && hi[1] > 0.7);
+        let (t, (lo, hi)) = run(
+            203,
+            json!({"IntParams":{"Vertices":8},"FloatParams":{"Radius":1.,"Depth":2.}}),
+        );
+        assert_eq!(t, 28);
+        assert!((lo[1] + 1.).abs() < 1e-4 && (hi[1] - 1.).abs() < 1e-4);
+        assert!((hi[0] - 1.).abs() < 1e-4);
+        let (t, (lo, hi)) = run(
+            204,
+            json!({"IntParams":{"Vertices":8},"FloatParams":{"Radius":1.,"Depth":2.}}),
+        );
+        assert_eq!(t, 14);
+        assert!((lo[1] + 1.).abs() < 1e-4 && (hi[1] - 1.).abs() < 1e-4);
+    }
+    #[test]
+    fn subdivide_extrude_solidify_flip_material_triangulate() {
+        let cube = |id: i32| gn(id, 200, json!({"VectorParams":{"Size":[2.,2.,2.]}}));
+        let run = |g: Value| {
+            let mut d = vec![quad()];
+            apply(&mut d, &g, 0, 1).unwrap();
+            d
+        };
+        let d = run(graph(
+            vec![
+                cube(1),
+                gn(2, 303, json!({"IntParams":{"Level":1}})),
+                gn(3, 1, json!({})),
+            ],
+            vec![link(1, "Mesh", 2, "Mesh"), link(2, "Mesh", 3, "Geometry")],
+        ));
+        assert_eq!(tris(&d), 72);
+        let d = run(graph(
+            vec![
+                cube(1),
+                gn(
+                    2,
+                    304,
+                    json!({"FloatParams":{"OffsetScale":0.25},"BoolParams":{"Individual":true}}),
+                ),
+                gn(3, 1, json!({})),
+            ],
+            vec![link(1, "Mesh", 2, "Mesh"), link(2, "Mesh", 3, "Geometry")],
+        ));
+        assert_eq!(tris(&d), 84);
+        let (lo, hi) = bounds(&d);
+        for i in 0..3 {
+            assert!((lo[i] + 1.25).abs() < 1e-4 && (hi[i] - 1.25).abs() < 1e-4);
+        }
+        let d = run(graph(
+            vec![
+                cube(1),
+                gn(2, 309, json!({"FloatParams":{"Thickness":0.1,"Offset":0.}})),
+                gn(3, 1, json!({})),
+            ],
+            vec![link(1, "Mesh", 2, "Mesh"), link(2, "Mesh", 3, "Geometry")],
+        ));
+        assert_eq!(tris(&d), 24);
+        let (lo, hi) = bounds(&d);
+        for i in 0..3 {
+            assert!(lo[i] < -1.04 && lo[i] > -1.06);
+            assert!(hi[i] > 1.04 && hi[i] < 1.06);
+        }
+        let d = run(graph(
+            vec![
+                gn(1, 0, json!({})),
+                gn(2, 306, json!({})),
+                gn(3, 1, json!({})),
+            ],
+            vec![
+                link(1, "Geometry", 2, "Mesh"),
+                link(2, "Mesh", 3, "Geometry"),
+            ],
+        ));
+        assert!(d[0].mesh.iter().all(|v| v[5] < -0.5));
+        let d = run(graph(
+            vec![cube(1), gn(2, 308, json!({})), gn(3, 1, json!({}))],
+            vec![link(1, "Mesh", 2, "Mesh"), link(2, "Mesh", 3, "Geometry")],
+        ));
+        assert_eq!(tris(&d), 12);
+        let mut q2 = quad();
+        q2.material = [1., 0., 0., 0.];
+        let mut draws = vec![quad(), q2];
+        let g = graph(
+            vec![
+                gn(1, 0, json!({})),
+                gn(2, 307, json!({"IntParams":{"MaterialIndex":1}})),
+                gn(3, 1, json!({})),
+            ],
+            vec![
+                link(1, "Geometry", 2, "Geometry"),
+                link(2, "Geometry", 3, "Geometry"),
+            ],
+        );
+        apply(&mut draws, &g, 0, 1).unwrap();
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].material[0], 1.);
+    }
+    #[test]
+    fn delete_scale_split_bounds_and_proximity() {
+        let run = |g: Value, mut d: Vec<Draw>| {
+            apply(&mut d, &g, 0, 1).unwrap();
+            d
+        };
+        let cube = || gn(1, 200, json!({"VectorParams":{"Size":[2.,2.,2.]}}));
+        let g = graph(
+            vec![
+                cube(),
+                gn(2, 314, json!({"BoolParams":{"Selection":true}})),
+                gn(3, 1, json!({})),
+            ],
+            vec![
+                link(1, "Mesh", 2, "Geometry"),
+                link(2, "Geometry", 3, "Geometry"),
+            ],
+        );
+        assert_eq_empty(&run(g, vec![quad()]));
+        let g = graph(
+            vec![cube(), gn(2, 314, json!({})), gn(3, 1, json!({}))],
+            vec![
+                link(1, "Mesh", 2, "Geometry"),
+                link(2, "Geometry", 3, "Geometry"),
+            ],
+        );
+        assert_eq!(tris(&run(g, vec![quad()])), 12);
+        let g = graph(
+            vec![
+                gn(1, 0, json!({})),
+                gn(2, 315, json!({"FloatParams":{"Scale":0.5}})),
+                gn(3, 1, json!({})),
+            ],
+            vec![
+                link(1, "Geometry", 2, "Geometry"),
+                link(2, "Geometry", 3, "Geometry"),
+            ],
+        );
+        let d = run(g, vec![quad()]);
+        let (lo, hi) = bounds(&d);
+        for i in 0..2 {
+            assert!((lo[i] + 1. / 3.).abs() < 1e-4);
+            assert!((hi[i] - 1. / 3.).abs() < 1e-4);
+        }
+        let g = graph(
+            vec![cube(), gn(2, 316, json!({})), gn(3, 1, json!({}))],
+            vec![link(1, "Mesh", 2, "Mesh"), link(2, "Mesh", 3, "Geometry")],
+        );
+        let d = run(g, vec![quad()]);
+        assert_eq!(tris(&d), 12);
+        let g = graph(
+            vec![
+                gn(1, 0, json!({})),
+                gn(2, 317, json!({})),
+                gn(3, 1, json!({})),
+            ],
+            vec![
+                link(1, "Geometry", 2, "Geometry"),
+                link(2, "BoundingBox", 3, "Geometry"),
+            ],
+        );
+        let d = run(g, vec![quad()]);
+        assert_eq!(tris(&d), 12);
+        let (lo, hi) = bounds(&d);
+        assert!((lo[0] + 0.5).abs() < 1e-4 && (hi[0] - 0.5).abs() < 1e-4);
+        assert!(lo[2].abs() < 1e-4 && hi[2].abs() < 1e-4);
+        let g = graph(
+            vec![
+                gn(1, 0, json!({})),
+                gn(2, 317, json!({})),
+                gn(3, 200, json!({})),
+                gn(4, 300, json!({})),
+                gn(5, 1, json!({})),
+            ],
+            vec![
+                link(1, "Geometry", 2, "Geometry"),
+                link(2, "Min", 4, "Translation"),
+                link(3, "Mesh", 4, "Geometry"),
+                link(4, "Geometry", 5, "Geometry"),
+            ],
+        );
+        let d = run(g, vec![quad()]);
+        let (lo, hi) = bounds(&d);
+        assert!((lo[0] + 1.).abs() < 1e-4 && hi[0].abs() < 1e-4);
+        assert!((lo[1] + 1.).abs() < 1e-4 && hi[1].abs() < 1e-4);
+        let g = graph(
+            vec![
+                gn(1, 0, json!({})),
+                gn(2, 318, json!({})),
+                gn(3, 302, json!({})),
+                gn(4, 200, json!({"VectorParams":{"Size":[2.,2.,2.]}})),
+                gn(5, 108, json!({"VectorParams":{"Vector":[3.,0.,0.]}})),
+                gn(6, 1, json!({})),
+            ],
+            vec![
+                link(1, "Geometry", 3, "Geometry"),
+                link(4, "Mesh", 2, "Target"),
+                link(5, "Vector", 2, "SourcePosition"),
+                link(2, "Position", 3, "Position"),
+                link(3, "Geometry", 6, "Geometry"),
+            ],
+        );
+        let d = run(g, vec![quad()]);
+        let (lo, hi) = bounds(&d);
+        for i in 0..3 {
+            assert!((lo[i] - if i == 0 { 1. } else { 0. }).abs() < 1e-4);
+            assert!((hi[i] - if i == 0 { 1. } else { 0. }).abs() < 1e-4);
+        }
+    }
+    fn assert_eq_empty(d: &[Draw]) {
+        assert_eq!(tris(d), 0);
+    }
+    #[test]
+    fn curves_merge_separate_ramp_align_boolean() {
+        let run = |g: Value, mut d: Vec<Draw>| {
+            apply(&mut d, &g, 0, 1).unwrap();
+            d
+        };
+        let g = graph(
+            vec![
+                gn(
+                    1,
+                    210,
+                    json!({"VectorParams":{"Start":[-1.,0.,0.],"End":[1.,0.,0.]},"IntParams":{"Count":2}}),
+                ),
+                gn(2, 319, json!({"IntParams":{"Count":5}})),
+                gn(3, 200, json!({})),
+                gn(4, 402, json!({"BoolParams":{"AlignRotation":false}})),
+                gn(5, 323, json!({})),
+                gn(6, 1, json!({})),
+            ],
+            vec![
+                link(1, "Curve", 2, "Curve"),
+                link(2, "Curve", 4, "Points"),
+                link(3, "Mesh", 4, "Instance"),
+                link(4, "Instances", 5, "Geometry"),
+                link(5, "Geometry", 6, "Geometry"),
+            ],
+        );
+        assert_eq!(tris(&run(g, vec![quad()])), 60);
+        let g = graph(
+            vec![
+                gn(
+                    1,
+                    210,
+                    json!({"VectorParams":{"Start":[0.,0.,0.],"End":[0.,1.,0.]},"IntParams":{"Count":2}}),
+                ),
+                gn(2, 320, json!({"FloatParams":{"Radius":0.5}})),
+                gn(3, 313, json!({"IntParams":{"Resolution":4}})),
+                gn(4, 1, json!({})),
+            ],
+            vec![
+                link(1, "Curve", 2, "Curve"),
+                link(2, "Curve", 3, "Curve"),
+                link(3, "Mesh", 4, "Geometry"),
+            ],
+        );
+        let d = run(g, vec![quad()]);
+        let (lo, hi) = bounds(&d);
+        assert!((hi[0] - lo[0] - 1.).abs() < 0.05);
+        assert!((hi[2] - lo[2] - 1.).abs() < 0.05);
+        let g = graph(
+            vec![
+                gn(1, 200, json!({"VectorParams":{"Size":[0.001,0.001,0.001]}})),
+                gn(2, 321, json!({"FloatParams":{"Distance":0.01}})),
+                gn(3, 1, json!({})),
+            ],
+            vec![
+                link(1, "Mesh", 2, "Geometry"),
+                link(2, "Geometry", 3, "Geometry"),
+            ],
+        );
+        assert_eq!(tris(&run(g, vec![quad()])), 0);
+        let sep = |sock: &str| {
+            graph(
+                vec![
+                    gn(1, 200, json!({"VectorParams":{"Size":[2.,2.,2.]}})),
+                    gn(2, 322, json!({})),
+                    gn(3, 1, json!({})),
+                ],
+                vec![link(1, "Mesh", 2, "Geometry"), link(2, sock, 3, "Geometry")],
+            )
+        };
+        assert_eq!(tris(&run(sep("Selection"), vec![quad()])), 12);
+        assert_eq!(tris(&run(sep("Inverted"), vec![quad()])), 0);
+        let g = graph(
+            vec![
+                gn(1, 200, json!({"VectorParams":{"Size":[2.,2.,2.]}})),
+                gn(2, 322, json!({})),
+                gn(3, 103, json!({})),
+                gn(4, 604, json!({})),
+                gn(
+                    5,
+                    605,
+                    json!({"StringParams":{"Op":"Greater"},"FloatParams":{"B":0.75}}),
+                ),
+                gn(6, 1, json!({})),
+            ],
+            vec![
+                link(1, "Mesh", 2, "Geometry"),
+                link(3, "Position", 4, "Vector"),
+                link(4, "X", 5, "A"),
+                link(5, "Result", 2, "Selection"),
+                link(2, "Selection", 6, "Geometry"),
+            ],
+        );
+        assert_eq!(tris(&run(g, vec![quad()])), 2);
+        let g = graph(
+            vec![
+                gn(1, 0, json!({})),
+                gn(
+                    2,
+                    606,
+                    json!({"FloatParams":{"Fac":0.25},"StringParams":{"RampStops":"0:0:0:0;1:1:1:1","Interpolation":"Linear"}}),
+                ),
+                gn(3, 302, json!({})),
+                gn(4, 1, json!({})),
+            ],
+            vec![
+                link(1, "Geometry", 3, "Geometry"),
+                link(2, "Color", 3, "Offset"),
+                link(3, "Geometry", 4, "Geometry"),
+            ],
+        );
+        let d = run(g, vec![quad()]);
+        let (lo, hi) = bounds(&d);
+        assert!((lo[0] + 0.25).abs() < 1e-4 && (hi[0] - 0.75).abs() < 1e-4);
+        assert!((lo[1] + 0.25).abs() < 1e-4 && (hi[1] - 0.75).abs() < 1e-4);
+        assert!((lo[2] - 0.25).abs() < 1e-4 && (hi[2] - 0.25).abs() < 1e-4);
+        let g = graph(
+            vec![
+                gn(
+                    1,
+                    206,
+                    json!({"FloatParams":{"SizeX":2.,"SizeY":2.},"IntParams":{"VerticesX":4,"VerticesY":4}}),
+                ),
+                gn(2, 608, json!({"StringParams":{"Axis":"Y"}})),
+                gn(3, 108, json!({"VectorParams":{"Vector":[0.,0.,1.]}})),
+                gn(4, 300, json!({})),
+                gn(5, 1, json!({})),
+            ],
+            vec![
+                link(3, "Vector", 2, "Vector"),
+                link(2, "Rotation", 4, "Rotation"),
+                link(1, "Mesh", 4, "Geometry"),
+                link(4, "Geometry", 5, "Geometry"),
+            ],
+        );
+        let d = run(g, vec![quad()]);
+        let (lo, hi) = bounds(&d);
+        assert!(hi[1] - lo[1] > 1.5);
+        assert!(hi[2] - lo[2] < 1e-4);
+        let g = graph(
+            vec![
+                gn(1, 200, json!({"VectorParams":{"Size":[2.,2.,2.]}})),
+                gn(2, 200, json!({"VectorParams":{"Size":[2.,2.,2.]}})),
+                gn(3, 300, json!({"VectorParams":{"Translation":[1.,0.,0.]}})),
+                gn(4, 311, json!({"StringParams":{"BoolOp":"Union"}})),
+                gn(5, 1, json!({})),
+            ],
+            vec![
+                link(1, "Mesh", 4, "Mesh1"),
+                link(2, "Mesh", 3, "Geometry"),
+                link(3, "Geometry", 4, "Mesh2"),
+                link(4, "Mesh", 5, "Geometry"),
+            ],
+        );
+        let d = run(g, vec![quad()]);
+        assert!(tris(&d) > 12);
+        let (lo, hi) = bounds(&d);
+        assert!(lo[0] < -0.9 && hi[0] > 1.9);
     }
 }

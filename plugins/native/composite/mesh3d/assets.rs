@@ -165,6 +165,7 @@ impl Fit {
 }
 
 pub(super) struct Asset {
+    pub names: Vec<String>,
     pub surfaces: Vec<Draw>,
     rig: Option<pmx::Rig>,
     pub(super) animation: Option<gltf::Animation>,
@@ -260,12 +261,20 @@ impl Asset {
             (!solid || embedded.is_some()) && shape["NormalizeSize"] != false,
             shape["GroundToOrigin"] == true,
         )?;
+        let mut seen = std::collections::HashSet::new();
+        let names = parts
+            .iter()
+            .map(|p| p.name.trim())
+            .filter(|name| !name.is_empty() && seen.insert(*name))
+            .map(str::to_owned)
+            .collect();
         let surfaces = if rig.is_some() || animation.is_some() {
             vec![]
         } else {
             fit.apply(parts)?
         };
         Ok(Self {
+            names,
             surfaces,
             rig,
             animation,
@@ -298,7 +307,11 @@ impl Asset {
             .apply(rig.sample(tick, vowels, shape, local, duration, fps)?)
     }
     pub fn bytes(&self) -> usize {
-        self.rig.as_ref().map_or(0, pmx::Rig::bytes)
+        self.names
+            .iter()
+            .map(|s| size_of::<String>() + s.capacity())
+            .sum::<usize>()
+            + self.rig.as_ref().map_or(0, pmx::Rig::bytes)
             + self.animation.as_ref().map_or(0, gltf::Animation::bytes)
             + self
                 .surfaces

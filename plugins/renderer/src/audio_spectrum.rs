@@ -51,9 +51,8 @@ fn samples(source: &str, start: i64, count: usize, channel: AudioSpectrumChannel
     })
 }
 
-fn spectrum(mut real: Vec<f32>, shape: Shape, count: usize) -> Vec<f32> {
+fn fft(real: &mut [f32], imag: &mut [f32]) {
     let n = real.len();
-    let mut imag = vec![0f32; n];
     for i in 0..n {
         let j = i.reverse_bits() >> (usize::BITS - n.ilog2());
         if i < j { real.swap(i, j); }
@@ -63,8 +62,23 @@ fn spectrum(mut real: Vec<f32>, shape: Shape, count: usize) -> Vec<f32> {
             phases.clear();
             phases.extend((0..n / 2).map(|k| (-std::f32::consts::TAU * k as f32 / n as f32).sin_cos()));
         }
-        butterflies(&mut real, &mut imag, phases);
+        butterflies(real, imag, phases);
     });
+}
+
+pub fn hann_magnitudes(mut samples: [f32; 1024]) -> [f32; 512] {
+    let mut imag = [0.; 1024];
+    for (i, s) in samples.iter_mut().enumerate() {
+        *s *= 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / 1023.).cos();
+    }
+    fft(&mut samples, &mut imag);
+    std::array::from_fn(|i| samples[i].hypot(imag[i]) / 256.)
+}
+
+fn spectrum(mut real: Vec<f32>, shape: Shape, count: usize) -> Vec<f32> {
+    let n = real.len();
+    let mut imag = vec![0f32; n];
+    fft(&mut real, &mut imag);
     let range = shape.audio_spectrum_frequency_range / 100.;
     let start = (1. - range) * shape.audio_spectrum_frequency_position / 100.;
     let edge = |i| 20. * (RATE as f32 / 40.).powf(start + range * i as f32 / count as f32);
