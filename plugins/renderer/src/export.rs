@@ -1197,6 +1197,15 @@ pub(super) fn render_preview_frame_mode_inner(
             && frame < clip.start_frame.saturating_add(clip.duration_frames)
             && matches!(clip.kind, ClipKind::Image | ClipKind::Video | ClipKind::Text))
         .collect();
+    let groups = crate::meshes::groups(&active);
+    if let [group] = groups.as_slice()
+        && group.len() == active.len() && !crate::meshes::postprocess(active[0])
+        && output.is_none() && !preserve_alpha
+    {
+        let mut pixels = crate::meshes::render(project, &active, frame, [width, height])?;
+        crate::meshes::flatten_bgra(&mut pixels, project.background_argb);
+        return Ok((width, height, pixels));
+    }
     // Gaps in a dialogue track need no FFmpeg process. Keep non-black
     // backgrounds on the usual YUV conversion path for identical colors.
     let background = project.background_argb;
@@ -1213,6 +1222,26 @@ pub(super) fn render_preview_frame_mode_inner(
         .map_err(|error| format!("Could not create preview assets folder: {error}"))?;
     let _temporary_assets = TemporaryAssets(assets_path);
     let assets_dir = &_temporary_assets.0;
+    let mut layers = Vec::with_capacity(groups.len());
+    for range in &groups {
+        let rgba = crate::meshes::render(project, &active[range.clone()], frame, [width, height])?;
+        let path = assets_dir.join(format!("mesh-{}.png", range.start));
+        image::save_buffer(&path, &rgba, width, height, image::ColorType::Rgba8)
+            .map_err(|e| format!("Cannot save mesh layer: {e}"))?;
+        let first = active[range.start];
+        let mut layer = crate::document::clip(first.id, "3D", first.start_frame, first.duration_frames, ClipKind::Image);
+        layer.effects.clone_from(&first.effects);
+        layer.plugin_effect.clone_from(&first.plugin_effect);
+        layer.blend = first.blend;
+        layer.clipping = first.clipping;
+        layer.matte = first.matte;
+        layer.source = Some(path.to_string_lossy().into_owned());
+        layer.always_on_top = first.always_on_top;
+        layers.push(layer);
+    }
+    for (range, layer) in groups.into_iter().zip(&layers).rev() {
+        active.splice(range, [layer]);
+    }
     let mut command = Command::new("ffmpeg");
     command.args(["-hide_banner", "-loglevel", "error", "-y"]);
     let alpha_format = if preserve_alpha || full_size { ",format=rgba" } else { "" };
@@ -1948,6 +1977,7 @@ fn draw_order(left: &Clip, right: &Clip) -> std::cmp::Ordering {
 // Ordered planes can cross; captures, clipping and effect-local transforms also
 // consume depth before the final viewport projection.
 pub(super) fn frame_composite(clip: &Clip) -> bool {
+    if crate::meshes::matches(clip) { return true; }
     if clip.has_text_animation() || clip.text_style.as_ref().is_some_and(|style| style.split_by_character) { return true; }
     // drawtext counts the minus sign as a digit and is limited to signed 32-bit totals.
     if let Some(timer) = clip.timer {
@@ -3904,7 +3934,7 @@ fn visual_fade_expr(
     expression
 }
 
-fn visual_fade_value(clip: &crate::document::Clip, frame: u64, project: &Project) -> f32 {
+pub(super) fn visual_fade_value(clip: &crate::document::Clip, frame: u64, project: &Project) -> f32 {
     let fade = clip.fade;
     let (start, length) = clip.portrait_fade_span.unwrap_or((clip.start_frame, clip.duration_frames));
     let elapsed = seconds(frame.saturating_sub(start), project);

@@ -9,6 +9,8 @@ use std::{
     sync::{Arc, LazyLock, Mutex, RwLock, Weak},
     time::SystemTime,
 };
+#[path = "mesh3d.rs"]
+mod mesh3d;
 #[path = "target.rs"]
 mod target;
 #[path = "software.rs"]
@@ -24,6 +26,7 @@ const TEXTURE_LIMIT: usize = 64 * 1024 * 1024;
 static COMPOSITOR: RwLock<Option<LazyLock<Compositor>>> = RwLock::new(Some(LazyLock::new(Compositor::new)));
 
 pub(crate) fn set_enabled(enabled: bool) {
+    mesh3d::set_enabled(enabled);
     let mut slot = COMPOSITOR.write().unwrap_or_else(|err| err.into_inner());
     if enabled != slot.is_some() {
         *slot = if enabled { Some(LazyLock::new(Compositor::new)) } else { None };
@@ -530,6 +533,7 @@ pub(super) fn render_bgra(
             }
             if clip.scene_ref.is_some()
                 || clip.shape.is_some()
+                || mesh3d::matches(clip)
                 || clip.transition.is_some()
                 || !clip.effects.is_empty()
                 || clip.layer_item.is_some()

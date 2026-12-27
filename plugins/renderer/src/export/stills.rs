@@ -72,6 +72,7 @@ fn scene_span(root: &Project, index: usize, frame: u64, remaining: &mut usize) -
             span.end = span.end.min(end).min(parent_frame(child_span.end.min(length)));
         } else {
             use svvm_core::animation::InterpolationMode::Step;
+            if crate::meshes::matches(clip) { return single; }
             let frozen = matches!(clip.kind, ClipKind::Video) && clip.source.is_some()
                 && clip.playback.percent == 0. && clip.speed_keyframes.is_empty()
                 && clip.portrait.is_none() && clip.effects.is_empty();

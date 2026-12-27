@@ -522,6 +522,16 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
                 )
             }).transpose().map_err(|error| format!("{label}: {error}"))?;
             (source, None)
+        } else if let Some(shape) = &opaque_shape
+            && iyahon_type_name(&shape.shape_type2) == Some("Model3D.D3DModelShapePlugin")
+            && shape.shape_parameter["EmbeddedMeshData"].as_str().is_none_or(|s| s.trim().is_empty())
+            && let Some(file) = shape.shape_parameter["FilePath"].as_str()
+            && Path::new(file).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("obj"))
+        {
+            // Keep unresolved references opaque for lossless round trips. Never
+            // let the live renderer open the raw reference from the YMMP.
+            let path = resolve_media(project_dir, file, project_file_path, input, output, false).ok();
+            (path.map(|p| p.to_string_lossy().into_owned()), None)
         } else if kind == "ShapeItem" && channels.audio_source.is_some() {
             let file = channels.audio_source.take().expect("audio spectrum source");
             let media_name = file.rsplit(['/', '\\']).next().map(str::to_owned);

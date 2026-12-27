@@ -24,6 +24,9 @@ pub mod waveform;
 
 pub const JAPANESE_FONT: &str = if cfg!(target_os = "macos") { "Hiragino Sans" } else { "Noto Sans CJK JP" };
 
+mod meshes;
+pub use meshes::set_mesh_renderer;
+
 type EffectRenderer = fn(&Clip, &Project, &Path, u64, u64, bool, &AtomicBool, bool) -> Result<Option<PathBuf>, String>;
 static EFFECT_RENDERER: OnceLock<EffectRenderer> = OnceLock::new();
 
