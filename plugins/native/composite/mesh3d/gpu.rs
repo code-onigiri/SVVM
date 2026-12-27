@@ -6,18 +6,33 @@ use wgpu::util::DeviceExt;
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-// One draw's uniforms occupy 240 bytes; dynamic offsets must be aligned.
-const UNIFORM_BYTES: usize = 256;
-const UNIFORM_BINDING: u64 = 256;
+// One draw's uniforms occupy 1280 bytes; dynamic offsets must be aligned.
+const UNIFORM_BYTES: usize = 1280;
+const UNIFORM_BINDING: u64 = UNIFORM_BYTES as u64;
 const SHADOW_SIZE: u32 = 1024;
 const MAX_TEXTURES: usize = 256;
 const MAX_UVS: usize = 256;
+const MAX_LIGHTS: usize = 16;
+const ENV_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const DEFAULT_LIGHT_DIR: [f32; 3] = [0.4, -0.6, -0.7];
+const DEFAULT_LIGHT_INTENSITY: f32 = 3.14159265;
 
 const ATTRS: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4];
 const UV_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![3 => Float32x2];
 
 const SHADER: &str = r#"
+struct Light {
+    // position xyz, kind (0 directional, 1 point, 2 spot, 3 area)
+    pos_kind: vec4<f32>,
+    // direction xyz from light towards scene, range (0 = unbounded)
+    dir_range: vec4<f32>,
+    // rgb, intensity
+    color_int: vec4<f32>,
+    // cos inner, cos outer, area width, area height
+    spot_area: vec4<f32>,
+};
+
 struct Uniforms {
     model: mat4x4<f32>,
     n0: vec4<f32>,
@@ -29,14 +44,19 @@ struct Uniforms {
     light_vp: mat4x4<f32>,
     // metallic, roughness, ambient intensity, shadow strength
     material: vec4<f32>,
-    // textured, shadow map valid, unused, unused
+    // textured, shadow map valid, env map valid, light count
     flags: vec4<f32>,
+    // env rotation rad, env intensity, env max mip, shadow light index + 1
+    env: vec4<f32>,
+    lights: array<Light, 16>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(1) @binding(0) var color_tex: texture_2d<f32>;
 @group(1) @binding(1) var color_samp: sampler;
 @group(2) @binding(0) var shadow_tex: texture_depth_2d;
 @group(2) @binding(1) var shadow_samp: sampler_comparison;
+@group(3) @binding(0) var env_tex: texture_2d<f32>;
+@group(3) @binding(1) var env_samp: sampler;
 
 struct In {
     @location(0) pos: vec3<f32>,
@@ -71,6 +91,68 @@ struct Out {
     return u.light_vp * (u.model * vec4<f32>(v.pos, 1.0));
 }
 
+const PI: f32 = 3.14159265;
+
+fn safe_normalize(v: vec3<f32>) -> vec3<f32> {
+    let len = length(v);
+    return select(vec3<f32>(0.0, 0.0, 1.0), v / len, len > 1e-6);
+}
+
+// Cook-Torrance GGX; `l` lights the diffuse term, `spec_l` the specular term.
+fn pbr_direct(
+    base: vec3<f32>,
+    metallic: f32,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    spec_l: vec3<f32>,
+    spec_roughness: f32,
+    spec_scale: f32,
+) -> vec3<f32> {
+    let ndotl = max(dot(n, l), 0.0);
+    if ndotl <= 0.0001 {
+        return vec3<f32>(0.0);
+    }
+    let ndotv = max(dot(n, v), 0.001);
+    let h = safe_normalize(spec_l + v);
+    let ndoth = max(dot(n, h), 0.0);
+    let vdoth = max(dot(v, h), 0.0);
+    let ndl_s = max(dot(n, spec_l), 0.0);
+    let r = spec_roughness;
+    let a2 = r * r * r * r;
+    let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    let d = a2 / (PI * denom * denom + 1e-6);
+    let k = (r + 1.0) * (r + 1.0) / 8.0;
+    let g = (ndl_s / (ndl_s * (1.0 - k) + k + 1e-6))
+        * (ndotv / (ndotv * (1.0 - k) + k + 1e-6));
+    let f0 = mix(vec3<f32>(0.04), base, metallic);
+    let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vdoth, 5.0);
+    let spec = (d * g) * fresnel / (4.0 * ndl_s * ndotv + 1e-4);
+    let diffuse = base * (1.0 - metallic) / PI;
+    return diffuse * ndotl + spec * ndl_s * spec_scale;
+}
+
+// Equirectangular UV for a world direction (+Y up), rotated about Y by `rot`.
+fn env_uv(dir: vec3<f32>, rot: f32) -> vec2<f32> {
+    let d = safe_normalize(dir);
+    let s = sin(rot);
+    let c = cos(rot);
+    let r = vec3<f32>(d.x * c + d.z * s, d.y, -d.x * s + d.z * c);
+    return vec2<f32>(
+        atan2(r.x, -r.z) / (2.0 * PI) + 0.5,
+        acos(clamp(r.y, -1.0, 1.0)) / PI,
+    );
+}
+
+fn env_brdf_approx(f0: vec3<f32>, roughness: f32, ndotv: f32) -> vec3<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * ndotv)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + vec3<f32>(ab.y);
+}
+
 @fragment fn fs(v: Out) -> @location(0) vec4<f32> {
     var base = v.color.rgb * u.tint.rgb;
     var alpha = v.color.a * u.tint.a;
@@ -88,42 +170,156 @@ struct Out {
     if unlit < 1.0 {
         let nlen = length(v.normal);
         let n = select(vec3<f32>(0.0, 0.0, 1.0), v.normal / nlen, nlen > 1e-6);
-        let light_dir = normalize(vec3<f32>(-0.4, 0.6, 0.7));
-        let view_dir = normalize(vec3<f32>(0.0, 0.0, max(u.view.x, 1.0)) - v.world);
+        let view_dir = safe_normalize(vec3<f32>(0.0, 0.0, max(u.view.x, 1.0)) - v.world);
         let metallic = clamp(u.material.x, 0.0, 1.0);
         let roughness = clamp(u.material.y, 0.04, 1.0);
-        let ndotl = max(dot(n, light_dir), 0.0);
         let ndotv = max(dot(n, view_dir), 0.001);
-        let h = normalize(light_dir + view_dir);
-        let ndoth = max(dot(n, h), 0.0);
-        let vdoth = max(dot(view_dir, h), 0.0);
-
-        // Cook-Torrance GGX.
-        let a2 = roughness * roughness * roughness * roughness;
-        let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
-        let d = a2 / (3.14159265 * denom * denom + 1e-6);
-        let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
-        let g = (ndotl / (ndotl * (1.0 - k) + k + 1e-6))
-            * (ndotv / (ndotv * (1.0 - k) + k + 1e-6));
         let f0 = mix(vec3<f32>(0.04), base, metallic);
-        let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vdoth, 5.0);
-        let spec = (d * g) * fresnel / (4.0 * ndotl * ndotv + 1e-4);
-        let diffuse = base * (1.0 - metallic) / 3.14159265;
-        let radiance = 3.14159265;
+        let shadow_idx = i32(u.env.w) - 1;
+        let light_count = i32(u.flags.w);
+        var lit_rgb = vec3<f32>(0.0);
 
-        var shadow = 1.0;
-        if u.flags.y > 0.5 && u.material.w > 0.0 {
-            let lp = u.light_vp * vec4<f32>(v.world, 1.0);
-            let uv = lp.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-            if uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0 {
-                let lit = textureSampleCompareLevel(shadow_tex, shadow_samp, uv, lp.z - 0.0015);
-                shadow = mix(1.0, lit, clamp(u.material.w, 0.0, 1.0));
+        for (var i = 0; i < 16; i = i + 1) {
+            if i >= light_count { break; }
+            let light = u.lights[i];
+            let kind = light.pos_kind.w;
+            let intensity = light.color_int.w;
+            if !(intensity > 0.0001) { continue; }
+            let light_pos = light.pos_kind.xyz;
+            let forward = safe_normalize(light.dir_range.xyz);
+            let range = light.dir_range.w;
+            let color = light.color_int.rgb;
+            var l = vec3<f32>(0.0, 0.0, 1.0);
+            var attenuation = 1.0;
+            var spec_l = l;
+            var spec_scale = 1.0;
+            var spec_roughness = roughness;
+
+            if kind < 0.5 {
+                // Directional: direction points from light towards scene.
+                l = -forward;
+                spec_l = l;
+            } else if kind > 2.5 {
+                // Area rectangle facing `forward`.
+                let up_fallback = select(
+                    vec3<f32>(0.0, 1.0, 0.0),
+                    vec3<f32>(0.0, 0.0, 1.0),
+                    abs(forward.y) > 0.9,
+                );
+                let right = safe_normalize(cross(forward, up_fallback));
+                let up = safe_normalize(cross(right, forward));
+                let to_pixel = v.world - light_pos;
+                if dot(to_pixel, forward) <= 0.0 { continue; }
+                let half_w = max(light.spot_area.z, 0.0) * 0.5;
+                let half_h = max(light.spot_area.w, 0.0) * 0.5;
+                let closest = light_pos
+                    + right * clamp(dot(to_pixel, right), -half_w, half_w)
+                    + up * clamp(dot(to_pixel, up), -half_h, half_h);
+                let to_light = closest - v.world;
+                let dist = length(to_light);
+                l = to_light / max(dist, 0.001);
+                spec_l = l;
+                if range > 0.0 {
+                    let falloff = clamp(1.0 - dist / range, 0.0, 1.0);
+                    attenuation = falloff * falloff;
+                }
+                let cos_inner = light.spot_area.x;
+                let cos_outer = light.spot_area.y;
+                let emit_cos = clamp(dot(-l, forward), 0.0, 1.0);
+                if emit_cos <= cos_outer { continue; }
+                attenuation *= emit_cos
+                    * clamp((emit_cos - cos_outer) / max(cos_inner - cos_outer, 0.001), 0.0, 1.0);
+                // Representative point for specular.
+                let rray = reflect(-view_dir, n);
+                let denom = dot(rray, forward);
+                if denom < -1e-4 {
+                    let t_hit = dot(light_pos - v.world, forward) / denom;
+                    if t_hit > 0.0 {
+                        let hit = v.world + rray * t_hit - light_pos;
+                        let spec_pt = light_pos
+                            + right * clamp(dot(hit, right), -half_w, half_w)
+                            + up * clamp(dot(hit, up), -half_h, half_h);
+                        let to_spec = spec_pt - v.world;
+                        let dist_spec = max(length(to_spec), 0.001);
+                        spec_l = to_spec / dist_spec;
+                        let a0 = max(roughness * roughness, 0.0025);
+                        let cone = max(light.spot_area.z, light.spot_area.w) * 0.25;
+                        let a_prime = clamp(a0 + cone / (2.0 * dist_spec), 0.0, 1.0);
+                        spec_scale = (a0 * a0) / max(a_prime * a_prime, 1e-4);
+                        spec_roughness = clamp(roughness + 0.08 * (1.0 - spec_scale), 0.06, 1.0);
+                    }
+                }
+            } else {
+                // Point (1) / spot (2).
+                let to_light = light_pos - v.world;
+                let dist = length(to_light);
+                if range > 0.0 && dist >= range { continue; }
+                l = to_light / max(dist, 0.001);
+                spec_l = l;
+                if range > 0.0 {
+                    let falloff = clamp(1.0 - dist / range, 0.0, 1.0);
+                    attenuation = falloff * falloff;
+                }
+                if kind > 1.5 {
+                    let cos_inner = light.spot_area.x;
+                    let cos_outer = light.spot_area.y;
+                    let spot_cos = dot(-l, forward);
+                    if spot_cos <= cos_outer { continue; }
+                    attenuation *= clamp(
+                        (spot_cos - cos_outer) / max(cos_inner - cos_outer, 0.001),
+                        0.0,
+                        1.0,
+                    );
+                }
             }
+            if !(attenuation > 0.0001) { continue; }
+            let ndotl = max(dot(n, l), 0.0);
+            if ndotl <= 0.0001 { continue; }
+
+            var shadow = 1.0;
+            if kind < 0.5 && i == shadow_idx && u.flags.y > 0.5 && u.material.w > 0.0 {
+                let lp = u.light_vp * vec4<f32>(v.world, 1.0);
+                let uv = lp.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+                if uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0 {
+                    let lit = textureSampleCompareLevel(shadow_tex, shadow_samp, uv, lp.z - 0.0015);
+                    shadow = mix(1.0, lit, clamp(u.material.w, 0.0, 1.0));
+                }
+            }
+
+            let light_rad = color * intensity * attenuation * shadow;
+            lit_rgb += pbr_direct(
+                base, metallic, n, view_dir, l, spec_l, spec_roughness, spec_scale,
+            ) * light_rad;
         }
 
-        let direct = (diffuse + spec) * radiance * ndotl * shadow;
-        let ambient = base * clamp(u.material.z, 0.0, 1.0);
-        let lit_rgb = direct + ambient;
+        if u.flags.z > 0.5 {
+            let rot = u.env.x;
+            let env_int = max(u.env.y, 0.0);
+            let max_mip = max(u.env.z, 0.0);
+            let amb = clamp(u.material.z, 0.0, 1.0);
+            let r_vec = reflect(-view_dir, n);
+            let fresnel = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0)
+                * pow(1.0 - ndotv, 5.0);
+            let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
+            let diffuse_env = min(
+                textureSampleLevel(env_tex, env_samp, env_uv(n, rot), max_mip).rgb,
+                vec3<f32>(64.0),
+            );
+            let mip = clamp(
+                pow(clamp((roughness - 0.04) / 0.96, 0.0, 1.0), 0.85) * max_mip,
+                0.0,
+                max_mip,
+            );
+            let spec_env = min(
+                textureSampleLevel(env_tex, env_samp, env_uv(r_vec, rot), mip).rgb,
+                vec3<f32>(256.0),
+            );
+            lit_rgb += (kd * base * diffuse_env * amb
+                + spec_env * env_brdf_approx(f0, roughness, ndotv)) * env_int;
+        } else {
+            lit_rgb += base * clamp(u.material.z, 0.0, 1.0);
+        }
+
         rgb = mix(lit_rgb, base, unlit);
     }
     // Premultiplied output; converted to straight RGBA after readback.
@@ -134,11 +330,14 @@ struct Out {
 pub(super) struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    adapter_info: wgpu::AdapterInfo,
     pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    env_sampler: wgpu::Sampler,
+    env: Option<EnvEntry>,
     uniform: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     meshes: HashMap<usize, MeshEntry>,
     uvs: HashMap<usize, UvEntry>,
@@ -150,6 +349,12 @@ pub(super) struct Gpu {
     fallback_uv_count: u32,
     target: Option<Target>,
     frame: u64,
+}
+
+struct EnvEntry {
+    image: Weak<image::Rgb32FImage>,
+    bind_group: wgpu::BindGroup,
+    max_mip: f32,
 }
 
 struct MeshEntry {
@@ -247,6 +452,7 @@ impl Gpu {
                 })
                 .await
                 .map_err(|err| format!("mesh3d: no GPU adapter: {err}"))?;
+            let adapter_info = adapter.get_info();
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: Some("SVVM mesh3d renderer"),
@@ -318,6 +524,16 @@ impl Gpu {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
                 mipmap_filter: wgpu::FilterMode::Nearest,
+                ..Default::default()
+            });
+            let env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("mesh3d env sampler"),
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             });
             let white_bind = upload_texture_bind_group(
@@ -393,7 +609,12 @@ impl Gpu {
                 layout: Some(
                     &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: None,
-                        bind_group_layouts: &[&layout, &texture_layout, &shadow_layout],
+                        bind_group_layouts: &[
+                            &layout,
+                            &texture_layout,
+                            &shadow_layout,
+                            &texture_layout,
+                        ],
                         push_constant_ranges: &[],
                     }),
                 ),
@@ -480,11 +701,14 @@ impl Gpu {
             Ok(Self {
                 device,
                 queue,
+                adapter_info,
                 pipeline,
                 shadow_pipeline,
                 layout,
                 texture_layout,
                 sampler,
+                env_sampler,
+                env: None,
                 uniform: None,
                 meshes: HashMap::new(),
                 uvs: HashMap::new(),
@@ -500,11 +724,16 @@ impl Gpu {
         })
     }
 
+    pub(super) fn adapter_info(&self) -> &wgpu::AdapterInfo {
+        &self.adapter_info
+    }
+
     pub(super) fn render(
         &mut self,
         width: u32,
         height: u32,
         draws: &[super::Draw],
+        lighting: &super::Lighting,
     ) -> Result<Vec<u8>, String> {
         if width == 0 || height == 0 {
             return Ok(Vec::new());
@@ -534,7 +763,10 @@ impl Gpu {
             shadow_pipeline,
             layout,
             texture_layout,
+            adapter_info: _,
             sampler,
+            env_sampler,
+            env,
             uniform,
             meshes,
             uvs,
@@ -606,6 +838,24 @@ impl Gpu {
             texture_keys.push(key);
         }
 
+        let (env_valid, env_max_mip) = match lighting.environment.as_ref() {
+            Some(image) => {
+                match env_key(
+                    env,
+                    device,
+                    queue,
+                    texture_layout,
+                    env_sampler,
+                    image,
+                    max_dim,
+                ) {
+                    Some(max_mip) => (true, max_mip),
+                    None => (false, 0.0),
+                }
+            }
+            None => (false, 0.0),
+        };
+
         let mut shadow_casters = vec![false; draws.len()];
         let mut any_caster = false;
         for (i, draw) in draws.iter().enumerate() {
@@ -614,10 +864,20 @@ impl Gpu {
                 any_caster = true;
             }
         }
-        let light_vp = if any_caster {
-            shadow_view_proj(meshes, &mesh_keys, draws, &shadow_casters)
+        // Shadow map follows the first directional light, or the default light.
+        let shadow_dir = if lighting.lights.is_empty() {
+            Some(DEFAULT_LIGHT_DIR)
         } else {
-            None
+            lighting
+                .lights
+                .iter()
+                .take(MAX_LIGHTS)
+                .find(|light| light[0][3] < 0.5)
+                .map(|light| [light[1][0], light[1][1], light[1][2]])
+        };
+        let light_vp = match (any_caster, shadow_dir) {
+            (true, Some(dir)) => shadow_view_proj(meshes, &mesh_keys, draws, &shadow_casters, dir),
+            _ => None,
         };
         let shadows = light_vp.is_some();
         let light_vp = light_vp.unwrap_or([0.; 16]);
@@ -651,6 +911,9 @@ impl Gpu {
                 light_vp,
                 shadows,
                 texture_keys[i].is_some(),
+                lighting,
+                env_valid,
+                env_max_mip,
             );
             data[i * stride..i * stride + UNIFORM_BYTES]
                 .copy_from_slice(bytemuck::cast_slice(&packed));
@@ -745,6 +1008,11 @@ impl Gpu {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(2, &*shadow_bind, &[]);
+            let env_bind = env
+                .as_ref()
+                .map(|entry| &entry.bind_group)
+                .unwrap_or(&*white_bind);
+            pass.set_bind_group(3, env_bind, &[]);
             for (i, key) in mesh_keys.iter().enumerate() {
                 let Some(key) = key else { continue };
                 let entry = &meshes[key];
@@ -918,6 +1186,215 @@ fn texture_key(
     Some(ptr)
 }
 
+/// IEEE f32 to f16 bits, saturating finite values and mapping non-finite to zero.
+fn f32_to_f16(value: f32) -> u16 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let v = value.clamp(-65504.0, 65504.0);
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0 {
+        return sign;
+    }
+    let mut e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7bff;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let mut out = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        if rem > half || (rem == half && (out & 1) != 0) {
+            out += 1;
+        }
+        return sign | out as u16;
+    }
+    let round = 0x0000_0fff + ((mant >> 13) & 1);
+    let mut m = mant + round;
+    if m & 0x0080_0000 != 0 {
+        m = 0;
+        e += 1;
+        if e >= 31 {
+            return sign | 0x7bff;
+        }
+    }
+    sign | ((e as u16) << 10) | ((m >> 13) as u16)
+}
+
+fn upload_environment(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    image: &image::Rgb32FImage,
+    max_dim: u32,
+) -> Option<(wgpu::BindGroup, f32)> {
+    let (src_w, src_h) = (image.width(), image.height());
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let raw = image.as_raw();
+    // Downscale oversized maps instead of rejecting them.
+    let factor = src_w.max(src_h).saturating_sub(1) / max_dim.max(1) + 1;
+    let dst_w = (src_w / factor.max(1)).max(1);
+    let dst_h = (src_h / factor.max(1)).max(1);
+    let mut level: Vec<[f32; 4]> = Vec::with_capacity((dst_w * dst_h) as usize);
+    if factor <= 1 {
+        for px in raw.chunks_exact(3) {
+            level.push([px[0], px[1], px[2], 1.0]);
+        }
+    } else {
+        for y in 0..dst_h {
+            let y0 = y * src_h / dst_h;
+            let y1 = ((y + 1) * src_h / dst_h).max(y0 + 1).min(src_h);
+            for x in 0..dst_w {
+                let x0 = x * src_w / dst_w;
+                let x1 = ((x + 1) * src_w / dst_w).max(x0 + 1).min(src_w);
+                let mut sum = [0f32; 3];
+                let mut n = 0u32;
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let i = ((sy * src_w + sx) * 3) as usize;
+                        sum[0] += raw[i];
+                        sum[1] += raw[i + 1];
+                        sum[2] += raw[i + 2];
+                        n += 1;
+                    }
+                }
+                let inv = 1.0 / n.max(1) as f32;
+                level.push([sum[0] * inv, sum[1] * inv, sum[2] * inv, 1.0]);
+            }
+        }
+    }
+
+    let mip_count = 32 - dst_w.max(dst_h).leading_zeros();
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("mesh3d environment"),
+        size: wgpu::Extent3d {
+            width: dst_w,
+            height: dst_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: mip_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: ENV_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let (mut w, mut h) = (dst_w, dst_h);
+    for mip in 0..mip_count {
+        let row_bytes = (w * 8) as usize;
+        let stride = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+        let mut bytes = vec![0u8; stride * h as usize];
+        for y in 0..h as usize {
+            let row = &mut bytes[y * stride..y * stride + row_bytes];
+            for (x, px) in level[y * w as usize..(y + 1) * w as usize]
+                .iter()
+                .enumerate()
+            {
+                let o = x * 8;
+                row[o..o + 2].copy_from_slice(&f32_to_f16(px[0]).to_le_bytes());
+                row[o + 2..o + 4].copy_from_slice(&f32_to_f16(px[1]).to_le_bytes());
+                row[o + 4..o + 6].copy_from_slice(&f32_to_f16(px[2]).to_le_bytes());
+                row[o + 6..o + 8].copy_from_slice(&f32_to_f16(px[3]).to_le_bytes());
+            }
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: mip,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride as u32),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        if mip + 1 >= mip_count {
+            break;
+        }
+        let nw = (w / 2).max(1);
+        let nh = (h / 2).max(1);
+        let mut next = Vec::with_capacity((nw * nh) as usize);
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut sum = [0f32; 4];
+                for dy in 0..2 {
+                    let sy = (y * 2 + dy).min(h - 1);
+                    for dx in 0..2 {
+                        let sx = (x * 2 + dx).min(w - 1);
+                        let px = level[(sy * w + sx) as usize];
+                        for c in 0..4 {
+                            sum[c] += px[c];
+                        }
+                    }
+                }
+                next.push([sum[0] * 0.25, sum[1] * 0.25, sum[2] * 0.25, sum[3] * 0.25]);
+            }
+        }
+        level = next;
+        w = nw;
+        h = nh;
+    }
+    let view = texture.create_view(&Default::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("mesh3d environment bind"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    Some((bind_group, (mip_count - 1) as f32))
+}
+
+fn env_key(
+    env: &mut Option<EnvEntry>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    image: &Arc<image::Rgb32FImage>,
+    max_dim: u32,
+) -> Option<f32> {
+    if let Some(entry) = env.as_ref() {
+        if entry.image.as_ptr() == Arc::as_ptr(image) && entry.image.strong_count() > 0 {
+            return Some(entry.max_mip);
+        }
+    }
+    *env = None;
+    let (bind_group, max_mip) = upload_environment(device, queue, layout, sampler, image, max_dim)?;
+    *env = Some(EnvEntry {
+        image: Arc::downgrade(image),
+        bind_group,
+        max_mip,
+    });
+    Some(max_mip)
+}
+
 fn mesh_buffer(
     meshes: &mut HashMap<usize, MeshEntry>,
     device: &wgpu::Device,
@@ -1011,7 +1488,10 @@ fn pack_uniform(
     light_vp: [f32; 16],
     shadows: bool,
     textured: bool,
-) -> [f32; 64] {
+    lighting: &super::Lighting,
+    env_valid: bool,
+    env_max_mip: f32,
+) -> [f32; 320] {
     let p = &draw.params;
     let focal = p[0][3];
     let [sx, sy, sz, opacity] = p[1];
@@ -1022,7 +1502,7 @@ fn pack_uniform(
     let (c0, c1, c2) = (col(0), col(1), col(2));
     let inv = |s: f32| if s.abs() > 1e-6 { 1.0 / s } else { 0.0 };
 
-    let mut u = [0f32; 64];
+    let mut u = [0f32; 320];
     u[0..16].copy_from_slice(&model_matrix(draw));
     let i0 = inv(sx);
     let i1 = inv(sy);
@@ -1034,8 +1514,67 @@ fn pack_uniform(
     u[32..36].copy_from_slice(&[focal, unlit, logical_w, logical_h]);
     u[36..52].copy_from_slice(&light_vp);
     u[52..56].copy_from_slice(&draw.material);
+    let (light_count, shadow_index) = if lighting.lights.is_empty() {
+        // Old single-light default: direction (-0.4, 0.6, 0.7) towards the scene at intensity PI.
+        let [dx, dy, dz] = normalize(DEFAULT_LIGHT_DIR);
+        let rows = [
+            [0., 0., 0., 0.],
+            [dx, dy, dz, 0.],
+            [1., 1., 1., DEFAULT_LIGHT_INTENSITY],
+            [0.; 4],
+        ];
+        for (r, row) in rows.iter().enumerate() {
+            u[64 + r * 4..64 + r * 4 + 4].copy_from_slice(row);
+        }
+        (1usize, 0i32)
+    } else {
+        let mut count = 0usize;
+        let mut shadow_index = -1i32;
+        for (i, light) in lighting.lights.iter().take(MAX_LIGHTS).enumerate() {
+            let base = 64 + i * 16;
+            for r in 0..4 {
+                for c in 0..4 {
+                    let v = light[r][c];
+                    u[base + r * 4 + c] = if v.is_finite() { v } else { 0. };
+                }
+            }
+            if u[base + 3] < 0.5 {
+                if shadow_index < 0 {
+                    shadow_index = i as i32;
+                }
+                let dir = [u[base + 4], u[base + 5], u[base + 6]];
+                if dot(dir, dir) <= 1e-12 {
+                    u[base + 4..base + 7].copy_from_slice(&DEFAULT_LIGHT_DIR);
+                }
+            }
+            count += 1;
+        }
+        (count, shadow_index)
+    };
     u[56] = if textured { 1. } else { 0. };
     u[57] = if shadows { 1. } else { 0. };
+    u[58] = if env_valid { 1. } else { 0. };
+    u[59] = light_count as f32;
+    let rotation = if lighting.rotation.is_finite() {
+        lighting.rotation
+    } else {
+        0.
+    };
+    let intensity = if lighting.intensity.is_finite() {
+        lighting.intensity
+    } else {
+        0.
+    };
+    u[60..64].copy_from_slice(&[
+        rotation,
+        intensity,
+        if env_max_mip.is_finite() {
+            env_max_mip
+        } else {
+            0.
+        },
+        (shadow_index + 1) as f32,
+    ]);
     u
 }
 
@@ -1065,13 +1604,22 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 }
 
 /// World-space orthographic light projection mapping the AABB into clip x/y [-1,1], z [0,1].
-fn light_view_proj(min: [f32; 3], max: [f32; 3]) -> Option<[f32; 16]> {
+/// `dir` points from the light towards the scene.
+fn light_view_proj(min: [f32; 3], max: [f32; 3], dir: [f32; 3]) -> Option<[f32; 16]> {
     if !min.iter().chain(max.iter()).all(|v| v.is_finite()) {
         return None;
     }
-    // Keep in sync with `light_dir` in the fragment shader.
-    let light = normalize([-0.4, 0.6, 0.7]);
-    let f = [-light[0], -light[1], -light[2]];
+    let dir = if dir.iter().all(|v| v.is_finite()) {
+        dir
+    } else {
+        DEFAULT_LIGHT_DIR
+    };
+    let len = dot(dir, dir).sqrt();
+    let f = if len > 1e-12 {
+        [dir[0] / len, dir[1] / len, dir[2] / len]
+    } else {
+        normalize(DEFAULT_LIGHT_DIR)
+    };
     let up = if f[1].abs() > 0.99 {
         [1., 0., 0.]
     } else {
@@ -1127,6 +1675,7 @@ fn shadow_view_proj(
     keys: &[Option<usize>],
     draws: &[super::Draw],
     casters: &[bool],
+    dir: [f32; 3],
 ) -> Option<[f32; 16]> {
     let mut wmin = [f32::INFINITY; 3];
     let mut wmax = [f32::NEG_INFINITY; 3];
@@ -1172,7 +1721,7 @@ fn shadow_view_proj(
     if !any {
         return None;
     }
-    light_view_proj(wmin, wmax)
+    light_view_proj(wmin, wmax, dir)
 }
 
 /// Strip row padding and unpremultiply the render target into straight RGBA8.
@@ -1180,14 +1729,14 @@ fn straight_rgba(mapped: &[u8], stride: usize, width: usize, height: usize) -> V
     let row_bytes = width * 4;
     let mut out = Vec::with_capacity(row_bytes * height);
     for row in mapped.chunks_exact(stride).take(height) {
-        for px in row[..row_bytes].chunks_exact(4) {
+        let start = out.len();
+        out.extend_from_slice(&row[..row_bytes]);
+        for px in out[start..].chunks_exact_mut(4) {
             let a = px[3];
-            if a == 0 || a == 255 {
-                out.extend_from_slice(px);
-            } else {
-                let inv =
-                    |c: u8| ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
-                out.extend_from_slice(&[inv(px[0]), inv(px[1]), inv(px[2]), a]);
+            if a != 0 && a != 255 {
+                for c in &mut px[..3] {
+                    *c = ((u32::from(*c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
+                }
             }
         }
     }
@@ -1218,6 +1767,60 @@ mod tests {
         }
     }
 
+    fn lighting(lights: Vec<[[f32; 4]; 4]>) -> super::super::Lighting {
+        super::super::Lighting {
+            lights,
+            ..Default::default()
+        }
+    }
+
+    fn directional(dir: [f32; 3], color: [f32; 3], intensity: f32) -> [[f32; 4]; 4] {
+        [
+            [0., 0., 0., 0.],
+            [dir[0], dir[1], dir[2], 0.],
+            [color[0], color[1], color[2], intensity],
+            [0.; 4],
+        ]
+    }
+
+    fn quad_mesh(normal: [f32; 3]) -> Arc<Vec<Vertex>> {
+        let v = |x: f32, y: f32| [x, y, 0., normal[0], normal[1], normal[2], 1., 1., 1., 1.];
+        Arc::new(vec![
+            v(-0.5, -0.5),
+            v(0.5, -0.5),
+            v(0.5, 0.5),
+            v(-0.5, -0.5),
+            v(0.5, 0.5),
+            v(-0.5, 0.5),
+        ])
+    }
+
+    fn quad_draw(
+        pos: [f32; 3],
+        material: [f32; 4],
+        unlit: f32,
+        tint: [f32; 4],
+    ) -> super::super::Draw {
+        super::super::Draw {
+            mesh: quad_mesh([0., 0., 1.]),
+            uv: Arc::new(Vec::new()),
+            texture: None,
+            material,
+            params: [
+                [pos[0], pos[1], pos[2], 100.],
+                [16., 16., 1., 1.],
+                [0., 0., 0., unlit],
+                tint,
+                [64., 64., 0., 0.],
+            ],
+        }
+    }
+
+    fn center(pixels: &[u8]) -> [u8; 4] {
+        let i = (32 * 64 + 32) * 4;
+        pixels[i..i + 4].try_into().unwrap()
+    }
+
     #[test]
     fn rotation_xyz_is_intrinsic_x_then_y_then_z() {
         let r = rotation(0., 0., std::f32::consts::FRAC_PI_2);
@@ -1241,7 +1844,17 @@ mod tests {
     fn uniform_packs_translation_scale_tint_and_material() {
         let draw = draw([0.2, 0.7, 0.3, 0.5], 0.);
         let light_vp: [f32; 16] = std::array::from_fn(|i| i as f32);
-        let u = pack_uniform(&draw, 640., 480., light_vp, true, true);
+        let u = pack_uniform(
+            &draw,
+            640.,
+            480.,
+            light_vp,
+            true,
+            true,
+            &lighting(vec![]),
+            false,
+            0.,
+        );
         assert_eq!(&u[0..4], &[2., 0., 0., 0.]);
         assert_eq!(&u[4..8], &[0., 4., 0., 0.]);
         assert_eq!(&u[8..12], &[0., 0., 8., 0.]);
@@ -1259,7 +1872,17 @@ mod tests {
     #[test]
     fn untextured_and_unshadowed_flags_are_zero() {
         let draw = draw([0., 0.65, 0.35, 0.], 1.);
-        let u = pack_uniform(&draw, 640., 480., [0.; 16], false, false);
+        let u = pack_uniform(
+            &draw,
+            640.,
+            480.,
+            [0.; 16],
+            false,
+            false,
+            &lighting(vec![]),
+            false,
+            0.,
+        );
         assert_eq!(&u[56..58], &[0., 0.]);
     }
 
@@ -1274,7 +1897,7 @@ mod tests {
     fn light_matrix_maps_bounds_into_unit_cube() {
         let min = [-100., -50., 0.];
         let max = [120., 80., 60.];
-        let m = light_view_proj(min, max).unwrap();
+        let m = light_view_proj(min, max, DEFAULT_LIGHT_DIR).unwrap();
         let xform = |p: [f32; 3]| {
             [
                 m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
@@ -1303,7 +1926,11 @@ mod tests {
         let toward = xform([light[0] * 100., light[1] * 100., light[2] * 100.]);
         let away = xform([-light[0] * 100., -light[1] * 100., -light[2] * 100.]);
         assert!(toward[2] < away[2]);
-        assert!(light_view_proj([f32::NAN; 3], [1.; 3]).is_none());
+        assert!(light_view_proj([f32::NAN; 3], [1.; 3], DEFAULT_LIGHT_DIR).is_none());
+        // A custom light direction maps its own axis into depth.
+        let m = light_view_proj(min, max, [0., 0., -1.]).unwrap();
+        let depth = |z: f32| m[10] * z + m[14];
+        assert!(depth(60.) < depth(0.));
     }
 
     #[test]
@@ -1314,5 +1941,254 @@ mod tests {
         mapped[256..260].copy_from_slice(&[10, 20, 30, 0]);
         let out = straight_rgba(&mapped, 256, 1, 2);
         assert_eq!(out, vec![255, 128, 0, 128, 10, 20, 30, 0]);
+    }
+
+    #[test]
+    fn empty_lights_pack_old_default_directional_light() {
+        let draw = draw([0., 0.5, 0.35, 0.], 0.);
+        let u = pack_uniform(
+            &draw,
+            640.,
+            480.,
+            [0.; 16],
+            false,
+            false,
+            &lighting(vec![]),
+            false,
+            0.,
+        );
+        assert_eq!(&u[56..60], &[0., 0., 0., 1.]);
+        assert_eq!(&u[60..64], &[0., 1., 0., 1.]);
+        assert_eq!(&u[64..68], &[0., 0., 0., 0.]);
+        let dir = normalize(DEFAULT_LIGHT_DIR);
+        for i in 0..3 {
+            close(u[68 + i], dir[i]);
+        }
+        close(u[71], 0.);
+        assert_eq!(&u[72..76], &[1., 1., 1., DEFAULT_LIGHT_INTENSITY]);
+        assert_eq!(&u[76..80], &[0.; 4]);
+    }
+
+    #[test]
+    fn lights_pack_rows_and_shadow_follows_first_directional() {
+        let draw = draw([0., 0.5, 0.35, 0.], 0.);
+        let mut lights = vec![
+            [
+                [1., 2., 3., 1.],
+                [0., 0., -1., 50.],
+                [1., 0.5, 0.25, 2.],
+                [0., 0., 0., 0.],
+            ],
+            directional([0., 0., -1.], [1., 1., 1.], 3.),
+            directional([1., 0., 0.], [0., 0., 1.], 4.),
+        ];
+        let u = pack_uniform(
+            &draw,
+            640.,
+            480.,
+            [0.; 16],
+            true,
+            false,
+            &super::super::Lighting {
+                lights: lights.clone(),
+                environment: None,
+                rotation: 0.5,
+                intensity: 2.0,
+                ..Default::default()
+            },
+            true,
+            4.0,
+        );
+        assert_eq!(&u[58..60], &[1., 3.]);
+        assert_eq!(&u[60..64], &[0.5, 2.0, 4.0, 2.0]);
+        for (i, light) in lights[..3].iter().enumerate() {
+            for r in 0..4 {
+                let base = 64 + i * 16 + r * 4;
+                assert_eq!(&u[base..base + 4], &light[r]);
+            }
+        }
+        // Supported maximum of 16 lights is never dropped early.
+        for i in 0..20 {
+            lights.push(directional([0., 0., -1.], [1., 1., 1.], i as f32));
+        }
+        let u = pack_uniform(
+            &draw,
+            640.,
+            480.,
+            [0.; 16],
+            false,
+            false,
+            &lighting(lights),
+            false,
+            0.,
+        );
+        assert_eq!(u[59], 16.);
+        // Non-finite light components are sanitized.
+        let bad = [[[f32::NAN; 4]; 4]];
+        let u = pack_uniform(
+            &draw,
+            640.,
+            480.,
+            [0.; 16],
+            false,
+            false,
+            &lighting(bad.to_vec()),
+            false,
+            0.,
+        );
+        assert_eq!(&u[64..68], &[0.; 4]);
+        assert_eq!(&u[68..71], &DEFAULT_LIGHT_DIR);
+        assert_eq!(&u[72..80], &[0.; 8]);
+    }
+
+    #[test]
+    fn f32_to_f16_encodes_filterable_hdr_values() {
+        assert_eq!(f32_to_f16(0.0), 0);
+        assert_eq!(f32_to_f16(1.0), 0x3c00);
+        assert_eq!(f32_to_f16(-2.0), 0xc000);
+        assert_eq!(f32_to_f16(0.5), 0x3800);
+        assert_eq!(f32_to_f16(65504.0), 0x7bff);
+        assert_eq!(f32_to_f16(1e9), 0x7bff);
+        assert_eq!(f32_to_f16(f32::NAN), 0);
+        assert_eq!(f32_to_f16(f32::INFINITY), 0);
+    }
+
+    fn gpu() -> Option<Gpu> {
+        Gpu::new().ok()
+    }
+
+    #[test]
+    fn no_light_matches_explicit_default_and_unlit_is_exact() {
+        let Some(mut gpu) = gpu() else { return };
+        let base = quad_draw([0., 0., 0.], [0., 0.5, 0.35, 0.], 0., [1.; 4]);
+        let a = gpu
+            .render(64, 64, &[base.clone()], &lighting(vec![]))
+            .unwrap();
+        let explicit = lighting(vec![directional(
+            normalize(DEFAULT_LIGHT_DIR),
+            [1., 1., 1.],
+            DEFAULT_LIGHT_INTENSITY,
+        )]);
+        let b = gpu.render(64, 64, &[base], &explicit).unwrap();
+        assert_eq!(a, b);
+        assert_ne!(center(&a), [0, 0, 0, 255]);
+
+        let unlit = quad_draw([0., 0., 0.], [0., 0.5, 0.35, 0.], 1., [1., 0.5, 0.25, 1.]);
+        let u0 = gpu
+            .render(64, 64, &[unlit.clone()], &lighting(vec![]))
+            .unwrap();
+        let bright = lighting(vec![directional([0., 0., -1.], [1., 1., 1.], 5.)]);
+        let u1 = gpu.render(64, 64, &[unlit], &bright).unwrap();
+        assert_eq!(u0, u1);
+        assert_eq!(center(&u0), [255, 128, 64, 255]);
+    }
+
+    #[test]
+    fn directional_shadow_follows_first_directional_light() {
+        let Some(mut gpu) = gpu() else { return };
+        let receiver = quad_draw([0., 0., 0.], [0., 0.5, 0.35, 1.], 0., [1.; 4]);
+        // Occluder sits twenty pixels along the light ray in front of the receiver.
+        let occluder = quad_draw([-12., 0., 16.], [0., 0.5, 0.35, 1.], 0., [1.; 4]);
+        let dir = [0.6, 0., -0.8];
+        let light = lighting(vec![directional(
+            dir,
+            [1., 1., 1.],
+            DEFAULT_LIGHT_INTENSITY,
+        )]);
+        let shadowed = center(
+            &gpu.render(64, 64, &[receiver.clone(), occluder.clone()], &light)
+                .unwrap(),
+        );
+
+        // A leading non-directional light does not steal the shadow.
+        let point = [
+            [0., 0., 0., 1.],
+            [0., 0., -1., 0.],
+            [1., 1., 1., 0.],
+            [0.; 4],
+        ];
+        let light2 = lighting(vec![
+            point,
+            directional(dir, [1., 1., 1.], DEFAULT_LIGHT_INTENSITY),
+        ]);
+        let shadowed2 = center(
+            &gpu.render(64, 64, &[receiver.clone(), occluder.clone()], &light2)
+                .unwrap(),
+        );
+        assert_eq!(shadowed, shadowed2);
+
+        // A light along -Z does not align this occluder over the receiver.
+        let light3 = lighting(vec![directional(
+            [0., 0., -1.],
+            [1., 1., 1.],
+            DEFAULT_LIGHT_INTENSITY,
+        )]);
+        let lit = center(
+            &gpu.render(64, 64, &[receiver.clone(), occluder.clone()], &light3)
+                .unwrap(),
+        );
+        assert!(shadowed[0] + 60 < lit[0], "{shadowed:?} vs {lit:?}");
+
+        // Shadow strength zero leaves the receiver lit.
+        let receiver0 = quad_draw([0., 0., 0.], [0., 0.5, 0.35, 0.], 0., [1.; 4]);
+        let occluder0 = quad_draw([-12., 0., 16.], [0., 0.5, 0.35, 0.], 0., [1.; 4]);
+        let noshadow = center(&gpu.render(64, 64, &[receiver0, occluder0], &light).unwrap());
+        assert!(
+            shadowed[0] + 60 < noshadow[0],
+            "{shadowed:?} vs {noshadow:?}"
+        );
+    }
+
+    #[test]
+    fn environment_samples_rotate_and_scale_with_intensity() {
+        let Some(mut gpu) = gpu() else { return };
+        let env = Arc::new(image::Rgb32FImage::from_fn(16, 8, |x, _| {
+            if x == 11 || x == 12 {
+                image::Rgb([1.0, 1.0, 1.0])
+            } else {
+                image::Rgb([0.0, 0.0, 0.0])
+            }
+        }));
+        // Zero-intensity light suppresses the default directional light.
+        let zero = directional([0., 0., -1.], [1., 1., 1.], 0.);
+        let metal = quad_draw([0., 0., 0.], [1., 0.04, 1., 0.], 0., [1.; 4]);
+        let with_env = |rot, intensity| super::super::Lighting {
+            lights: vec![zero],
+            environment: Some(env.clone()),
+            rotation: rot,
+            intensity,
+            ..Default::default()
+        };
+        let dark = center(
+            &gpu.render(64, 64, &[metal.clone()], &with_env(0., 0.))
+                .unwrap(),
+        );
+        assert_eq!(dark, [0, 0, 0, 255]);
+        // +Z reflection maps to the seam (dark) at rotation 0 and the lit texel at 90 degrees.
+        let a = center(
+            &gpu.render(64, 64, &[metal.clone()], &with_env(0., 1.))
+                .unwrap(),
+        );
+        let b = center(
+            &gpu.render(64, 64, &[metal], &with_env(std::f32::consts::FRAC_PI_2, 1.))
+                .unwrap(),
+        );
+        assert_eq!(a, [0, 0, 0, 255]);
+        assert!(b[0] > 20, "{b:?}");
+
+        // Rough dielectric gets ambient diffuse from the environment.
+        let flat = Arc::new(image::Rgb32FImage::from_pixel(
+            4,
+            2,
+            image::Rgb([0.5, 0.25, 0.1]),
+        ));
+        let rough = quad_draw([0., 0., 0.], [0., 1.0, 1.0, 0.], 0., [1.; 4]);
+        let l = super::super::Lighting {
+            lights: vec![zero],
+            environment: Some(flat),
+            ..Default::default()
+        };
+        let c = center(&gpu.render(64, 64, &[rough], &l).unwrap());
+        assert!(c[0] > 10 && c[1] > 5, "{c:?}");
     }
 }

@@ -148,7 +148,7 @@ pub(super) fn export_transition_project_until(
         .iter()
         .filter(|track| track.visible)
         .flat_map(|track| track.clips.iter().map(move |clip| (track, clip)))
-        .filter(|(_, clip)| !clip.hidden && range.is_none_or(|r| r.intersects(clip.start_frame, original_duration(clip))))
+        .filter(|(_, clip)| !clip.hidden && !crate::meshes::control(clip) && range.is_none_or(|r| r.intersects(clip.start_frame, original_duration(clip))))
         .collect();
     let assets = TemporaryAssets::create(output)?;
     let assets_dir = &assets.0;
@@ -1228,7 +1228,7 @@ pub(super) fn render_preview_frame_mode_inner(
     let mut active: Vec<_> = project.tracks.iter()
         .filter(|track| track.visible)
         .flat_map(|track| &track.clips)
-        .filter(|clip| !clip.hidden && frame >= clip.start_frame
+        .filter(|clip| !clip.hidden && !crate::meshes::control(clip) && frame >= clip.start_frame
             && frame < clip.start_frame.saturating_add(clip.duration_frames)
             && matches!(clip.kind, ClipKind::Image | ClipKind::Video | ClipKind::Text))
         .collect();

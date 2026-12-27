@@ -394,7 +394,7 @@ pub(crate) fn write_bundle(mut project: Project, output: &Path) -> Result<(), St
                                 return Err(format!("{source}: expected an HLSL source file"));
                             }
                             None
-                        } else if crate::ymmp::is_mesh_path(path) || path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("svg")) {
+                        } else if crate::ymmp::is_mesh_path(path) || crate::ymmp::valid_shape_source("EnvironmentMapPath",path) || path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("svg")) {
                             None
                         } else { crate::probe_import_media(path).map_err(|e| format!("{source}: {e}"))?.2 };
                         let ext = path.extension().and_then(|e| e.to_str())
@@ -776,8 +776,7 @@ fn item_with_voice_profile(
         if !matches!(clip.kind, ClipKind::Image) || clip.scene_ref.is_some() || clip.shape.is_some()
             || clip.transition.is_some() || clip.layer_item.is_some()
             || clip.source.as_deref().is_some_and(|file|
-                crate::ymmp::iyahon_type_name(&opaque.shape_type2) != Some("Model3D.D3DModelShapePlugin")
-                || !crate::ymmp::is_mesh_path(Path::new(file)))
+                crate::ymmp::shape_source_key(opaque).is_none_or(|key| !crate::ymmp::valid_shape_source(key, Path::new(file))))
             || clip.source_start_frame != 0 || clip.portrait.is_some()
         {
             return Err(format!("{label}: opaque YMMP shape metadata requires a source-less shape clip"));
@@ -1437,10 +1436,11 @@ fn item_with_voice_profile(
             }
             value["ShapeParameter"] = opaque.shape_parameter.clone();
             if let Some(source) = &clip.source {
-                let original = opaque.shape_parameter["FilePath"].as_str().unwrap_or_default().replace('\\', "/");
+                let key = crate::ymmp::shape_source_key(opaque).ok_or("Unsupported 3D source")?;
+                let original = opaque.shape_parameter[key].as_str().unwrap_or_default().replace('\\', "/");
                 let base = output.parent().unwrap_or(Path::new("."));
                 if base.join(original).canonicalize().ok().as_deref() != Some(Path::new(source)) {
-                    value["ShapeParameter"]["FilePath"] = json!(portable_path(source, output, &label)?);
+                    value["ShapeParameter"][key] = json!(portable_path(source, output, &label)?);
                 }
             }
         } else if kind == "svg_shape" {

@@ -8,6 +8,7 @@ pub struct MediaInfo {
     video: bool,
     image_container: bool,
     pub dimensions: Option<(u64, u64)>,
+    pub frame_rate: Option<[u32; 2]>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -60,11 +61,11 @@ pub fn audio_info(path: &Path) -> Result<MediaInfo, String> {
 
 fn inspect(path: &Path, protocols: &str) -> Result<MediaInfo, String> {
     if let Some(duration) = crate::media_audio::pcm_duration(path) {
-        return Ok(MediaInfo { audio_streams: 1, duration: Some(duration), video: false, image_container: false, dimensions: None });
+        return Ok(MediaInfo { audio_streams: 1, duration: Some(duration), video: false, image_container: false, dimensions: None, frame_rate: None });
     }
     let output = std::process::Command::new("ffprobe")
         .args(["-v", "error", "-protocol_whitelist", protocols, "-show_entries",
-            "format=duration,format_name:stream=codec_type,width,height:stream_disposition=attached_pic", "-of", "json", "-i"])
+            "format=duration,format_name:stream=codec_type,width,height,r_frame_rate,avg_frame_rate:stream_disposition=attached_pic", "-of", "json", "-i"])
         .arg(path).output().map_err(|error| error.to_string())?;
     if !output.status.success() {
         return Err("対応する素材として開けません".into());
@@ -78,7 +79,11 @@ fn inspect(path: &Path, protocols: &str) -> Result<MediaInfo, String> {
         .filter(|duration| duration.is_finite() && *duration > 0.);
     let audio_streams = streams.iter().filter(|stream| stream["codec_type"] == "audio").count();
     let image_container = meta["format"]["format_name"].as_str().is_some_and(image_format);
-    Ok(MediaInfo { audio_streams, duration, video: video.is_some(), image_container, dimensions })
+    let frame_rate = video.filter(|v| v["r_frame_rate"] == v["avg_frame_rate"]).and_then(|v| {
+        let (n, d) = v["r_frame_rate"].as_str()?.split_once('/')?;
+        Some([n.parse().ok()?, d.parse().ok()?])
+    }).filter(|&[n,d]| n > 0 && d > 0);
+    Ok(MediaInfo { audio_streams, duration, video: video.is_some(), image_container, dimensions, frame_rate })
 }
 
 pub(crate) fn image_format(formats: &str) -> bool {
@@ -128,7 +133,7 @@ pub fn import_info(path: &Path) -> Result<(ClipKind, MediaInfo), String> {
         && let Some(size) = static_png_size(path)
     {
         return Ok((ClipKind::Image, MediaInfo {
-            audio_streams: 0, duration: None, video: true, image_container: true, dimensions: Some(size),
+            audio_streams: 0, duration: None, video: true, image_container: true, dimensions: Some(size), frame_rate: None,
         }));
     }
     let mut info = if local_video(path) {

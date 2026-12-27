@@ -18,6 +18,12 @@ pub(super) fn matches(clip: &Clip) -> bool {
     PROVIDER.get().is_some_and(|(accept, _)| accept(clip))
 }
 
+// Scene controls (including environment maps) are sampled from the project by
+// the provider. They are not visible media and must not split a depth group.
+pub(super) fn control(clip: &Clip) -> bool {
+    clip.ymmp_opaque.as_ref().is_some_and(|m| m.shape.is_some()) && !matches(clip)
+}
+
 pub(super) fn postprocess(clip: &Clip) -> bool {
     !clip.effects.is_empty()
         || clip
@@ -87,9 +93,17 @@ pub(super) fn render(
 pub(super) fn flatten_bgra(pixels: &mut [u8], background: u32) {
     let [a, r, g, b] = background.to_be_bytes();
     let bg = [b, g, r].map(|c| u16::from(c) * u16::from(a) / 255);
+    let solid = [bg[0] as u8, bg[1] as u8, bg[2] as u8, 255];
     for pixel in pixels.chunks_exact_mut(4) {
         let alpha = u16::from(pixel[3]);
+        if alpha == 0 {
+            pixel.copy_from_slice(&solid);
+            continue;
+        }
         pixel.swap(0, 2);
+        if alpha == 255 {
+            continue;
+        }
         for i in 0..3 {
             pixel[i] = ((u16::from(pixel[i]) * alpha + bg[i] * (255 - alpha) + 127) / 255) as u8;
         }

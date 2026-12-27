@@ -9,6 +9,9 @@ use assets::{Asset, Part, decode, sidecar};
 mod gltf;
 #[path = "mesh3d/gpu.rs"]
 mod gpu;
+#[path = "mesh3d/lighting.rs"]
+mod lighting;
+use lighting::Lighting;
 #[path = "mesh3d/model.rs"]
 mod model;
 #[path = "mesh3d/pmx.rs"]
@@ -17,6 +20,8 @@ mod pmx;
 mod primitive;
 #[path = "mesh3d/speech.rs"]
 mod speech;
+#[path = "mesh3d/video.rs"]
+mod video;
 pub(crate) use primitive::sample_f32;
 
 type Vertex = [f32; 10];
@@ -42,6 +47,8 @@ struct Renderer {
     gpu: Option<gpu::Gpu>,
     cache: VecDeque<Entry>,
     audio: speech::Audio,
+    environment: lighting::Environment,
+    videos: video::Streams,
     images: VecDeque<(String, SystemTime, Arc<image::RgbaImage>)>,
 }
 
@@ -89,43 +96,6 @@ fn same_asset(a: &Value, b: &Value) -> bool {
     let geometry = |key: &str| !matches!(key, "LocalRotX" | "LocalRotY" | "LocalRotZ");
     a.iter().all(|(k, v)| !geometry(k) || b.get(k) == Some(v))
         && b.keys().all(|k| !geometry(k) || a.contains_key(k))
-}
-
-fn lights(project: &Project, frame: u64) -> [f32; 2] {
-    let mut values = [0.35, 0.];
-    for clip in project
-        .tracks
-        .iter()
-        .filter(|t| t.visible)
-        .flat_map(|t| &t.clips)
-    {
-        if clip.hidden
-            || frame < clip.start_frame
-            || frame - clip.start_frame >= clip.duration_frames
-        {
-            continue;
-        }
-        let Some(shape) = clip.ymmp_opaque.as_ref().and_then(|m| m.shape.as_ref()) else {
-            continue;
-        };
-        let p = &shape.shape_parameter;
-        let sample = |key, base| {
-            primitive::value(p, key, base, frame - clip.start_frame, clip.duration_frames)
-        };
-        match crate::ymmp::iyahon_type_name(&shape.shape_type2) {
-            Some("Lighting.D3DEnvironmentShapePlugin") => {
-                if p["OverrideIblAndAmbient"] == true {
-                    values[0] = sample("IblIntensity", 0.65).clamp(0., 5.);
-                }
-                if p["WorkbenchEnableShadow"] == true {
-                    values[1] = sample("WorkbenchShadowIntensity", 0.5).clamp(0., 1.);
-                }
-            }
-            Some("Lighting.D3DLightShapePlugin") if p["CastShadow"] == true => values[1] = 1.,
-            _ => {}
-        }
-    }
-    values
 }
 
 impl Renderer {
@@ -180,6 +150,9 @@ impl Renderer {
                     bytes <= 64 << 20
                 });
             }
+        }
+        if matches!(clip.kind, ClipKind::Video) {
+            texture = self.videos.next(project, clip, frame, size);
         }
         let (texture, w, h) = if let Some(img) = texture {
             let (w, h) = (img.width() as f32, img.height() as f32);
@@ -288,14 +261,22 @@ impl Renderer {
                 &self.cache[0].asset
             }
         };
-        let tick = local as f32 * 30. * project.frame_rate_den as f32
-            / project.frame_rate_num as f32
-            * sample("VmdSpeed", 1.)
-            + sample("VmdOffsetFrame", 0.);
+        let seconds = local as f32 * project.frame_rate_den as f32 / project.frame_rate_num as f32;
+        let (tick, looped) = if asset.animation.is_some() {
+            (
+                seconds * sample("AnimationSpeed", 1.) + sample("AnimationOffsetSeconds", 0.),
+                shape["AnimationLoop"] == true,
+            )
+        } else {
+            (
+                seconds * 30. * sample("VmdSpeed", 1.) + sample("VmdOffsetFrame", 0.),
+                shape["VmdLoop"] == true,
+            )
+        };
         let vowels = self
             .audio
             .vowels(project, frame, shape, sample("LipSyncGain", 1.));
-        let mut draws = asset.pose(tick, shape["VmdLoop"] == true, vowels)?;
+        let mut draws = asset.pose(tick, looped, vowels)?;
         let at = |p| clip.value_at(p, frame);
         let units = if model && shape["NormalizeSize"] == false {
             sample("UnitScale", 100.)
@@ -352,14 +333,14 @@ fn render(
     let mut vertices = 0;
     let mut textures = std::collections::HashSet::new();
     let mut texture_bytes = 0;
-    let lighting = lights(project, frame);
+    let lighting = lighting::sample(project, frame, &mut renderer.environment)?;
     for clip in clips {
         let opacity = fade(clip, frame, project);
         let start = draws.len();
         if matches(clip) {
             draws.extend(
                 renderer
-                    .draw(project, clip, frame, viewport, opacity, lighting)
+                    .draw(project, clip, frame, viewport, opacity, lighting.defaults)
                     .map_err(|e| format!("3D clip {}: {e}", clip.id))?,
             );
         } else {
@@ -377,9 +358,21 @@ fn render(
     }
     draws.sort_by(|a, b| a.params[0][2].total_cmp(&b.params[0][2]));
     if renderer.gpu.is_none() {
-        renderer.gpu = Some(gpu::Gpu::new()?);
+        let gpu = gpu::Gpu::new()?;
+        if std::env::var_os("SVVM_EXPORT_PROFILE").is_some_and(|v| v == "1") {
+            let info = gpu.adapter_info();
+            eprintln!(
+                "SVVM_PROFILE {}",
+                serde_json::json!({"stage":"mesh_adapter","name":info.name,"device":format!("{:?}",info.device_type),"backend":format!("{:?}",info.backend)})
+            );
+        }
+        renderer.gpu = Some(gpu);
     }
-    renderer.gpu.as_mut().unwrap().render(w, h, &draws)
+    renderer
+        .gpu
+        .as_mut()
+        .unwrap()
+        .render(w, h, &draws, &lighting)
 }
 
 #[cfg(test)]

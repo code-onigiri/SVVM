@@ -155,6 +155,7 @@ impl Fit {
 pub(super) struct Asset {
     pub surfaces: Vec<Draw>,
     rig: Option<pmx::Rig>,
+    pub(super) animation: Option<gltf::Animation>,
     fit: Fit,
 }
 impl Asset {
@@ -166,6 +167,7 @@ impl Asset {
         duration: u64,
     ) -> Result<Self, String> {
         let mut rig = None;
+        let mut animation = None;
         let single = |mesh| {
             vec![Part {
                 mesh,
@@ -210,16 +212,34 @@ impl Asset {
                         })
                         .transpose()?;
                     let mut r = pmx::Rig::load(&bytes, path, motion.as_deref())?;
+                    r.configure(
+                        shape["EnableIK"] != false,
+                        shape["EnableSpringBone"] == true,
+                        shape["SpringEnableColliders"] != false,
+                    );
                     if shape["VmdApplyMorphs"] == false {
                         r.disable_morph_tracks()
                     }
                     let parts = r.pose(-1., [0.; 5])?;
-                    if motion.is_some() || speech::mode(shape) != 0 {
+                    if motion.is_some() || speech::mode(shape) != 0 || r.dynamic() {
                         rig = Some(r)
                     }
                     parts
                 }
-                _ => gltf::load(&bytes, path)?,
+                _ => {
+                    let index = shape["AnimationIndex"].as_u64().unwrap_or(0);
+                    let (parts, clip) = gltf::load(
+                        &bytes,
+                        path,
+                        index
+                            .try_into()
+                            .map_err(|_| "Invalid glTF animation index")?,
+                    )?;
+                    if shape["EnableAnimation"] != false {
+                        animation = clip
+                    }
+                    parts
+                }
             }
         };
         let fit = Fit::new(
@@ -227,14 +247,22 @@ impl Asset {
             (!solid || embedded.is_some()) && shape["NormalizeSize"] != false,
             shape["GroundToOrigin"] == true,
         )?;
-        let surfaces = if rig.is_some() {
+        let surfaces = if rig.is_some() || animation.is_some() {
             vec![]
         } else {
             fit.apply(parts)?
         };
-        Ok(Self { surfaces, rig, fit })
+        Ok(Self {
+            surfaces,
+            rig,
+            animation,
+            fit,
+        })
     }
     pub fn pose(&self, frame: f32, looped: bool, vowels: [f32; 5]) -> Result<Vec<Draw>, String> {
+        if let Some(clip) = &self.animation {
+            return self.fit.apply(clip.pose(frame, looped)?);
+        }
         let Some(rig) = &self.rig else {
             return Ok(self.surfaces.clone());
         };
@@ -242,12 +270,13 @@ impl Asset {
         let tick = if looped && end > 0. {
             frame.rem_euclid(end)
         } else {
-            frame.clamp(0., end)
+            frame.max(0.)
         };
         self.fit.apply(rig.pose(tick, vowels)?)
     }
     pub fn bytes(&self) -> usize {
         self.rig.as_ref().map_or(0, pmx::Rig::bytes)
+            + self.animation.as_ref().map_or(0, gltf::Animation::bytes)
             + self
                 .surfaces
                 .iter()

@@ -4,6 +4,11 @@ use std::{
     sync::Arc,
 };
 
+#[path = "pmx_dynamics.rs"]
+mod pmx_dynamics;
+
+use pmx_dynamics::{Ik, IkLink, Joint, RigidBody};
+
 const MAX_VERTS: usize = 1_000_000;
 const MAX_INDICES: usize = 1_000_000;
 const MAX_PARTS: usize = 256;
@@ -15,8 +20,12 @@ const MAX_OFFSETS: usize = 4_000_000;
 const MAX_BONE_DEPTH: usize = 512;
 const MAX_GROUP_DEPTH: usize = 8;
 const MAX_KEYS: usize = 1_000_000;
+const MAX_FRAMES: usize = 65_536;
+const MAX_RIGID: usize = 4_096;
+const MAX_JOINTS: usize = 4_096;
+const MAX_IK_LINKS: usize = 64;
 
-type Mat3 = [[f32; 3]; 3];
+pub(super) type Mat3 = [[f32; 3]; 3];
 
 struct Rd<'a> {
     b: &'a [u8],
@@ -160,11 +169,13 @@ struct Morph {
     kind: MorphKind,
 }
 
-struct Bone {
+pub(super) struct Bone {
     name: String,
     name_en: String,
     pos: [f32; 3],
     parent: i32,
+    tail: [f32; 3],
+    ik: Option<Ik>,
 }
 
 struct BoneTrack {
@@ -190,6 +201,11 @@ pub(super) struct Rig {
     apply_morphs: bool,
     max_frame: f32,
     bytes: usize,
+    rigid_bodies: Vec<RigidBody>,
+    joints: Vec<Joint>,
+    ik_enabled: bool,
+    physics_enabled: bool,
+    colliders_enabled: bool,
 }
 
 fn vowel_slot(name: &str) -> Option<usize> {
@@ -293,6 +309,108 @@ fn parse_vmd(
         dedup_last(&mut track.keys, |key| key.0);
     }
     Ok((bone_tracks, morph_tracks, max_frame))
+}
+
+fn parse_physics(
+    rd: &mut Rd<'_>,
+    encoding: u8,
+    bone_size: u8,
+    morph_size: u8,
+    rigid_size: u8,
+) -> Result<(Vec<RigidBody>, Vec<Joint>), String> {
+    if rd.remaining() < 4 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let frame_count = rd.i32()?;
+    if frame_count < 0 || frame_count as usize > MAX_FRAMES {
+        return Err("PMX display frame count out of range".into());
+    }
+    for _ in 0..frame_count {
+        rd.text(encoding)?;
+        rd.text(encoding)?;
+        rd.u8()?; // special flag
+        let elements = rd.i32()?;
+        if elements < 0 || elements as usize > MAX_BONES + MAX_MORPHS {
+            return Err("PMX display frame element count out of range".into());
+        }
+        for _ in 0..elements {
+            match rd.u8()? {
+                0 => {
+                    rd.index(bone_size)?;
+                }
+                1 => {
+                    rd.index(morph_size)?;
+                }
+                _ => return Err("Invalid PMX display frame element type".into()),
+            }
+        }
+    }
+    if rd.remaining() < 4 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let body_count = rd.i32()?;
+    if body_count < 0 || body_count as usize > MAX_RIGID {
+        return Err("PMX rigid body count out of range".into());
+    }
+    let mut rigid_bodies = Vec::with_capacity(body_count as usize);
+    for _ in 0..body_count {
+        rd.text(encoding)?; // name
+        rd.text(encoding)?; // name_en
+        let bone = rd.index(bone_size)?;
+        let group = rd.u8()?;
+        let mask = rd.u16()?;
+        let shape = rd.u8()?;
+        let size = rd.vec3()?;
+        let pos = rd.vec3()?;
+        rd.vec3()?; // rotation
+        rd.f32()?; // mass
+        let lin_damp = rd.f32()?;
+        rd.f32()?; // angular damping
+        rd.f32()?; // restitution
+        rd.f32()?; // friction
+        let mode = rd.u8()?;
+        rigid_bodies.push(RigidBody {
+            bone,
+            group,
+            mask,
+            shape,
+            size,
+            pos: [pos[0], pos[1], -pos[2]],
+            lin_damp,
+            mode,
+        });
+    }
+    if rd.remaining() < 4 {
+        return Ok((rigid_bodies, Vec::new()));
+    }
+    let joint_count = rd.i32()?;
+    if joint_count < 0 || joint_count as usize > MAX_JOINTS {
+        return Err("PMX joint count out of range".into());
+    }
+    let mut joints = Vec::with_capacity(joint_count as usize);
+    for _ in 0..joint_count {
+        rd.text(encoding)?; // name
+        rd.text(encoding)?; // name_en
+        rd.u8()?; // joint type
+        let rb_a = rd.index(rigid_size)?;
+        let rb_b = rd.index(rigid_size)?;
+        rd.vec3()?; // position
+        rd.vec3()?; // rotation
+        rd.vec3()?; // translation min
+        rd.vec3()?; // translation max
+        let rot_min = rd.vec3()?;
+        let rot_max = rd.vec3()?;
+        rd.vec3()?; // spring translation
+        let spring_rot = rd.vec3()?;
+        joints.push(Joint {
+            rb_a,
+            rb_b,
+            rot_min,
+            rot_max,
+            spring_rot,
+        });
+    }
+    Ok((rigid_bodies, joints))
 }
 
 impl Rig {
@@ -482,6 +600,7 @@ impl Rig {
         }
         let bcap = (bone_count as usize).min(rd.remaining() / 28);
         let mut bones = Vec::with_capacity(bcap);
+        let mut tail_refs: Vec<(i32, [f32; 3])> = Vec::with_capacity(bcap);
         for _ in 0..bone_count {
             let name = rd.text(encoding)?.trim().to_string();
             let name_en = rd.text(encoding)?.trim().to_string();
@@ -489,11 +608,12 @@ impl Rig {
             let parent = rd.index(bone_size)?;
             rd.i32()?; // layer
             let flags = rd.u16()?;
-            if flags & 0x0001 != 0 {
-                rd.index(bone_size)?;
+            let (tail_bone, tail_offset) = if flags & 0x0001 != 0 {
+                (rd.index(bone_size)?, [0.0; 3])
             } else {
-                rd.vec3()?;
-            }
+                let t = rd.vec3()?;
+                (-1, [t[0], t[1], -t[2]])
+            };
             if flags & 0x0300 != 0 {
                 rd.index(bone_size)?;
                 rd.f32()?;
@@ -508,33 +628,68 @@ impl Rig {
             if flags & 0x2000 != 0 {
                 rd.i32()?;
             }
-            if flags & 0x0020 != 0 {
-                rd.index(bone_size)?; // target
-                rd.i32()?; // loop count
-                rd.f32()?; // limit angle
-                let links = rd.i32()?;
-                if links < 0 || links as usize > MAX_BONES {
+            let ik = if flags & 0x0020 != 0 {
+                let target = rd.index(bone_size)?;
+                let loops = rd.i32()?;
+                let limit_angle = rd.f32()?;
+                let link_count = rd.i32()?;
+                if link_count < 0 || link_count as usize > MAX_BONES {
                     return Err("Invalid PMX IK link count".into());
                 }
-                for _ in 0..links {
-                    rd.index(bone_size)?;
-                    if rd.u8()? != 0 {
-                        rd.vec3()?;
-                        rd.vec3()?;
+                let mut links = Vec::with_capacity((link_count as usize).min(MAX_IK_LINKS));
+                for _ in 0..link_count {
+                    let bone = rd.index(bone_size)?;
+                    let has_limit = rd.u8()?;
+                    let limits = if has_limit != 0 {
+                        let raw_min = rd.vec3()?;
+                        let raw_max = rd.vec3()?;
+                        // Mirror Z to match the model-space handedness flip.
+                        let min = [-raw_max[0], -raw_max[1], raw_min[2]];
+                        let max = [-raw_min[0], -raw_min[1], raw_max[2]];
+                        Some((
+                            [min[0].min(max[0]), min[1].min(max[1]), min[2].min(max[2])],
+                            [min[0].max(max[0]), min[1].max(max[1]), min[2].max(max[2])],
+                        ))
+                    } else {
+                        None
+                    };
+                    if links.len() < MAX_IK_LINKS {
+                        links.push(IkLink { bone, limits });
                     }
                 }
-            }
+                Some(Ik {
+                    target,
+                    loops,
+                    limit_angle,
+                    links,
+                })
+            } else {
+                None
+            };
+            tail_refs.push((tail_bone, tail_offset));
             bones.push(Bone {
                 name,
                 name_en,
                 pos: [p[0], p[1], -p[2]],
                 parent,
+                tail: [0.0; 3],
+                ik,
             });
         }
         for bone in &bones {
             if bone.parent < -1 || bone.parent >= bones.len() as i32 {
                 return Err("Invalid PMX bone parent".into());
             }
+        }
+        for (i, &(tail_bone, tail_offset)) in tail_refs.iter().enumerate() {
+            let tail = if tail_bone >= 0 && (tail_bone as usize) < bones.len() {
+                let b = &bones[i].pos;
+                let t = &bones[tail_bone as usize].pos;
+                [t[0] - b[0], t[1] - b[1], t[2] - b[2]]
+            } else {
+                tail_offset
+            };
+            bones[i].tail = tail;
         }
         for w in &weights {
             for &b in &w.b {
@@ -635,6 +790,9 @@ impl Rig {
             });
         }
 
+        let (rigid_bodies, joints) =
+            parse_physics(&mut rd, encoding, bone_size, morph_size, rigid_size)?;
+
         let mut loaded: HashMap<i32, Option<Arc<image::RgbaImage>>> = HashMap::new();
         let mut texture_bytes = 0usize;
         for material in &mut materials {
@@ -697,6 +855,11 @@ impl Rig {
             apply_morphs: true,
             max_frame,
             bytes: 0,
+            rigid_bodies,
+            joints,
+            ik_enabled: true,
+            physics_enabled: true,
+            colliders_enabled: true,
         };
         rig.bytes = rig.estimate_bytes();
         Ok(rig)
@@ -762,6 +925,26 @@ impl Rig {
         self.apply_morphs = false;
     }
 
+    pub(super) fn configure(&mut self, ik: bool, physics: bool, colliders: bool) {
+        self.ik_enabled = ik;
+        self.physics_enabled = physics;
+        self.colliders_enabled = colliders;
+    }
+
+    pub(super) fn dynamic(&self) -> bool {
+        let ik = self.ik_enabled
+            && self.bones.iter().any(|b| {
+                b.ik.as_ref()
+                    .is_some_and(|ik| ik.target >= 0 && !ik.links.is_empty())
+            });
+        let physics = self.physics_enabled
+            && self
+                .rigid_bodies
+                .iter()
+                .any(|rb| rb.mode != 0 && rb.bone >= 0 && (rb.bone as usize) < self.bones.len());
+        ik || physics
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.bytes
     }
@@ -776,7 +959,12 @@ impl Rig {
             + self.materials.len() * std::mem::size_of::<Material>();
         for bone in &self.bones {
             total += bone.name.len() + bone.name_en.len() + std::mem::size_of::<Bone>();
+            if let Some(ik) = &bone.ik {
+                total += ik.links.capacity() * std::mem::size_of::<IkLink>();
+            }
         }
+        total += self.rigid_bodies.capacity() * std::mem::size_of::<RigidBody>()
+            + self.joints.capacity() * std::mem::size_of::<Joint>();
         for morph in &self.morphs {
             total += morph.name.len() + morph.name_en.len() + std::mem::size_of::<Morph>();
             match &morph.kind {
@@ -806,11 +994,10 @@ impl Rig {
         total
     }
 
-    fn bone_transforms(&self, frame: f32) -> Result<(Vec<[f32; 3]>, Vec<Mat3>), String> {
+    fn bone_order(&self) -> Result<Vec<usize>, String> {
         let count = self.bones.len();
-        let mut pos = vec![[0.0; 3]; count];
-        let mut rot = vec![identity(); count];
         let mut state = vec![0u8; count];
+        let mut order = Vec::with_capacity(count);
         let mut stack = Vec::new();
         for i in 0..count {
             if state[i] == 2 {
@@ -839,35 +1026,236 @@ impl Rig {
                 current = self.bones[c].parent;
             }
             while let Some(c) = stack.pop() {
-                let (trans, quat) = if frame >= 0.0 {
-                    self.bone_tracks[c]
-                        .as_ref()
-                        .map(|track| sample_bone(track, frame))
-                        .unwrap_or(([0.0; 3], [0.0, 0.0, 0.0, 1.0]))
-                } else {
-                    ([0.0; 3], [0.0, 0.0, 0.0, 1.0])
-                };
-                let parent = self.bones[c].parent;
-                let rest = if parent >= 0 {
-                    let pp = self.bones[parent as usize].pos;
-                    let p = self.bones[c].pos;
-                    [p[0] - pp[0], p[1] - pp[1], p[2] - pp[2]]
-                } else {
-                    self.bones[c].pos
-                };
-                let local_t = [rest[0] + trans[0], rest[1] + trans[1], rest[2] + trans[2]];
-                let local_m = quat_to_mat(quat);
-                if parent >= 0 {
-                    let p = parent as usize;
-                    rot[c] = mul3(rot[p], local_m);
-                    let d = rotate(rot[p], local_t);
-                    pos[c] = [pos[p][0] + d[0], pos[p][1] + d[1], pos[p][2] + d[2]];
-                } else {
-                    rot[c] = local_m;
-                    pos[c] = local_t;
-                }
                 state[c] = 2;
+                order.push(c);
             }
+        }
+        Ok(order)
+    }
+
+    fn rest_local(&self, bone: usize) -> [f32; 3] {
+        let parent = self.bones[bone].parent;
+        if parent >= 0 {
+            let pp = self.bones[parent as usize].pos;
+            let p = self.bones[bone].pos;
+            [p[0] - pp[0], p[1] - pp[1], p[2] - pp[2]]
+        } else {
+            self.bones[bone].pos
+        }
+    }
+
+    fn sample_local(&self, frame: f32) -> (Vec<[f32; 3]>, Vec<[f32; 4]>) {
+        let count = self.bones.len();
+        let mut local_t = vec![[0.0; 3]; count];
+        let mut local_q = vec![[0.0, 0.0, 0.0, 1.0]; count];
+        let clamped = if frame >= 0.0 {
+            frame.min(self.max_frame.max(0.0))
+        } else {
+            -1.0
+        };
+        for c in 0..count {
+            let rest = self.rest_local(c);
+            let (trans, quat) = if clamped >= 0.0 {
+                self.bone_tracks[c]
+                    .as_ref()
+                    .map(|track| sample_bone(track, clamped))
+                    .unwrap_or(([0.0; 3], [0.0, 0.0, 0.0, 1.0]))
+            } else {
+                ([0.0; 3], [0.0, 0.0, 0.0, 1.0])
+            };
+            local_t[c] = [rest[0] + trans[0], rest[1] + trans[1], rest[2] + trans[2]];
+            local_q[c] = quat;
+        }
+        (local_t, local_q)
+    }
+
+    fn fk_into(
+        &self,
+        local_t: &[[f32; 3]],
+        local_q: &[[f32; 4]],
+        order: &[usize],
+        pos: &mut [[f32; 3]],
+        rot: &mut [Mat3],
+    ) {
+        for &c in order {
+            let parent = self.bones[c].parent;
+            let local_m = quat_to_mat(local_q[c]);
+            if parent >= 0 {
+                let p = parent as usize;
+                rot[c] = mul3(rot[p], local_m);
+                let d = rotate(rot[p], local_t[c]);
+                pos[c] = [pos[p][0] + d[0], pos[p][1] + d[1], pos[p][2] + d[2]];
+            } else {
+                rot[c] = local_m;
+                pos[c] = local_t[c];
+            }
+        }
+    }
+
+    fn animated_pose_with(
+        &self,
+        frame: f32,
+        order: &[usize],
+    ) -> Result<(Vec<[f32; 3]>, Vec<Mat3>, Vec<[f32; 3]>, Vec<[f32; 4]>), String> {
+        let count = self.bones.len();
+        let (local_t, mut local_q) = self.sample_local(frame);
+        let mut pos = vec![[0.0; 3]; count];
+        let mut rot = vec![identity(); count];
+        self.fk_into(&local_t, &local_q, order, &mut pos, &mut rot);
+        if frame >= 0.0 && self.ik_enabled {
+            self.solve_ik(&local_t, &mut local_q, &mut pos, &mut rot, order)?;
+        }
+        Ok((pos, rot, local_t, local_q))
+    }
+
+    fn animated_pose(&self, frame: f32) -> Result<(Vec<[f32; 3]>, Vec<Mat3>), String> {
+        let order = self.bone_order()?;
+        let (pos, rot, _, _) = self.animated_pose_with(frame, &order)?;
+        Ok((pos, rot))
+    }
+
+    fn solve_ik(
+        &self,
+        local_t: &[[f32; 3]],
+        local_q: &mut [[f32; 4]],
+        pos: &mut [[f32; 3]],
+        rot: &mut [Mat3],
+        order: &[usize],
+    ) -> Result<(), String> {
+        let count = self.bones.len();
+        let mut budget = 2_000_000usize;
+        for ik_idx in 0..count {
+            let Some(ik) = &self.bones[ik_idx].ik else {
+                continue;
+            };
+            if ik.target < 0 || ik.target as usize >= count {
+                continue;
+            }
+            let target = ik.target as usize;
+            let goal = pos[ik_idx];
+            let rest_goal = self.bones[ik_idx].pos;
+            if dist2(goal, rest_goal) < 1e-10 {
+                continue;
+            }
+            let loops = ik.loops.clamp(1, 40) as usize;
+            let max_step = if ik.limit_angle > 1e-5 {
+                ik.limit_angle
+            } else {
+                std::f32::consts::PI
+            };
+            for iter in 0..loops {
+                if dist2(pos[target], goal) < 1e-6 {
+                    break;
+                }
+                for link in &ik.links {
+                    if link.bone < 0 || link.bone as usize >= count {
+                        continue;
+                    }
+                    let li = link.bone as usize;
+                    let link_pos = pos[li];
+                    let to_target = sub3(pos[target], link_pos);
+                    let to_goal = sub3(goal, link_pos);
+                    let lt = len3(to_target);
+                    let lg = len3(to_goal);
+                    if lt < 1e-5 || lg < 1e-5 {
+                        continue;
+                    }
+                    let from = scale3(to_target, 1.0 / lt);
+                    let to = scale3(to_goal, 1.0 / lg);
+                    let mut angle = dot3(from, to).clamp(-1.0, 1.0).acos();
+                    if angle < 1e-4 {
+                        continue;
+                    }
+                    angle = angle.min(max_step);
+                    let Some(axis) = normalize3(cross3(from, to)) else {
+                        continue;
+                    };
+                    let parent = self.bones[li].parent;
+                    let local_axis = if parent >= 0 {
+                        transpose_rotate(rot[parent as usize], axis)
+                    } else {
+                        axis
+                    };
+                    let Some(local_axis) = normalize3(local_axis) else {
+                        continue;
+                    };
+                    let delta = quat_from_axis_angle(local_axis, angle);
+                    let mut new_q = normalize_quat(quat_mul(delta, local_q[li]));
+                    if let Some((min, max)) = link.limits {
+                        let mut e = quat_to_euler(new_q);
+                        // First-pass knee stability when only X is constrained.
+                        if iter == 0
+                            && (max[1] - min[1]).abs() < 1e-3
+                            && (max[2] - min[2]).abs() < 1e-3
+                        {
+                            if e[0] < min[0] || e[0] > max[0] {
+                                e[0] = e[0].clamp(min[0], max[0]);
+                            }
+                        }
+                        for k in 0..3 {
+                            e[k] = e[k].clamp(min[k], max[k]);
+                        }
+                        new_q = euler_to_quat(e);
+                    }
+                    local_q[li] = new_q;
+                    budget = budget
+                        .checked_sub(order.len())
+                        .ok_or("PMX IK work limit exceeded")?;
+                    self.fk_into(local_t, local_q, order, pos, rot);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bone_transforms(&self, frame: f32) -> Result<(Vec<[f32; 3]>, Vec<Mat3>), String> {
+        let order = self.bone_order()?;
+        let (mut pos, mut rot, mut local_t, mut local_q) =
+            self.animated_pose_with(frame, &order)?;
+        if frame >= 0.0 && self.physics_enabled && !self.rigid_bodies.is_empty() {
+            let motions = pmx_dynamics::simulate(
+                &self.bones,
+                &self.rigid_bodies,
+                &self.joints,
+                self.colliders_enabled,
+                frame,
+                |f| self.animated_pose(f),
+            )?;
+            let count = self.bones.len();
+            for motion in motions {
+                let b = motion.bone;
+                if b >= count {
+                    continue;
+                }
+                let tip = add3(motion.arm, motion.disp);
+                if let (Some(from), Some(to)) = (normalize3(motion.arm), normalize3(tip)) {
+                    let angle = dot3(from, to).clamp(-1.0, 1.0).acos();
+                    if angle > 1e-5 {
+                        if let Some(axis) = normalize3(cross3(from, to)) {
+                            let parent = self.bones[b].parent;
+                            let local_axis = if parent >= 0 {
+                                transpose_rotate(rot[parent as usize], axis)
+                            } else {
+                                axis
+                            };
+                            if let Some(local_axis) = normalize3(local_axis) {
+                                let delta = quat_from_axis_angle(local_axis, angle);
+                                local_q[b] = normalize_quat(quat_mul(delta, local_q[b]));
+                            }
+                        }
+                    }
+                }
+                if motion.mode >= 2 && len3(motion.disp) > 1e-8 {
+                    let parent = self.bones[b].parent;
+                    let d_local = if parent >= 0 {
+                        transpose_rotate(rot[parent as usize], motion.disp)
+                    } else {
+                        motion.disp
+                    };
+                    local_t[b] = add3(local_t[b], d_local);
+                }
+            }
+            self.fk_into(&local_t, &local_q, &order, &mut pos, &mut rot);
         }
         Ok((pos, rot))
     }
@@ -1191,6 +1579,92 @@ fn rotate(m: Mat3, v: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+fn transpose_rotate(m: Mat3, v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale3(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn len3(a: [f32; 3]) -> f32 {
+    dot3(a, a).sqrt()
+}
+
+fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let d = sub3(a, b);
+    dot3(d, d)
+}
+
+fn normalize3(a: [f32; 3]) -> Option<[f32; 3]> {
+    let l = len3(a);
+    if l > 1e-6 && l.is_finite() {
+        Some(scale3(a, 1.0 / l))
+    } else {
+        None
+    }
+}
+
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+fn quat_from_axis_angle(axis: [f32; 3], angle: f32) -> [f32; 4] {
+    let half = angle * 0.5;
+    let s = half.sin();
+    [axis[0] * s, axis[1] * s, axis[2] * s, half.cos()]
+}
+
+fn quat_to_euler(q: [f32; 4]) -> [f32; 3] {
+    let q = normalize_quat(q);
+    let [x, y, z, w] = q;
+    let sinr = 2.0 * (w * x + y * z);
+    let cosr = 1.0 - 2.0 * (x * x + y * y);
+    let rx = sinr.atan2(cosr);
+    let sinp = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0);
+    let ry = sinp.asin();
+    let siny = 2.0 * (w * z + x * y);
+    let cosy = 1.0 - 2.0 * (y * y + z * z);
+    let rz = siny.atan2(cosy);
+    [rx, ry, rz]
+}
+
+fn euler_to_quat(e: [f32; 3]) -> [f32; 4] {
+    let qx = quat_from_axis_angle([1.0, 0.0, 0.0], e[0]);
+    let qy = quat_from_axis_angle([0.0, 1.0, 0.0], e[1]);
+    let qz = quat_from_axis_angle([0.0, 0.0, 1.0], e[2]);
+    normalize_quat(quat_mul(quat_mul(qz, qy), qx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1334,5 +1808,379 @@ mod tests {
 
         let bind = rig.pose(-1.0, [0.0; 5]).unwrap();
         assert_eq!(&bind[0].mesh[0][..3], &[0.0, 0.0, 0.0]);
+    }
+
+    struct TBone {
+        name: &'static str,
+        pos: [f32; 3],
+        parent: i32,
+        tail: [f32; 3],
+        ik: Option<(i32, i32, f32, Vec<(i32, Option<([f32; 3], [f32; 3])>)>)>,
+    }
+
+    struct TBody {
+        bone: i32,
+        group: u8,
+        mask: u16,
+        shape: u8,
+        size: [f32; 3],
+        pos: [f32; 3],
+        lin_damp: f32,
+        mode: u8,
+    }
+
+    struct TJoint {
+        rb_a: i32,
+        rb_b: i32,
+        rot_min: [f32; 3],
+        rot_max: [f32; 3],
+        spring_rot: [f32; 3],
+    }
+
+    fn pmx_model(bones: &[TBone], bodies: &[TBody], joints: &[TJoint]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PMX ");
+        f32v(&mut out, 2.0);
+        u8v(&mut out, 8);
+        out.extend_from_slice(&[1, 0, 1, 1, 1, 1, 1, 1]);
+        for _ in 0..4 {
+            text(&mut out, "");
+        }
+        i32v(&mut out, 3);
+        for (p, uv) in [
+            ([0.0, 0.0, 0.0], [0.0, 0.0]),
+            ([1.0, 0.0, 0.0], [1.0, 0.0]),
+            ([0.0, 1.0, 0.0], [0.0, 1.0]),
+        ] {
+            vec3(&mut out, p);
+            vec3(&mut out, [0.0, 0.0, -1.0]);
+            f32v(&mut out, uv[0]);
+            f32v(&mut out, uv[1]);
+            u8v(&mut out, 0);
+            u8v(&mut out, 0);
+            f32v(&mut out, 0.0);
+        }
+        i32v(&mut out, 3);
+        out.extend_from_slice(&[0, 1, 2]);
+        i32v(&mut out, 0);
+        i32v(&mut out, 1);
+        text(&mut out, "");
+        text(&mut out, "");
+        vec4(&mut out, [1.0, 1.0, 1.0, 1.0]);
+        vec3(&mut out, [0.0; 3]);
+        f32v(&mut out, 0.0);
+        vec3(&mut out, [0.0; 3]);
+        u8v(&mut out, 0);
+        vec4(&mut out, [0.0; 4]);
+        f32v(&mut out, 0.0);
+        u8v(&mut out, 0xFF);
+        u8v(&mut out, 0xFF);
+        u8v(&mut out, 0);
+        u8v(&mut out, 1);
+        u8v(&mut out, 0);
+        text(&mut out, "");
+        i32v(&mut out, 3);
+
+        i32v(&mut out, bones.len() as i32);
+        for b in bones {
+            text(&mut out, b.name);
+            text(&mut out, "");
+            vec3(&mut out, b.pos);
+            out.push(b.parent as i8 as u8);
+            i32v(&mut out, 0);
+            u16v(&mut out, if b.ik.is_some() { 0x0020 } else { 0 });
+            vec3(&mut out, b.tail);
+            if let Some((target, loops, limit, links)) = &b.ik {
+                out.push(*target as i8 as u8);
+                i32v(&mut out, *loops);
+                f32v(&mut out, *limit);
+                i32v(&mut out, links.len() as i32);
+                for (bone, limits) in links {
+                    out.push(*bone as i8 as u8);
+                    match limits {
+                        Some((min, max)) => {
+                            u8v(&mut out, 1);
+                            vec3(&mut out, *min);
+                            vec3(&mut out, *max);
+                        }
+                        None => u8v(&mut out, 0),
+                    }
+                }
+            }
+        }
+        i32v(&mut out, 0); // morphs
+        i32v(&mut out, 0); // display frames
+
+        i32v(&mut out, bodies.len() as i32);
+        for b in bodies {
+            text(&mut out, "");
+            text(&mut out, "");
+            out.push(b.bone as i8 as u8);
+            u8v(&mut out, b.group);
+            u16v(&mut out, b.mask);
+            u8v(&mut out, b.shape);
+            vec3(&mut out, b.size);
+            vec3(&mut out, b.pos);
+            vec3(&mut out, [0.0; 3]);
+            f32v(&mut out, 1.0);
+            f32v(&mut out, b.lin_damp);
+            f32v(&mut out, 0.5);
+            f32v(&mut out, 0.0);
+            f32v(&mut out, 0.0);
+            u8v(&mut out, b.mode);
+        }
+        i32v(&mut out, joints.len() as i32);
+        for j in joints {
+            text(&mut out, "");
+            text(&mut out, "");
+            u8v(&mut out, 0);
+            out.push(j.rb_a as i8 as u8);
+            out.push(j.rb_b as i8 as u8);
+            vec3(&mut out, [0.0; 3]);
+            vec3(&mut out, [0.0; 3]);
+            vec3(&mut out, [0.0; 3]);
+            vec3(&mut out, [0.0; 3]);
+            vec3(&mut out, j.rot_min);
+            vec3(&mut out, j.rot_max);
+            vec3(&mut out, [0.0; 3]);
+            vec3(&mut out, j.spring_rot);
+        }
+        out
+    }
+
+    fn vmd_bone_keys(keys: &[(&str, u32, [f32; 3])]) -> Vec<u8> {
+        let mut out = vec![0u8; 30];
+        out[..25].copy_from_slice(b"Vocaloid Motion Data 0002");
+        out.extend_from_slice(&[0u8; 20]);
+        out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+        for &(name, frame, pos) in keys {
+            let mut n = [0u8; 15];
+            let b = name.as_bytes();
+            let l = b.len().min(15);
+            n[..l].copy_from_slice(&b[..l]);
+            out.extend_from_slice(&n);
+            out.extend_from_slice(&frame.to_le_bytes());
+            vec3(&mut out, pos);
+            vec4(&mut out, [0.0, 0.0, 0.0, 1.0]);
+            out.extend_from_slice(&[0u8; 64]);
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+        len3(sub3(a, b))
+    }
+
+    fn ik_bones(limit: Option<([f32; 3], [f32; 3])>) -> Vec<TBone> {
+        vec![
+            TBone {
+                name: "root",
+                pos: [0.0, 0.0, 0.0],
+                parent: -1,
+                tail: [0.0, 1.0, 0.0],
+                ik: None,
+            },
+            TBone {
+                name: "upper",
+                pos: [0.0, 1.0, 0.0],
+                parent: 0,
+                tail: [0.0, 1.0, 0.0],
+                ik: None,
+            },
+            TBone {
+                name: "lower",
+                pos: [0.0, 2.0, 0.0],
+                parent: 1,
+                tail: [0.0, 1.0, 0.0],
+                ik: None,
+            },
+            TBone {
+                name: "foot",
+                pos: [0.0, 3.0, 0.0],
+                parent: 2,
+                tail: [0.0, 0.2, 0.0],
+                ik: None,
+            },
+            TBone {
+                name: "ik_goal",
+                pos: [0.0, 3.0, 0.0],
+                parent: 0,
+                tail: [0.0, 0.2, 0.0],
+                ik: Some((3, 30, 0.8, vec![(2, limit), (1, None)])),
+            },
+        ]
+    }
+
+    #[test]
+    fn ik_reaches_goal_and_respects_configure() {
+        let pmx = pmx_model(&ik_bones(None), &[], &[]);
+        let vmd = vmd_bone_keys(&[("ik_goal", 0, [0.8, -0.4, 0.0])]);
+        let path = std::path::Path::new("/tmp/model.pmx");
+        let mut rig = Rig::load(&pmx, path, Some(&vmd)).unwrap();
+
+        let (pos, _) = rig.bone_transforms(0.0).unwrap();
+        assert!(dist3(pos[3], pos[4]) < 0.05, "IK target should reach goal");
+
+        assert!(rig.dynamic());
+        rig.configure(false, false, true);
+        assert!(!rig.dynamic());
+        let (pos, _) = rig.bone_transforms(0.0).unwrap();
+        assert!(
+            dist3(pos[3], pos[4]) > 0.3,
+            "IK should be disabled by configure"
+        );
+
+        rig.configure(true, false, true);
+        let (pos, _) = rig.bone_transforms(0.0).unwrap();
+        assert!(dist3(pos[3], pos[4]) < 0.05);
+    }
+
+    #[test]
+    fn ik_knee_limits_clamp_link_rotation() {
+        let limit = Some(([-0.3, 0.0, 0.0], [0.3, 0.0, 0.0]));
+        let pmx = pmx_model(&ik_bones(limit), &[], &[]);
+        let vmd = vmd_bone_keys(&[("ik_goal", 0, [1.2, -1.0, 0.0])]);
+        let path = std::path::Path::new("/tmp/model.pmx");
+        let rig = Rig::load(&pmx, path, Some(&vmd)).unwrap();
+
+        let order = rig.bone_order().unwrap();
+        let (local_t, mut local_q) = rig.sample_local(0.0);
+        let mut pos = vec![[0.0; 3]; 5];
+        let mut rot = vec![identity(); 5];
+        rig.fk_into(&local_t, &local_q, &order, &mut pos, &mut rot);
+        rig.solve_ik(&local_t, &mut local_q, &mut pos, &mut rot, &order)
+            .unwrap();
+        let e = quat_to_euler(local_q[2]);
+        for k in 0..3 {
+            let (min, max) = (limit.unwrap().0[k], limit.unwrap().1[k]);
+            assert!(e[k] >= min - 1e-4 && e[k] <= max + 1e-4, "euler {e:?}");
+        }
+        assert!(
+            dist3(pos[3], pos[4]) > 0.1,
+            "limited knee should not reach far goal"
+        );
+    }
+
+    fn physics_model(collider: Option<[f32; 3]>, radius: f32) -> Vec<u8> {
+        let bones = vec![
+            TBone {
+                name: "root",
+                pos: [0.0, 0.0, 0.0],
+                parent: -1,
+                tail: [0.0, 1.0, 0.0],
+                ik: None,
+            },
+            TBone {
+                name: "hair",
+                pos: [0.0, 2.0, 0.0],
+                parent: 0,
+                tail: [1.0, 0.0, 0.0],
+                ik: None,
+            },
+        ];
+        let mut bodies = Vec::new();
+        if let Some(pos) = collider {
+            bodies.push(TBody {
+                bone: 0,
+                group: 0,
+                mask: 0xFFFF,
+                shape: 0,
+                size: [radius, 0.0, 0.0],
+                pos,
+                lin_damp: 0.0,
+                mode: 0,
+            });
+        }
+        let dynamic = bodies.len() as i32;
+        bodies.push(TBody {
+            bone: 1,
+            group: 1,
+            mask: 0xFFFF,
+            shape: 0,
+            size: [0.1, 0.0, 0.0],
+            pos: [0.5, 2.0, 0.0],
+            lin_damp: 0.5,
+            mode: 2,
+        });
+        let joints = vec![TJoint {
+            rb_a: 0,
+            rb_b: dynamic,
+            rot_min: [-0.8, -0.8, -0.8],
+            rot_max: [0.8, 0.8, 0.8],
+            spring_rot: [20.0, 20.0, 20.0],
+        }];
+        pmx_model(&bones, &bodies, &joints)
+    }
+
+    #[test]
+    fn physics_swings_deterministically_and_beyond_motion_end() {
+        let pmx = physics_model(None, 0.0);
+        let path = std::path::Path::new("/tmp/model.pmx");
+        let mut rig = Rig::load(&pmx, path, None).unwrap();
+        assert_eq!(rig.max_frame(), 0.0);
+
+        let (_, rot0) = rig.bone_transforms(0.0).unwrap();
+        assert_eq!(rot0[1], identity());
+        let (_, rot30) = rig.bone_transforms(30.0).unwrap();
+        assert!(
+            rot30[1][0][0] < 0.999,
+            "hair should swing under gravity beyond motion end: {:?}",
+            rot30[1]
+        );
+        let (_, rot30_again) = rig.bone_transforms(30.0).unwrap();
+        assert_eq!(rot30, rot30_again);
+        let _ = rig.bone_transforms(90.0).unwrap();
+        let (_, rot30_seek) = rig.bone_transforms(30.0).unwrap();
+        assert_eq!(rot30, rot30_seek, "seeking must be deterministic");
+
+        assert!(rig.dynamic());
+        rig.configure(true, false, true);
+        let (_, rot_off) = rig.bone_transforms(30.0).unwrap();
+        assert_eq!(rot_off[1], identity());
+        rig.configure(true, true, true);
+        assert!(rig.dynamic());
+    }
+
+    #[test]
+    fn physics_collision_push_out() {
+        let center = [0.5, 1.85, 0.0];
+        let radius = 0.3;
+        let pmx = physics_model(Some(center), radius);
+        let path = std::path::Path::new("/tmp/model.pmx");
+        let rig = Rig::load(&pmx, path, None).unwrap();
+        let motions = pmx_dynamics::simulate(
+            &rig.bones,
+            &rig.rigid_bodies,
+            &rig.joints,
+            true,
+            60.0,
+            |f| rig.animated_pose(f),
+        )
+        .unwrap();
+        let motion = motions.iter().find(|m| m.bone == 1).unwrap();
+        let (pos, _) = rig.animated_pose(60.0).unwrap();
+        let particle = add3(add3(pos[1], motion.arm), motion.disp);
+        let d = dist3(particle, center);
+        assert!(
+            d >= radius + 0.1 - 1e-3,
+            "particle {particle:?} penetrated collider, distance {d}"
+        );
+
+        let motions = pmx_dynamics::simulate(
+            &rig.bones,
+            &rig.rigid_bodies,
+            &rig.joints,
+            false,
+            60.0,
+            |f| rig.animated_pose(f),
+        )
+        .unwrap();
+        let motion = motions.iter().find(|m| m.bone == 1).unwrap();
+        let particle = add3(add3(pos[1], motion.arm), motion.disp);
+        assert!(
+            dist3(particle, center) < radius + 0.1 - 1e-3,
+            "disabling colliders should allow penetration"
+        );
     }
 }
