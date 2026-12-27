@@ -53,6 +53,35 @@ svvm --ui org.svvm.captiondesk project.json
 
 通常の起動やプロジェクトからは自動実行しません。明示的に起動すると、承認済み実行ファイル単体のコピーにプロジェクトのファイル名を第1引数で渡します。作業ディレクトリはプロジェクトの親です。UI が MCP クライアントとなり、標準出力へ JSON-RPC を1行ずつ送信・フラッシュし、標準入力から応答を読み取ります。ログには標準エラーを使用してください。UI の終了でセッションを閉じます。別プロセスでもサンドボックスではありません。
 
+### 3D Studio（API 3・任意）
+
+Python 3.11 以降で `python3 plugins/package.py --studio3d studio3d.svvmp` を実行し、パッケージをインストールします。`svvm --plugin-enable org.svvm.studio3d` の承認手順は上記と同じです。Blender 5.3、FFmpeg が必要です。`SVVM_BLENDER` には Blender 実行ファイル、`SVVM_3D_FONT` には日本語フォントのパスを指定できます。**シーンは外部ファイルを参照できるため、信頼できるものだけを使用してください。**
+
+- `svvm --ui org.svvm.studio3d project.json` で Blender を開きます。既存の `.blend` またはシーン JSON を使う場合は環境変数 `SVVM_3D_SCENE` に指定します。3D ビュー右側の **SVVM → SVVM に送る** を押し、レンダリング完了後に Blender を閉じると、元を上書きせず `studio-*.svvm.json` を作成します。動画は「アニメーション全体」を選択します。視点や設定の変更は再送信で反映します。
+- `drawing` は選択アイテムの深度判定・照明無効を変更します。`layers` は選択字幕と画像の基本位置・回転・倍率・Z を使って静止画を合成します。字幕の装飾・アニメーションは再現しません。`model` は GLB・glTF・OBJ・FBX・PMX を読み込みます。`scene` は JSON または .blend をレンダリングします。通常コマンドの制限は120秒で、長い動画は上記の UI を使います。
+- **交差する3D平面**（`planes`）は Blender 不要の GPU エフェクトです。画像・動画 A に B を入力し、非破壊で適用します。B がタイムラインにも表示される場合は B を非表示にしてください。Y 回転と奥行き、焦点距離を変更すると、交差位置で画素ごとに前後が切り替わります。MCP では `non_destructive: true`、`selected_clips: [1]`、`parameters: {"inputs":{"overlay":2}}` のように指定します。
+- 透過 PNG または透過 MOV と編集用 `scene.blend` を残します。生成後の素材はプラグインなしでもプレビュー・書き出しできます。読み込んだモデルのテクスチャ等は元ファイルを保持してください。
+- MCP では `SVVM_MCP_PLUGINS=1` で `svvm_plugin_command` に `{"plugin":"org.svvm.studio3d","command":"scene","project":"p.json","output":"result.json","parameters":{"source":"studio.json","animate":true,"duration":30}}` を渡します。`svvm_set_clip_3d` は `clip_id`、`depth_test`、`unlit` を指定します。
+
+`studio.json` の例（パスはプロジェクト基準、角度は度、フレームは0始まり）：
+
+```json
+{
+  "items": [
+    {"name":"Title","type":"text","text":"SVVM","extrude":0.08,"color":"#ffcc60","rotation":[0,-20,0]},
+    {"name":"Ball","type":"sphere","location":[1.6,0,0],"metallic":0.6}
+  ],
+  "camera":{"location":[0,0,9],"target":[0,0,0],"dof":{"focus_object":"Title","fstop":4}},
+  "lights":[{"type":"area","location":[2,3,4],"energy":500,"shadow":true}],
+  "effects":[{"type":"particle_scatter","target":"Ball","count":75,"seed":7}],
+  "render":{"engine":"cycles","samples":8}
+}
+```
+
+`render.engine` は `eevee` / `cycles` / `workbench`。`world.hdri` に環境画像を指定できます。`effects` には `wind`、`lattice`、`soft_body`、`audio_reactive`（`wav` に PCM WAV）も指定できます。`lip_sync: {"object":"Face","shape_keys":["A","I"]}` は発話区間から簡易的に口形を切り替え、`wav: {"object":"Face","shape_key":"Open","path":"voice.wav"}` は音量に追従します。`blink: {"object":"Face","shape_key":"Blink"}` でまばたきを設定します。対象名はモデル内のメッシュ名です。PMX と `vmd: {"object":"Armature","path":"motion.vmd"}` には MMD Tools が必要です。`pose: {"armature":"Armature","video":"motion.mp4","model":"pose_landmarker_lite.task"}` には MediaPipe・OpenCV が入った Python を `SVVM_POSE_PYTHON` に指定し、モデルを別途用意します。
+
+検証：`blender -b --factory-startup --python-exit-code 1 -P plugins/examples/org.svvm.studio3d/check.py -- studio3d.svvmp`。
+
 ## 共有ライブラリ（API 2）
 
 `kind = "native"`、権限 `native`、機能 `timeline.edit`。ライブラリはアーカイブ直下に置きます。Rust の例は [実況字幕](examples/org.svvm.nativecommentary/src/lib.rs) と [SDK](sdk-native/src/lib.rs) を参照。本体を再リンクする必要はありません。

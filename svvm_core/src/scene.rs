@@ -81,6 +81,7 @@ pub fn apply_camera(project: &mut Project, frame: u64) {
             clip.scale_keyframes.clear();
             clip.position_x_keyframes.clear();
             clip.position_y_keyframes.clear();
+            clip.projected_z = clip.draw_z(frame);
             clip.depth.z = 0.;
             clip.z_keyframes.clear();
             if blur > 0. {
@@ -292,9 +293,12 @@ mod tests {
         });
         project.tracks[0].clips[0].depth.z = 100.;
         project.tracks[0].clips[0].position_x = 10.;
+        project.tracks[0].clips[0].depth_test = true;
         apply_camera(&mut project, 0);
         let clip = &project.tracks[0].clips[0];
         assert!((clip.scale - 111.11111).abs() < 0.01);
+        assert_eq!(clip.draw_z(0), 100.);
+        assert_eq!(clip.depth.projection(), Some(1.));
         assert!((clip.position_x - 0.).abs() < 0.01);
         assert!(matches!(clip.effects.last(), Some(ClipEffect::GaussianBlur { blur, .. }) if (*blur - 2.).abs() < 0.01));
     }

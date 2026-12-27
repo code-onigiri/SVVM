@@ -540,7 +540,6 @@ pub(super) fn render_bgra(
                     .plugin_effect
                     .as_ref()
                     .is_some_and(|effect| effect.has_enabled())
-                || clip.depth.ordered
                 || clip.fade != Default::default()
             {
                 return None;
@@ -555,7 +554,7 @@ pub(super) fn render_bgra(
             if projection.blur != 0. {
                 return None;
             }
-            active.push((clip, projection));
+            active.push((clip, projection, clip.draw_z(frame)));
         }
     }
     if active.is_empty() {
@@ -570,14 +569,15 @@ pub(super) fn render_bgra(
     if project.width > limit || project.height > limit {
         return None;
     }
-    if active.iter().any(|(clip, _)| clip.always_on_top) {
-        active.sort_by_key(|(clip, _)| clip.always_on_top);
+    if active.iter().any(|(clip, _, z)| clip.always_on_top || *z != 0.) {
+        active.sort_by(|(a, _, za), (b, _, zb)| a.always_on_top.cmp(&b.always_on_top)
+            .then_with(|| za.partial_cmp(zb).unwrap()));
     }
     let mut textures = Vec::<Arc<ResidentTexture>>::with_capacity(active.len());
     let mut vertices = Vec::<[Vertex; 4]>::with_capacity(active.len());
     let mut by_path = (active.len() > 1).then(HashMap::<&Path, usize>::new);
     let mut resident_bytes = 0usize;
-    for (clip, projection) in active {
+    for (clip, projection, _) in active {
         if clip.is_caption() {
             let texture = caption_texture(preview, project, clip, frame, playing)?;
             resident_bytes = resident_bytes.checked_add(texture.bytes)?;
@@ -815,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn camera_image_matches_reference_and_rejects_blur_and_depth_sorting() {
+    fn camera_image_matches_reference_with_depth_sorting_and_rejects_blur() {
         use crate::document::{TrackKind, clip, track};
         use svvm_core::camera::CameraSettings;
         let path = std::env::temp_dir().join(format!("svvm-camera-{}.png", std::process::id()));
@@ -853,7 +853,7 @@ mod tests {
         assert!(render_bgra(&project, 0, 0, false).is_none());
         project.camera.as_mut().unwrap().aperture = 0.;
         project.tracks[0].clips[0].depth.ordered = true;
-        assert!(render_bgra(&project, 0, 0, false).is_none());
+        assert_eq!(render_bgra(&project, 0, 0, false).unwrap().2, actual.2);
         let _ = std::fs::remove_file(path);
     }
 
@@ -945,6 +945,12 @@ mod tests {
         crate::packages::Packages::default().apply_preview_providers();
         let (_, _, repeated_pixels) = render_bgra(&project, 0, 1, true).unwrap();
         assert_eq!(pixels, repeated_pixels);
+        let front = &mut project.tracks[0].clips[0];
+        front.depth_test = true;
+        front.depth.z = 100.;
+        let (_, _, sorted) = render_bgra(&project, 0, 1, true).unwrap();
+        assert_eq!(&sorted[(8 * 16 + 8) * 4..][..4], &[0, 0, 255, 255]);
+        project.tracks[0].clips[0].depth_test = false;
         let modified = blue.metadata().unwrap().modified().unwrap();
         write("blue.ppm", [0, 255, 0, 255]);
         std::fs::File::open(&blue)

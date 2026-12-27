@@ -49,7 +49,26 @@ def main():
                         help="raw URL prefix used by catalog entries")
     parser.add_argument("--native", type=Path, help="package the native commentary library without publishing it to the portable catalog")
     parser.add_argument("--frontend", type=Path, help="write a standalone caption desk .svvmp package")
+    parser.add_argument("--studio3d", type=Path, help="package the optional Blender 3D studio")
     args = parser.parse_args()
+    if args.studio3d:
+        from tempfile import TemporaryDirectory
+        source = EXAMPLES / "org.svvm.studio3d"
+        # The host runs the approved frontend from an isolated, single-file copy.
+        script = "#!/usr/bin/env -S python3 -I\n" + "\n\n".join(
+            (source / f"{module}.py").read_text(encoding="utf-8")
+            for module in ("items", "lighting", "effects", "rig", "studio")
+        )
+        with TemporaryDirectory() as tmp:
+            example = Path(tmp)
+            manifest = (source / "plugin.toml").read_bytes()
+            (example / "plugin.toml").write_bytes(manifest)
+            (example / "planes.wgsl").write_bytes((source / "planes.wgsl").read_bytes())
+            for name in ("studio.py", "render.py"):
+                (example / name).write_text(script, encoding="utf-8")
+                (example / name).chmod(0o755)
+            archive(example, args.studio3d, tomllib.loads(manifest.decode()))
+        return
     if args.frontend:
         example = EXAMPLES / "org.svvm.captiondesk"
         archive(example, args.frontend, tomllib.loads((example / "plugin.toml").read_text(encoding="utf-8")))

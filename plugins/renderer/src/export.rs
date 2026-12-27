@@ -1939,10 +1939,10 @@ fn apply_capture(filters: &mut Vec<String>, base: &mut String, clip: &Clip, item
 }
 
 fn draw_order(left: &Clip, right: &Clip) -> std::cmp::Ordering {
-    let z = |clip: &Clip| if clip.depth.ordered { clip.depth.z } else { 0.0 };
+    // Animated depths have already been sampled before sorting.
     // Validated Z values are finite. Equal depths (including ±0) retain layer order.
     left.always_on_top.cmp(&right.always_on_top)
-        .then_with(|| z(left).partial_cmp(&z(right)).unwrap())
+        .then_with(|| left.draw_z(0).partial_cmp(&right.draw_z(0)).unwrap())
 }
 
 // Ordered planes can cross; captures, clipping and effect-local transforms also
@@ -1970,7 +1970,7 @@ pub(super) fn frame_composite(clip: &Clip) -> bool {
             || crate::standard::moving_media(data) || crate::standard::noise::moving(data, e),
         _ => false,
     }) { return true; }
-    !clip.z_keyframes.is_empty() && (clip.depth.ordered || clip.layer_item.is_some()
+    !clip.z_keyframes.is_empty() && (clip.depth.ordered || clip.depth_test || clip.layer_item.is_some()
         || clip.clipping || clip.matte.is_some() || clip.effects.iter().any(|e| e.enabled() && !e.is_audio()))
         || !clip.transition_angle_keyframes.is_empty() && matches!(clip.transition_style,
             crate::document::TransitionStyle::DoubleOpenDoor { .. } | crate::document::TransitionStyle::DoubleSlideDoor { .. })

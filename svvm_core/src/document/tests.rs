@@ -429,6 +429,11 @@ fn clip_depth_defaults_validates_projection_and_is_undoable() {
     assert_eq!(project.tracks[0].clips[0].depth, ClipDepth::default());
     assert!(history.redo(&mut project).unwrap());
     assert_eq!(project.tracks[0].clips[0].depth, depth);
+    history.execute(&mut project, EditCommand::SetClip3d { clip_id, depth_test: true, unlit: true }).unwrap();
+    assert!(project.tracks[0].clips[0].unlit && project.tracks[0].clips[0].depth_test);
+    assert!(history.undo(&mut project).unwrap());
+    assert!(!project.tracks[0].clips[0].unlit && !project.tracks[0].clips[0].depth_test);
+    assert_eq!(project.tracks[0].clips[0].depth, depth);
 }
 
 #[test]

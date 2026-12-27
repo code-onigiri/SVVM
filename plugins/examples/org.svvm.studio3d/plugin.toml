@@ -1,0 +1,74 @@
+[plugin]
+id = "org.svvm.studio3d"
+name = "SVVM 3D Studio"
+author = "SVVM"
+version = "1.0.0"
+api_version = 3
+capabilities = ["ui.frontend", "timeline.edit", "shader.effect"]
+permissions = ["process", "shader"]
+frontend = "studio.py"
+description = "Blender で3Dシーンを編集し、透過素材と編集用 .blend を保存します。Python 3・Blender・FFmpeg が必要です。"
+
+[[commands]]
+id = "planes"
+name = "交差する3D平面（ライブ合成）"
+kind = "shader"
+entry = "planes.wgsl"
+expose = true
+inputs = [{id="base", name="平面A", kind="texture"}, {id="overlay", name="平面B", kind="texture"}]
+parameters = [
+ {id="yaw_a", name="平面AのY回転（度）", type="float", min=-89.0, max=89.0, default=35.0},
+ {id="yaw_b", name="平面BのY回転（度）", type="float", min=-89.0, max=89.0, default=-35.0},
+ {id="depth", name="平面Bの奥行き（画面幅比）", type="float", min=-0.9, max=0.9, default=0.0},
+ {id="focal", name="焦点距離（画面幅比）", type="float", min=1.0, max=10.0, default=2.0},
+]
+
+[[commands]]
+id = "drawing"
+name = "選択アイテムの3D描画設定"
+kind = "external"
+entry = "render.py"
+expose = true
+parameters = [
+ {id="depth_test", name="奥行きで合成", type="bool", default=true},
+ {id="unlit", name="3D合成時の照明を無効にする", type="bool", default=false},
+]
+
+[[commands]]
+id = "layers"
+name = "選択した字幕・画像を3D合成"
+kind = "external"
+entry = "render.py"
+expose = true
+parameters = [
+ {id="extrude", name="文字の厚み (px)", type="float", default=12.0, min=0, max=500},
+ {id="tilt", name="Y軸回転 (度)", type="float", default=-18.0, min=-180, max=180},
+ {id="duration", name="静止画の長さ (フレーム)", type="int", default=90, min=1, max=100000},
+ {id="unlit", name="照明を無効にする", type="bool", default=false},
+ {id="hide", name="合成後に元アイテムを非表示", type="bool", default=false},
+]
+
+[[commands]]
+id = "model"
+name = "3Dモデルを配置"
+kind = "external"
+entry = "render.py"
+expose = true
+parameters = [
+ {id="source", name="GLB / glTF / OBJ / FBX / PMX", type="file", default=""},
+ {id="scale", name="倍率", type="float", default=1.0, min=0.001, max=1000},
+ {id="duration", name="長さ (フレーム)", type="int", default=90, min=1, max=100000},
+ {id="spin", name="一回転させる", type="bool", default=false},
+]
+
+[[commands]]
+id = "scene"
+name = "3Dシーンをレンダリング"
+kind = "external"
+entry = "render.py"
+expose = true
+parameters = [
+ {id="source", name="シーン (.json / .blend)", type="file", default=""},
+ {id="duration", name="長さ (フレーム)", type="int", default=1, min=1, max=100000},
+ {id="animate", name="全フレームを動画化", type="bool", default=false},
+]

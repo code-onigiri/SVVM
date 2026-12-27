@@ -172,6 +172,11 @@ pub enum EditCommand {
         clip_id: u64,
         depth: ClipDepth,
     },
+    SetClip3d {
+        clip_id: u64,
+        depth_test: bool,
+        unlit: bool,
+    },
     SetClipBlend {
         clip_id: u64,
         blend: crate::blend::Blend,
@@ -463,6 +468,17 @@ impl Project {
             EditCommand::SetClipAlwaysOnTop { clip_id, always_on_top } =>
                 self.apply_clip_always_on_top(clip_id, always_on_top),
             EditCommand::SetClipDepth { clip_id, depth } => self.apply_clip_depth(clip_id, depth),
+            EditCommand::SetClip3d { clip_id, depth_test, unlit } => {
+                let clip = self.drawable_mut(clip_id)?;
+                if matches!(clip.kind, ClipKind::Audio) {
+                    return Err("音声には3D描画を適用できません。".into());
+                }
+                Ok(EditCommand::SetClip3d {
+                    clip_id,
+                    depth_test: std::mem::replace(&mut clip.depth_test, depth_test),
+                    unlit: std::mem::replace(&mut clip.unlit, unlit),
+                })
+            }
             EditCommand::SetClipBlend { clip_id, blend } => self.apply_clip_blend(clip_id, blend),
             EditCommand::SetClipFlipHorizontal { clip_id, flip_horizontal } =>
                 self.apply_clip_flip_horizontal(clip_id, flip_horizontal),

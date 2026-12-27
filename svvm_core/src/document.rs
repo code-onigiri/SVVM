@@ -1197,6 +1197,9 @@ pub struct Clip {
     // A substituted face starts its animation independently of the base's fades.
     #[serde(skip)]
     pub face_start: Option<u64>,
+    /// Camera flattening consumes perspective but not compositing order.
+    #[serde(skip)]
+    pub projected_z: f32,
     pub id: u64,
     pub name: String,
     pub start_frame: u64,
@@ -1361,6 +1364,10 @@ pub struct Clip {
     pub audio_track_index: usize,
     #[serde(default, skip_serializing_if = "ClipDepth::is_default")]
     pub depth: ClipDepth,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub depth_test: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unlit: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1426,6 +1433,18 @@ impl Clip {
     pub fn scene_ref_is_valid(&self) -> bool {
         self.scene_ref.is_none()
             || (matches!(self.kind, ClipKind::Video) && self.source.is_none())
+    }
+
+    /// Parallel planes use stable back-to-front alpha compositing. Unordered
+    /// layers stay at the origin even when projected with a Z offset.
+    pub fn draw_z(&self, frame: u64) -> f32 {
+        if !self.depth.ordered && !self.depth_test {
+            0.
+        } else if self.z_keyframes.is_empty() {
+            self.depth.z + self.projected_z
+        } else {
+            self.depth_at(frame).z
+        }
     }
 
     pub fn depth_at(&self, frame: u64) -> ClipDepth {
@@ -3603,6 +3622,8 @@ pub fn clip(id: u64, name: impl Into<String>, start_frame: u64, duration_frames:
     preview_locked: false,
     always_on_top: false,
     depth: Default::default(),
+    depth_test: false,
+    unlit: false,
     blend: Default::default(),
     flip_horizontal: false,
     clipping: false,
@@ -3620,6 +3641,7 @@ pub fn clip(id: u64, name: impl Into<String>, start_frame: u64, duration_frames:
     review: None,
     portrait_fade_span: None,
     face_start: None,
+    projected_z: 0.,
     native_image_size: false,
     transition: None,
     transition_style: TransitionStyle::Fade,

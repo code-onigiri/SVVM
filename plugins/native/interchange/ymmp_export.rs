@@ -1265,6 +1265,8 @@ fn item_with_voice_profile(
     if clip.always_on_top { value["IsAlwaysOnTop"] = json!(true); }
     if !clip.blend.is_normal() { value["Blend"] = json!(clip.blend); }
     if clip.depth.ordered { value["IsZOrderEnabled"] = json!(true); }
+    if clip.depth_test { value["_useD3D11DepthSort"] = json!(true); }
+    if clip.unlit { value["_disableD3D11Lighting"] = json!(true); }
     if clip.flip_horizontal { value["IsInverted"] = json!(true); }
     if clip.clipping { value["IsClippingWithObjectAbove"] = json!(true); }
     if !clip.remark.is_empty() { value["Remark"] = json!(clip.remark); }
@@ -2641,12 +2643,15 @@ mod tests {
             "id":1,"name":"hello","start_frame":0,"duration_frames":1,
             "source":null,"kind":"text","hidden":true,"always_on_top":true,
             "depth":{"z":125.5,"ordered":true},
+            "depth_test":true,"unlit":true,
             "clipping":true,"flip_horizontal":true,"remark":"first\nsecond"
         })).unwrap();
         let value = item(0, &clip, Path::new("."), 30, 1920, 1080, None).unwrap();
         assert_eq!(value["IsHidden"], true);
         assert_eq!(value["IsAlwaysOnTop"], true);
         assert_eq!(value["IsZOrderEnabled"], true);
+        assert_eq!(value["_useD3D11DepthSort"], true);
+        assert_eq!(value["_disableD3D11Lighting"], true);
         assert_eq!(value["Z"]["Values"][0]["Value"], 125.5);
         assert_eq!(value["IsInverted"], true);
         assert_eq!(value["IsClippingWithObjectAbove"], true);

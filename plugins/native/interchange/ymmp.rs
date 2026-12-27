@@ -798,6 +798,7 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
             review: None,
             portrait_fade_span: None,
             face_start: None,
+            projected_z: 0.,
             native_image_size: matches!(kind, "ImageItem" | "TachieItem" | "TachieFaceItem"),
             scale,
             position_x,
@@ -843,6 +844,8 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
             always_on_top,
             blend,
             depth,
+            depth_test: optional_bool(item, "_useD3D11DepthSort", &label)?,
+            unlit: optional_bool(item, "_disableD3D11Lighting", &label)?,
             flip_horizontal,
             clipping,
             remark,
@@ -4968,6 +4971,12 @@ mod import_tests {
             let depth = project.tracks[0].clips[0].depth;
             assert_eq!((depth.z, depth.ordered), (-42.5, ordered));
         }
+        let item = json!({"$type":text_type,"Text":"3D","Z":125.0,
+            "_useD3D11DepthSort":true,"_disableD3D11Lighting":true});
+        let project = import_value(&doc(json!([item])), Path::new("edit.ymmp"), Path::new("out.svvm")).unwrap();
+        let clip = &project.tracks[0].clips[0];
+        assert!(clip.depth_test && clip.unlit && !clip.depth.ordered);
+        assert_eq!(clip.draw_z(0), 125.);
         let item = json!({"$type":text_type,"Text":"animated depth","Length":10,"KeyFrames":{"Frames":[4]},
             "Z":{"AnimationType":"直線移動","Values":[{"Value":-42.5},{"Value":10.0},{"Value":25.0}]}});
         let project = import_value(&doc(json!([item])), Path::new("edit.ymmp"), Path::new("out.svvm")).unwrap();

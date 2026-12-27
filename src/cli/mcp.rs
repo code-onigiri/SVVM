@@ -65,7 +65,7 @@ fn add(list: &mut Vec<Value>, name: &str, description: &str, fields: &[&str]) {
             "compressor_ratio" => json!({"type":"number","minimum":1,"maximum":20}),
             "duck_amount_db" => json!({"type":"number","minimum":0,"maximum":24}),
             "hidden" | "visible" | "muted" | "enabled" | "looping" | "preserve_pitch" | "ripple" | "alpha"
-            | "playing" | "append" | "after" | "bundle" => json!({"type":"boolean"}),
+            | "playing" | "append" | "after" | "bundle" | "depth_test" | "unlit" => json!({"type":"boolean"}),
             "include_timeline" => json!({"type":"boolean","default":true}),
             "ids" | "frames" => json!({"type":"array","items":{"type":"integer","minimum":0},"minItems":1}),
             "steps" => json!({"type":"array","minItems":1,"maxItems":100,"items":{"type":"object","properties":{
@@ -306,6 +306,11 @@ fn register(list: &mut Vec<Value>) {
         &["project", "output", "scene?", "track_id", "clip_id", "frame"],
     );
     add(
+        "svvm_set_clip_3d",
+        "Set depth testing and unlit shading for a visual clip without changing its Z or standard layer order flag.",
+        &["project", "output", "scene?", "clip_id", "depth_test", "unlit"],
+    );
+    add(
         "svvm_set_hidden",
         "Hide or show a clip.",
         &["project", "output", "scene?", "clip_id", "hidden"],
@@ -408,6 +413,10 @@ fn inspect(project: &Project) -> Value {
                                 "effects":c.effects.len(),"source_scene":c.scene_ref,"character":c.voice.as_ref().map(|v| &v.character),
                                 "x":c.position_x,"y":c.position_y,"scale":c.scale,"opacity":c.opacity,"rotation":c.rotation
                             });
+                            if c.depth_test || c.unlit {
+                                clip["depth_test"] = json!(c.depth_test);
+                                clip["unlit"] = json!(c.unlit);
+                            }
                             if c.audio_track_index != 0 {
                                 clip["audio_track_index"] = json!(c.audio_track_index);
                             }
@@ -933,6 +942,11 @@ fn basic(name: &str, root: &Path, args: &Value, project: &mut Project) -> Result
             clip_id: number("clip_id"),
             frame: number("frame"),
             right_id: next_clip_id(scene)?,
+        },
+        "svvm_set_clip_3d" => EditCommand::SetClip3d {
+            clip_id: number("clip_id"),
+            depth_test: args["depth_test"].as_bool().unwrap(),
+            unlit: args["unlit"].as_bool().unwrap(),
         },
         "svvm_set_hidden" => EditCommand::SetClipHidden {
             clip_id: number("clip_id"),
