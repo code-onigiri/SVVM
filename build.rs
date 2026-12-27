@@ -217,18 +217,28 @@ fn main() -> std::io::Result<()> {
     code.push_str("];\n");
     fs::write(out.join("cli.rs"), cli + &cli_table + "];\n")?;
     fs::write(out.join("mcp.rs"), mcp + &mcp_table + "];\n")?;
-    for (folder, extension) in [("bundled", None), ("dist", Some("svvmp"))] {
-        let path = Path::new("plugins").join(folder);
+    // Optional frontends also ship in dist, but only catalog entries install offline.
+    #[derive(Deserialize)]
+    struct CatalogItem { id: String }
+    println!("cargo:rerun-if-changed=plugins/catalog.json");
+    let catalog: Vec<CatalogItem> = serde_json::from_slice(&fs::read("plugins/catalog.json")?)?;
+    let mut offline = String::from("&[\n");
+    for entry in catalog {
+        let package = Path::new("plugins/dist").join(format!("{}.svvmp", entry.id));
+        assert_eq!(package.parent(), Some(Path::new("plugins/dist")));
+        assert!(package.symlink_metadata()?.is_file());
+        writeln!(offline, "include_bytes!({:?}),", package.canonicalize()?).unwrap();
+    }
+    fs::write(out.join("dist.rs"), offline + "]")?;
+    {
+        let path = Path::new("plugins/bundled");
         println!("cargo:rerun-if-changed={}", path.display());
         let mut names = fs::read_dir(path)?.map(|e| e.map(|e| e.path())).collect::<Result<Vec<_>, _>>()?;
         names.sort();
         let mut items = String::from("&[\n");
         for path in names {
             let kind = path.symlink_metadata()?.file_type();
-            if let Some(ext) = extension {
-                if !kind.is_file() || path.extension().is_none_or(|x| x != ext) { continue; }
-                writeln!(items, "include_bytes!({:?}),", path.canonicalize()?).unwrap();
-            } else if kind.is_dir() {
+            if kind.is_dir() {
                 let manifest = path.join("plugin.toml");
                 let lua = path.join("main.lua");
                 assert!(manifest.symlink_metadata()?.is_file() && lua.symlink_metadata()?.is_file());
@@ -239,7 +249,7 @@ fn main() -> std::io::Result<()> {
                 writeln!(items, "(include_str!({:?}), {digest:?}),", manifest.canonicalize()?).unwrap();
             }
         }
-        fs::write(out.join(format!("{folder}.rs")), items + "]")?;
+        fs::write(out.join("bundled.rs"), items + "]")?;
     }
     fs::write(out.join("native.rs"), code)
 }

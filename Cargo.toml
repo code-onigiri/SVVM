@@ -12,6 +12,7 @@ exclude = ["DynamicAero2_for_GPUI"]
 resolver = "3"
 
 [build-dependencies]
+serde_json = "=1.0.157"
 sha2 = "=0.10.9"
 serde = { version = "=1.0.229", features = ["derive"] }
 toml = "=0.8.23"
