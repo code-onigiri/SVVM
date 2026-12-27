@@ -4,6 +4,7 @@ use std::{collections::VecDeque, io::Read};
 
 #[path = "mesh3d/camera.rs"]
 mod camera;
+pub(crate) use camera::camera_key;
 #[path = "mesh3d/deform.rs"]
 mod deform;
 #[path = "mesh3d/instances.rs"]
@@ -36,7 +37,7 @@ use lighting::Lighting;
 #[path = "mesh3d/model.rs"]
 mod model;
 #[path = "mesh3d/pmx.rs"]
-mod pmx;
+pub(crate) mod pmx;
 #[path = "mesh3d/primitive.rs"]
 mod primitive;
 #[path = "mesh3d/speech.rs"]
@@ -192,13 +193,20 @@ pub(crate) fn mesh_part_names(clip: &Clip) -> Vec<String> {
 }
 
 pub(crate) fn rig_controls(clip: &Clip) -> Option<Arc<[Vec<String>; 2]>> {
-    let path = clip.source.as_deref()?;
+    let (shape, _) = parameters(clip)?;
+    let path = if shape["EmbeddedMeshData"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty())
+    {
+        None
+    } else {
+        clip.source.as_deref()
+    };
     let state = STATE.try_lock().ok()?;
-    let entry = state
-        .as_ref()?
-        .cache
-        .iter()
-        .find(|e| e.file.as_ref().is_some_and(|f| f.0 == path))?;
+    let entry =
+        state.as_ref()?.cache.iter().find(|e| {
+            e.file.as_ref().map(|f| f.0.as_str()) == path && same_asset(&e.shape, shape)
+        })?;
     Some(entry.asset.controls.clone())
 }
 
@@ -225,6 +233,10 @@ pub(crate) fn editable_mesh(clip: &Clip) -> Result<Value, String> {
             .map(|d| (d.name.clone(), d.mesh.clone()))
             .collect()
     };
+    mesh_data(surfaces)
+}
+
+fn mesh_data(surfaces: Vec<(Arc<str>, Arc<Mesh>)>) -> Result<Value, String> {
     if surfaces.is_empty() {
         return Err("アニメーション中のモデルは静的メッシュに変換できません".into());
     }
@@ -489,6 +501,10 @@ impl Renderer {
             d.params = params;
             if solid && !embedded {
                 d.extra.unit = 150.;
+                d.extra.noise = primitive::noise(shape, local, clip.duration_frames);
+                if d.extra.noise.is_some() {
+                    d.extra.no_shadow = true;
+                }
             }
             d.extra.fps = project.frame_rate_num as f32 / project.frame_rate_den as f32;
             d.extra.cull = shape["CullBackface"] == true;
@@ -551,12 +567,40 @@ fn target_layers(value: &Value, needed: &mut Needs) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn bake_mesh(project: &Project, clip: &Clip) -> Result<Value, String> {
+    let frame = project.current_frame;
+    if frame < clip.start_frame || frame - clip.start_frame >= clip.duration_frames {
+        return Err("対象のフレームに移動してください".into());
+    }
+    let mut baked = None;
+    render_scene(
+        project,
+        &[clip],
+        frame,
+        [project.width, project.height],
+        |_, _, _| 1.,
+        Some(&mut baked),
+    )?;
+    baked.ok_or_else(|| "ベイク対象がありません".into())
+}
+
 fn render(
+    project: &Project,
+    clips: &[&Clip],
+    frame: u64,
+    size: [u32; 2],
+    fade: fn(&Clip, u64, &Project) -> f32,
+) -> Result<Vec<u8>, String> {
+    render_scene(project, clips, frame, size, fade, None)
+}
+
+fn render_scene(
     project: &Project,
     clips: &[&Clip],
     frame: u64,
     [w, h]: [u32; 2],
     fade: fn(&Clip, u64, &Project) -> f32,
+    bake: Option<&mut Option<Value>>,
 ) -> Result<Vec<u8>, String> {
     let mut state = STATE.lock().map_err(|_| "3D renderer unavailable")?;
     let renderer = state
@@ -697,6 +741,12 @@ fn render(
             if !p["ModifierStackData"].is_null() && p["ModifierStackData"] != "" {
                 deform::apply_with(&mut item, p, local, duration, &scene, &shape.sources)?;
             }
+            if let Some(out) = bake {
+                *out = Some(mesh_data(
+                    item.into_iter().map(|d| (d.name, d.mesh)).collect(),
+                )?);
+                return Ok(Vec::new());
+            }
             shading::apply(
                 &mut item,
                 p,
@@ -787,6 +837,24 @@ fn render(
             }
             if view[7] == true {
                 d.params[1][3] *= 0.35;
+            }
+        }
+    }
+    if lighting.workbench[0] > 0. {
+        for (i, d) in draws.iter_mut().enumerate() {
+            d.material[3] = lighting.defaults[1];
+            d.extra.emission = [0.; 4];
+            d.extra.coat = [0.; 4];
+            if lighting.workbench[1] == 1. {
+                d.params[3] = lighting.solid_color;
+            } else if lighting.workbench[1] == 2. {
+                let hash = d
+                    .name
+                    .bytes()
+                    .fold(i as u32 + 1, |h, b| h.wrapping_mul(16777619) ^ b as u32);
+                for (a, n) in d.params[3][..3].iter_mut().enumerate() {
+                    *n = 0.25 + 0.75 * ((hash >> (a * 8)) & 255) as f32 / 255.;
+                }
             }
         }
     }

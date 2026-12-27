@@ -50,6 +50,9 @@ pub(super) struct Lighting {
     pub rotation: f32,
     pub intensity: f32,
     pub defaults: [f32; 2],
+    pub workbench: [f32; 4],
+    pub solid_color: [f32; 4],
+    pub background: [f32; 4],
 }
 impl Default for Lighting {
     fn default() -> Self {
@@ -59,6 +62,9 @@ impl Default for Lighting {
             rotation: 0.,
             intensity: 1.,
             defaults: [0.35, 0.],
+            workbench: [0.; 4],
+            solid_color: [1.; 4],
+            background: [0.; 4],
             post: Default::default(),
         }
     }
@@ -104,8 +110,42 @@ pub(super) fn sample(
                     ibl = get("IblIntensity", 0.65).clamp(0., 5.);
                     scene.defaults[0] = get("AmbientIntensity", ibl).clamp(0., 5.);
                 }
-                if p["WorkbenchEnableShadow"] == true {
-                    scene.defaults[1] = get("WorkbenchShadowIntensity", 0.5).clamp(0., 1.)
+                if p["OverrideRenderEngine"] == true {
+                    scene.workbench = [0.; 4];
+                    scene.background = [0.; 4];
+                    if p["RenderEngine"] == 2 || p["RenderEngine"] == "Workbench" {
+                        let mode = match p["WorkbenchLighting"].as_str() {
+                            Some("Flat") => 2.,
+                            Some("MatCap") => 1.,
+                            _ => get("WorkbenchLighting", 0.),
+                        };
+                        let color = match p["WorkbenchColorMode"].as_str() {
+                            Some("Single") => 1.,
+                            Some("ObjectRandom") => 2.,
+                            Some("Normal") => 3.,
+                            _ => get("WorkbenchColorMode", 0.),
+                        };
+                        scene.workbench = [
+                            1. + mode,
+                            color,
+                            get("WorkbenchStudioRotation", 0.).to_radians(),
+                            get("WorkbenchXRayAlpha", 1.).clamp(0.05, 1.),
+                        ];
+                        scene.solid_color = tint(&p["WorkbenchSingleColor"]);
+                        scene.defaults[1] = if p["WorkbenchEnableShadow"] != false {
+                            get("WorkbenchShadowIntensity", 0.5).clamp(0., 1.)
+                        } else {
+                            0.
+                        };
+                        if p["WorkbenchBackgroundMode"] == 1
+                            || p["WorkbenchBackgroundMode"] == "SolidColor"
+                        {
+                            scene.background = tint(&p["WorkbenchBackgroundColor"]);
+                        }
+                        if p["WorkbenchEnableOutline"] == true {
+                            scene.post.apply("D3DOutlineVideoEffect",&serde_json::json!({"Color":p["WorkbenchOutlineColor"],"Thickness":get("WorkbenchOutlineThickness",1.5)}),0,1)?;
+                        }
+                    }
                 }
                 if p["OverrideEnvironmentMap"] == true {
                     // Only the source resolved by the importer may be opened, not the opaque YMMP string.

@@ -665,6 +665,15 @@ fn sanitize(mut state: CameraState) -> CameraState {
     state
 }
 
+pub(crate) fn camera_key(effect: &Value, local: u64, duration: u64) -> Value {
+    let CameraState {
+        pos: [x, y, z],
+        rot: [rx, ry, rz],
+        fov,
+    } = evaluate_camera(effect, local, duration);
+    serde_json::json!({"Frame":local,"X":x,"Y":y,"Z":z,"RotationX":rx,"RotationY":ry,"RotationZ":rz,"Fov":fov,"TargetX":0.0,"TargetY":0.0,"TargetZ":DEFAULT_TARGET_Z,"TangentAngleH":0.0,"TangentAngleV":0.0,"TangentLengthIn":DEFAULT_TANGENT,"TangentLengthOut":DEFAULT_TANGENT})
+}
+
 fn evaluate_camera(effect: &Value, local: u64, duration: u64) -> CameraState {
     let keys = parse_keyframes(effect, local, duration);
     if keys.is_empty() {

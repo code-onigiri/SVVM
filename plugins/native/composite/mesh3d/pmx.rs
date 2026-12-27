@@ -6,8 +6,10 @@ use std::{
 
 #[path = "pmx_dynamics.rs"]
 mod pmx_dynamics;
+#[path = "custom.rs"]
+pub(super) mod custom;
 #[path = "pmx_pose.rs"]
-mod pmx_pose;
+pub(crate) mod pmx_pose;
 
 use pmx_dynamics::{Ik, IkLink, Joint, RigidBody};
 

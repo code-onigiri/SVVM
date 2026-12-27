@@ -208,6 +208,79 @@ pub(super) fn eval_bone_tracks(
     });
 }
 
+pub(crate) fn decode(raw: &str) -> Option<Value> {
+    unpack(raw, "IPK1:")
+}
+pub(crate) fn unpack(raw: &str, prefix: &str) -> Option<Value> {
+    use std::io::Read;
+    let encoded = raw.trim().strip_prefix(prefix)?;
+    if encoded.len() > MAX_TIMELINE_RAW {
+        return None;
+    }
+    let cleaned;
+    let text = if encoded.bytes().any(|c| c.is_ascii_whitespace()) {
+        cleaned = encoded
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect::<String>();
+        &cleaned
+    } else {
+        encoded
+    };
+    let gz = STANDARD.decode(text).ok()?;
+    if gz.len() > MAX_TIMELINE_GZ {
+        return None;
+    }
+    let mut json = Vec::new();
+    flate2::read::GzDecoder::new(gz.as_slice())
+        .take(MAX_TIMELINE_JSON as u64 + 1)
+        .read_to_end(&mut json)
+        .ok()?;
+    if json.len() > MAX_TIMELINE_JSON {
+        return None;
+    }
+    serde_json::from_slice(&json).ok()
+}
+
+pub(crate) fn encode(data: &Value) -> Option<String> {
+    pack(data, "IPK1:")
+}
+pub(crate) fn pack(data: &Value, prefix: &str) -> Option<String> {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+    let raw = serde_json::to_vec(data).ok()?;
+    if raw.len() > MAX_TIMELINE_JSON {
+        return None;
+    }
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(&raw).ok()?;
+    let encoded = STANDARD.encode(encoder.finish().ok()?);
+    (encoded.len() <= MAX_TIMELINE_RAW).then(|| format!("{prefix}{encoded}"))
+}
+
+pub(crate) fn sample_key(raw: &str, name: &str, frame: u64) -> Option<Value> {
+    let mut pos = [[0.; 3]];
+    let mut rot = [[0., 0., 0., 1.]];
+    if !raw.is_empty() {
+        let timeline = parse_timeline(raw, |n| (n == name).then_some(0))?;
+        timeline.evaluate(frame as f32, &mut pos, &mut rot);
+    }
+    Some(serde_json::json!({"n":name,"p":pos[0],"r":rot[0]}))
+}
+
+pub(crate) fn components(entry: &Value) -> Option<[f32; 6]> {
+    let (_, [x, y, z], rotation) = read_entry(entry)?;
+    let [rx, ry, rz] = quat_to_euler(rotation).map(f32::to_degrees);
+    Some([x, y, z, rx, ry, rz])
+}
+
+pub(crate) fn set_components(entry: &mut Value, values: [f32; 6]) {
+    entry["p"] = serde_json::json!(&values[..3]);
+    entry["r"] = serde_json::json!(euler_to_quat(
+        [values[3], values[4], values[5]].map(f32::to_radians)
+    ));
+}
+
 fn read_entry(value: &Value) -> Option<(String, [f32; 3], [f32; 4])> {
     let name = value.get("n")?.as_str()?;
     if name.is_empty() {
@@ -258,29 +331,7 @@ pub(super) fn parse_timeline(
     raw: &str,
     resolve: impl Fn(&str) -> Option<usize>,
 ) -> Option<Timeline> {
-    let raw = raw.trim();
-    let encoded = raw.strip_prefix("IPK1:")?;
-    if encoded.len() > MAX_TIMELINE_RAW {
-        return None;
-    }
-    let cleaned: String = encoded
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    let gz = STANDARD.decode(&cleaned).ok()?;
-    if gz.len() > MAX_TIMELINE_GZ {
-        return None;
-    }
-    use std::io::Read;
-    let mut json = Vec::new();
-    flate2::read::GzDecoder::new(gz.as_slice())
-        .take(MAX_TIMELINE_JSON as u64 + 1)
-        .read_to_end(&mut json)
-        .ok()?;
-    if json.len() > MAX_TIMELINE_JSON {
-        return None;
-    }
-    let value: Value = serde_json::from_slice(&json).ok()?;
+    let value = decode(raw)?;
     let object = value.as_object()?;
     let mut has_any = false;
     let mut base_map: HashMap<usize, ([f32; 3], [f32; 4])> = HashMap::new();

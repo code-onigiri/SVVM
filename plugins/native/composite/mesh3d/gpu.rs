@@ -6,7 +6,7 @@ use wgpu::util::DeviceExt;
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const UNIFORM_FLOATS: usize = 352;
+const UNIFORM_FLOATS: usize = 384;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * 4;
 const UNIFORM_BINDING: u64 = UNIFORM_BYTES as u64;
 const SHADOW_SIZE: u32 = 1024;
@@ -21,7 +21,9 @@ const ATTRS: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4];
 const UV_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![3 => Float32x2];
 
-const SHADER: &str = r#"
+const SHADER: &str = concat!(
+    include_str!("noise.wgsl"),
+    r#"
 struct Light {
     // position xyz, kind (0 directional, 1 point, 2 spot, 3 area)
     pos_kind: vec4<f32>,
@@ -57,6 +59,8 @@ struct Uniforms {
     maps: vec4<f32>,
     wire_color: vec4<f32>,
     wire_emission: vec4<f32>,
+    noise: array<vec4<f32>,7>,
+    workbench: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(1) @binding(0) var color_tex: texture_2d<f32>;
@@ -82,6 +86,7 @@ struct Out {
     @location(2) uv: vec2<f32>,
     @location(3) world: vec3<f32>,
     @location(4) bary: vec3<f32>,
+    @location(5) local: vec3<f32>,
 };
 
 @vertex fn vs(v: In, @builtin(vertex_index) index: u32) -> Out {
@@ -96,6 +101,7 @@ struct Out {
     o.color = v.color;
     o.uv = v.uv;
     o.world = world;
+    o.local = v.pos / 150.0;
     let vi = index % 3u;
     o.bary = vec3<f32>(
         select(0.0, 1.0, vi == 0u),
@@ -316,12 +322,23 @@ fn env_brdf_approx(f0: vec3<f32>, roughness: f32, ndotv: f32) -> vec3<f32> {
 
 @fragment fn fs(v: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if !front && u.options.y > 0.5 { discard; }
+    if u.noise[6].x > 0.0 {
+        if dot(v.normal,v.world-vec3<f32>(0.0,0.0,u.view.x)) >= 0.0 { discard; }
+        let noise_pixel = noise_color(v);
+        if noise_pixel.a <= 0.0 { discard; }
+        return noise_pixel;
+    }
     var base = v.color.rgb * u.tint.rgb;
     var alpha = v.color.a * u.tint.a;
     if u.flags.x > 0.5 {
         let t = textureSampleLevel(color_tex, color_samp, v.uv, 0.0);
         base = base * t.rgb;
         alpha = alpha * t.a;
+    }
+    if u.workbench.x>0.0 {
+        if u.workbench.y==1.0 || u.workbench.y==2.0 {base=u.tint.rgb;}
+        if u.workbench.y==3.0 {base=safe_normalize(v.normal)*0.5+0.5;}
+        alpha*=u.workbench.w;
     }
     // Upstream GPU barycentric wireframe overlay; maps.w = 0 disables.
     var wire_fac = 0.0;
@@ -349,7 +366,13 @@ fn env_brdf_approx(f0: vec3<f32>, roughness: f32, ndotv: f32) -> vec3<f32> {
     var map_uv = fract(v.uv * u.brush.w);
     // Unlit must match the original tinted output exactly.
     var rgb = base;
-    let unlit = clamp(u.view.y, 0.0, 1.0);
+    let unlit = select(clamp(u.view.y, 0.0, 1.0),1.0,u.workbench.x>=2.0 || u.workbench.y==3.0);
+    if u.workbench.x==2.0 && u.workbench.y!=3.0 {
+        let normal=safe_normalize(v.normal);
+        let light=vec3<f32>(cos(u.workbench.z)*0.6,sin(u.workbench.z)*0.6,0.8);
+        let t=saturate(dot(normal,light));
+        rgb=base*(0.2+0.8*t)+vec3<f32>(0.35*pow(t,30.0));
+    }
     if unlit < 1.0 {
         let nlen = length(v.normal);
         var n = select(vec3<f32>(0.0, 0.0, 1.0), v.normal / nlen, nlen > 1e-6);
@@ -662,7 +685,8 @@ fn env_brdf_approx(f0: vec3<f32>, roughness: f32, ndotv: f32) -> vec3<f32> {
     // Premultiplied output; converted to straight RGBA after readback.
     return vec4<f32>(rgb * a, a);
 }
-"#;
+"#
+);
 
 pub(super) struct Gpu {
     post: Option<super::post::Post>,
@@ -1425,7 +1449,15 @@ impl Gpu {
                     view: &target.view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: wgpu::LoadOp::Clear({
+                            let [r, g, b, a] = lighting.background.map(f64::from);
+                            wgpu::Color {
+                                r: r * a,
+                                g: g * a,
+                                b: b * a,
+                                a,
+                            }
+                        }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2041,6 +2073,10 @@ fn pack_uniform(
     };
     u[344..348].copy_from_slice(&e.wire_color);
     u[348..352].copy_from_slice(&e.wire_emission);
+    if let Some(noise) = &e.noise {
+        u[352..380].copy_from_slice(noise.as_flattened());
+    }
+    u[380..384].copy_from_slice(&lighting.workbench);
     u[0..16].copy_from_slice(&model_matrix(draw));
     let i0 = inv(sx);
     let i1 = inv(sy);
@@ -2602,6 +2638,32 @@ mod tests {
 
     fn gpu() -> Option<Gpu> {
         Gpu::new().ok()
+    }
+
+    #[test]
+    fn noise_density_and_modes_change_coverage() {
+        use super::super::primitive;
+        let Some(mut gpu) = gpu() else { return };
+        let mut shape = serde_json::json!({"ShapeKind":18,"NoiseStepCount":16,"NoiseDensity":0.0,"NoiseThreshold":0.2});
+        let mut draw = quad_draw([0.; 3], [0.; 4], 0., [1.; 4]);
+        draw.mesh = Arc::new(primitive::build(&shape, 0, 1).unwrap());
+        draw.params[1] = [0.1, 0.1, 0.1, 1.];
+        let mut render = |s: &serde_json::Value| {
+            draw.extra.noise = primitive::noise(s, 0, 1);
+            gpu.render(64, 64, std::slice::from_ref(&draw), &lighting(vec![]))
+                .unwrap()
+        };
+        assert_eq!(center(&render(&shape))[3], 0);
+        shape["NoiseDensity"] = serde_json::json!(1.0);
+        let volume = render(&shape);
+        assert!(center(&volume)[3] > 0);
+        shape["NoiseRenderMode"] = serde_json::json!(1);
+        let iso = render(&shape);
+        assert_eq!(center(&iso)[3], 255);
+        shape["NoiseRenderMode"] = serde_json::json!(2);
+        let surface = render(&shape);
+        assert_ne!(surface, iso);
+        assert_ne!(surface, volume);
     }
 
     #[test]

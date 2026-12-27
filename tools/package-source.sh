@@ -11,6 +11,7 @@ files=(
     svvm_core/Cargo.toml svvm_core/src/**/*.rs
     plugins/{SDK.md,catalog.json,catalog-v2.json,package.py,dist/*.svvmp,examples/*/plugin.toml}
     plugins/sdk-native/{Cargo.toml,src/lib.rs} plugins/examples/org.svvm.nativecommentary/Cargo.toml
+    plugins/native/composite/mesh3d/noise.wgsl
     plugins/renderer/Cargo.toml plugins/renderer/src/**/*.rs plugins/native/*/native.toml plugins/native/**/*.rs plugins/profiles/*.toml plugins/bundled/*/{plugin.toml,main.lua} src/presets.json
     plugins/examples/*/*.{py,lua,wgsl,wasm} plugins/examples/*/src/*.rs
     DynamicAero2_for_GPUI/{Cargo.toml,README.md,THIRD_PARTY_NOTICES.md,assets/themes.json,src/{lib,controls,text_input,theme}.rs}

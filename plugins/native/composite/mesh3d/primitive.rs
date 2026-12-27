@@ -58,8 +58,12 @@ fn find_key<'a>(
     }
     let normalized = |c: &char| !matches!(*c, '_' | '-' | ' ');
     obj.iter()
-        .find(|(name, _)| name.chars().filter(normalized).flat_map(char::to_lowercase)
-            .eq(key.chars().filter(normalized).flat_map(char::to_lowercase)))
+        .find(|(name, _)| {
+            name.chars()
+                .filter(normalized)
+                .flat_map(char::to_lowercase)
+                .eq(key.chars().filter(normalized).flat_map(char::to_lowercase))
+        })
         .map(|(name, value)| (name.as_str(), value))
 }
 
@@ -1513,7 +1517,11 @@ fn bezier(builder: &mut Builder, shape: &Value, frame: u64, duration: u64) -> Re
         duration,
     )?;
     let points = bezier_points(&raw);
-    if points.len().saturating_mul(resolution as usize * sides as usize * 6) > 990_000 {
+    if points
+        .len()
+        .saturating_mul(resolution as usize * sides as usize * 6)
+        > 990_000
+    {
         return Err("Bezier tessellation exceeds the vertex budget".into());
     }
     let samples = sample_bezier(&points, interp, resolution, closed);
@@ -1522,6 +1530,68 @@ fn bezier(builder: &mut Builder, shape: &Value, frame: u64, duration: u64) -> Re
         LineStyle::Ribbon => bezier_ribbon(builder, &samples, closed),
     }
     Ok(())
+}
+
+pub(super) fn noise(
+    shape: &Value,
+    frame: u64,
+    duration: u64,
+) -> Option<std::sync::Arc<[[f32; 4]; 7]>> {
+    if !matches!(Kind::parse(&shape["ShapeKind"]), Kind::Noise3d) {
+        return None;
+    }
+    let n = |key, default| value(shape, key, default, frame, duration);
+    let kind = match shape["NoiseType"].as_str() {
+        Some("Random") => 3.,
+        Some("Block") => 100.,
+        Some("Perlin") => 101.,
+        Some("Cellular") => 102.,
+        Some("Voronoi") => 103.,
+        Some("Simplex") => 104.,
+        Some("Curl") => 105.,
+        _ => n("NoiseType", 0.),
+    };
+    let mode = match shape["NoiseRenderMode"].as_str() {
+        Some("IsoSurface3D") => 1.,
+        Some("Surface3D") => 2.,
+        _ => n("NoiseRenderMode", 0.).round().clamp(0., 2.),
+    };
+    let mut a = super::material::linear(&shape["NoiseColorA"]);
+    if shape["NoiseColorA"].is_null() {
+        a = [0.57758, 0.57758, 0.57758, 1.]
+    }
+    let mut b = super::material::linear(&shape["NoiseColorB"]);
+    a[3] *= (n("NoiseColorAAlpha", 100.) / 100.).clamp(0., 1.);
+    b[3] *= (n("NoiseColorBAlpha", 100.) / 100.).clamp(0., 1.);
+    Some(std::sync::Arc::new([
+        [
+            n("NoiseScaleX", 3.),
+            n("NoiseScaleY", 3.),
+            n("NoiseScaleZ", 3.),
+            n("NoiseEvolution", 0.),
+        ],
+        [
+            n("NoiseOffsetX", 0.),
+            n("NoiseOffsetY", 0.),
+            n("NoiseOffsetZ", 0.),
+            n("NoiseSeed", 1.),
+        ],
+        [
+            kind,
+            n("NoiseComplexity", 4.).clamp(1., 8.),
+            n("NoiseThreshold", 0.42),
+            n("NoiseSoftness", 0.25),
+        ],
+        [
+            n("NoiseDensity", 2.).max(0.),
+            n("NoiseBumpStrength", 0.45),
+            n("NoiseStepCount", 48.).round().clamp(16., 128.),
+            (shape["NoiseInvert"] == true) as u8 as f32,
+        ],
+        a,
+        b,
+        [mode + 1., n("NoiseEmissionStrength", 0.).max(0.), 0., 0.],
+    ]))
 }
 
 /// Builds a primitive shape at `frame` in logical pixels with white RGBA

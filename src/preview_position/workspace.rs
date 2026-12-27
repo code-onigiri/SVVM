@@ -110,7 +110,10 @@ pub(super) fn action(
         label,
         id,
         palette,
-        cx.listener(move |view, _, window, cx| f(view, window, cx)),
+        cx.listener(move |view, _, window, cx| {
+            window.focus(&view.focus_handle);
+            f(view, window, cx)
+        }),
     )
     .h(px(22.))
     .px(px(5.))
@@ -355,7 +358,7 @@ impl Workspace {
                     cx,
                     move |v, window, cx| {
                         if v.mesh_ui.tab != tab {
-                            v.mesh_ui.graphs = Default::default();
+                            v.mesh_ui.graphs.clear_selection();
                             v.mesh_ui.transform = Default::default();
                             if tab == Tab::Layout && v.mesh_ui.nav.active() {
                                 v.mesh_ui.nav = Default::default();
@@ -640,6 +643,11 @@ fn transform_panel(view: &Gallery, palette: Palette, cx: &mut Context<Gallery>) 
                 ))
                 .child(div().text_color(palette.muted).child("0: 自動")),
         );
+    }
+    if let Some((_, clip)) = crate::selected_clip_in_project(view)
+        && let Some(part) = parts::inspector(view, clip, palette, cx)
+    {
+        panel = panel.child(part);
     }
     panel
 }

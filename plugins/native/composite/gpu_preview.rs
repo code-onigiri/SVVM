@@ -11,6 +11,9 @@ use std::{
 };
 #[path = "mesh3d.rs"]
 mod mesh3d;
+pub(crate) use mesh3d::pmx::pmx_pose as pose_keys;
+pub(crate) use mesh3d::camera_key;
+pub(crate) use mesh3d::bake_mesh;
 pub(crate) use mesh3d::{editable_mesh, mesh_part_names, rig_controls, sample_f32 as mesh_parameter};
 
 pub(crate) fn is_mesh(clip: &Clip) -> bool {

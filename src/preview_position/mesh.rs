@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
 use std::fmt::Write;
+mod rig;
 #[derive(Default)]
 pub(super) struct State {
     mode: usize,
@@ -9,6 +10,7 @@ pub(super) struct State {
     depth: f32,
     angle: f32,
     material: usize,
+    rig: rig::State,
 }
 fn data(c: &Clip) -> Option<Value> {
     let d = crate::gpu_preview::editable_mesh(c).ok()?;
@@ -59,7 +61,14 @@ fn attribute(d: &mut Value, key: &str, i: usize, val: Value) {
     }
     let a = d[key].as_array_mut().unwrap();
     if a.len() <= i {
-        a.resize(i + 1, json!(0))
+        a.resize(
+            i + 1,
+            if matches!(key, "fu" | "fn") {
+                Value::Null
+            } else {
+                json!(0)
+            },
+        )
     }
     a[i] = val;
 }
@@ -210,15 +219,17 @@ fn modify(
     }
     Ok(())
 }
+fn embed(shape: &mut Value, d: &Value) {
+    if shape["EmbeddedMeshData"].as_str().is_none_or(str::is_empty) {
+        shape["NormalizeSize"] = json!(false);
+        shape["UnitScale"] = json!(1.0);
+        shape["GroundToOrigin"] = json!(false);
+    }
+    shape["EmbeddedMeshData"] = json!(format!("IMSH1:{d}"));
+}
 fn save(v: &mut Gallery, id: u64, d: &Value, cx: &mut Context<Gallery>) -> bool {
     edit_model(v, id, cx, |c| {
-        let shape = model_data_mut(c)?;
-        if shape["EmbeddedMeshData"].as_str().is_none_or(str::is_empty) {
-            shape["NormalizeSize"] = json!(false);
-            shape["UnitScale"] = json!(1.0);
-            shape["GroundToOrigin"] = json!(false);
-        }
-        shape["EmbeddedMeshData"] = json!(format!("IMSH1:{d}"));
+        embed(model_data_mut(c)?, d);
         Ok(())
     })
 }
@@ -247,6 +258,17 @@ pub(super) fn key(v: &mut Gallery, key: &str, shift: bool, cx: &mut Context<Gall
             | "escape"
     ) {
         return false;
+    }
+    if (matches!(key, "e" | "x" | "delete" | "add") || key == "a" && shift)
+        && model_data(c).is_some_and(|shape| {
+            ["CustomRigData", "CustomShapeKeysData"]
+                .iter()
+                .any(|k| shape[*k].as_str().is_some_and(|s| !s.is_empty()))
+        })
+    {
+        v.status = "リグ・シェイプキー付きメッシュの頂点数は変更できません";
+        cx.notify();
+        return true;
     }
     let Some(mut d) = data(c) else { return true };
     let state = &mut v.mesh_ui.mesh;
@@ -483,6 +505,7 @@ pub(super) fn panel(v: &Gallery, c: &Clip, p: Palette, cx: &mut Context<Gallery>
             }
         },
     )))
+    .child(rig::panel(v, c, p, cx))
 }
 pub(super) fn canvas(v: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) -> gpui::Div {
     let mut board = div().absolute().inset_0().occlude().bg(p.surface);

@@ -100,6 +100,117 @@ fn write_store(shape: &mut Value, store: Map<String, Value>) -> Option<()> {
     Some(())
 }
 
+fn update(
+    clip: &mut Clip,
+    key: &str,
+    property: &str,
+    value: Option<Value>,
+) -> Result<(), &'static str> {
+    let mut store = read_store(clip).ok_or("パーツ情報を読み込めません")?;
+    let entries = store
+        .entry(property)
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or("パーツ情報の形式が不正です")?;
+    if let Some(value) = value {
+        entries.insert(key.to_owned(), value);
+    } else {
+        entries.remove(key);
+    }
+    write_store(super::model_data_mut(clip)?, store).ok_or("パーツを保存できません")
+}
+
+pub(super) fn inspector(
+    view: &super::Gallery,
+    clip: &Clip,
+    p: super::Palette,
+    cx: &super::Context<super::Gallery>,
+) -> Option<gpui::Div> {
+    use super::{action, div, edit_model, field, px, selected_part};
+    use gpui::prelude::*;
+    let id = clip.id;
+    let key = selected_part(id)?;
+    if !crate::gpu_preview::mesh_part_names(clip).contains(&key) {
+        return None;
+    }
+    let store = read_store(clip)?;
+    let name = store
+        .get("r")
+        .and_then(|r| r[&key].as_str())
+        .unwrap_or(&key);
+    let rename = key.clone();
+    let mut panel = div()
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .child("選択パーツ")
+        .child(div().flex().gap(px(4.)).child("名前").child(field(
+            view,
+            "part-name",
+            name.to_owned(),
+            p,
+            cx,
+            move |v, s, cx| {
+                let name = s.trim();
+                edit_model(v, id, cx, |c| {
+                    update(
+                        c,
+                        &rename,
+                        "r",
+                        (!name.is_empty() && name != rename).then(|| Value::from(name)),
+                    )
+                })
+                .then_some(())
+                .ok_or(v.status)
+            },
+        )));
+    let values = store.get("t").and_then(|t| t.get(&key));
+    for (row, label) in ["位置", "角度", "倍率"].into_iter().enumerate() {
+        let mut line = div().flex().gap(px(3.)).child(label);
+        for axis in 0..3 {
+            let i = row * 3 + axis;
+            let part = key.clone();
+            let displayed =
+                values
+                    .and_then(|v| v[i].as_f64())
+                    .unwrap_or(if row == 2 { 1. } else { 0. });
+            line = line.child(["X", "Y", "Z"][axis]).child(field(
+                view,
+                ("part-value", i),
+                displayed.to_string(),
+                p,
+                cx,
+                move |v, s, cx| {
+                    let n = crate::input_number(s)
+                        .filter(|x| row != 2 || x.abs() >= 0.0001)
+                        .ok_or("有効な数値を入力してください")?;
+                    edit_model(v, id, cx, |c| {
+                        let mut value = read_store(c)
+                            .and_then(|s| s.get("t")?.get(&part).cloned())
+                            .unwrap_or_else(|| {
+                                serde_json::json!([0., 0., 0., 0., 0., 0., 1., 1., 1.])
+                            });
+                        *value.get_mut(i).ok_or("パーツの変形情報が不正です")? = Value::from(n);
+                        update(c, &part, "t", Some(value))
+                    })
+                    .then_some(())
+                    .ok_or(v.status)
+                },
+            ));
+        }
+        panel = panel.child(line);
+    }
+    Some(panel.child(action(
+        "part-reset",
+        "パーツの変形をリセット",
+        p,
+        cx,
+        move |v, _, cx| {
+            edit_model(v, id, cx, |c| update(c, &key, "t", None));
+        },
+    )))
+}
+
 pub(super) fn set_hidden(clip: &Clip, key: &str, hidden: bool) -> Option<Clip> {
     let key = key.trim();
     if key.is_empty() {

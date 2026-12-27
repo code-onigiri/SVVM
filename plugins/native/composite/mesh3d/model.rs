@@ -1091,6 +1091,14 @@ pub(super) fn embedded_text(data: &str) -> Result<String, String> {
 }
 
 pub(super) fn embedded_parts(data: &str) -> Result<Vec<Part>, String> {
+    embedded_indexed(data, None)
+}
+
+pub(super) fn embedded_indexed(
+    data: &str,
+    mut output: Option<&mut super::pmx::custom::Deform>,
+) -> Result<Vec<Part>, String> {
+    let mut mapping = BTreeMap::new();
     let text = embedded_text(data)?;
     let value: Value =
         serde_json::from_str(&text).map_err(|err| format!("EmbeddedMeshData JSON: {err}"))?;
@@ -1219,6 +1227,16 @@ pub(super) fn embedded_parts(data: &str) -> Result<Vec<Part>, String> {
             .collect();
         let part = parts.get_mut(&key).unwrap();
         emit_face(part, &corners, &mut vertices)?;
+        if output.is_some() {
+            let ids = mapping.entry(key).or_insert_with(Vec::new);
+            for pair in indices[1..].windows(2) {
+                ids.extend([indices[0], pair[0], pair[1]]);
+            }
+        }
+    }
+    if let Some(out) = output.take() {
+        out.points = positions;
+        out.indices = mapping.into_values().collect();
     }
     Ok(parts
         .into_values()

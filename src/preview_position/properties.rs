@@ -2,6 +2,7 @@ use super::*;
 use crate::document::{YmmpOpaque, YmmpOpaqueEffect, YmmpOpaqueShape};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
+mod animation;
 
 // Property names, enum values and node socket IDs are part of the Iyahon serialization format.
 pub(super) static CATALOG: LazyLock<Value> =
@@ -11,8 +12,13 @@ type Result<T, E = &'static str> = std::result::Result<T, E>;
 pub(super) struct State {
     effect: usize,
     modifier: usize,
-    row: usize,
+    row: [usize; 3],
+    pose: animation::Pose,
     rig_filter: String,
+    search: String,
+    category: usize,
+    all_frames: bool,
+    hierarchy: bool,
 }
 const OBJECTS: [(&str, &str); 4] = [
     ("立方体", "Model3D.D3DPrimitive"),
@@ -78,6 +84,87 @@ fn line() -> gpui::Div {
 fn column() -> gpui::Div {
     div().flex().flex_col().gap(px(3.)).flex_none()
 }
+pub(super) fn bake(view: &mut Gallery, cx: &mut Context<Gallery>) {
+    if view.plugin_busy || view.is_playing {
+        return;
+    }
+    let Some(id) = view.selected_clip else { return };
+    let key = view.project_key.clone();
+    let generation = view.autosave_generation;
+    let scene = view.active_scene_index;
+    let project = view.project.clone();
+    view.plugin_busy = true;
+    view.status = "現在の形状をベイクしています…";
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                let clip = project
+                    .tracks
+                    .iter()
+                    .flat_map(|t| &t.clips)
+                    .find(|c| c.id == id)
+                    .ok_or("対象がありません")?;
+                crate::gpu_preview::bake_mesh(&project, clip)
+            })
+            .await;
+        let _ = this.update(cx, |v, cx| {
+            v.plugin_busy = false;
+            cx.notify();
+            if key != v.project_key
+                || v.active_scene_index != scene
+                || generation != v.autosave_generation
+                || v.selected_clip != Some(id)
+                || v.is_playing
+                || !v.packages.enabled("composite")
+            {
+                v.status = "編集状態が変わったためベイクを中止しました";
+                return;
+            }
+            let mesh = match result {
+                Ok(m) => m,
+                Err(e) => {
+                    crate::report_project_error(v, "ベイクできません", e);
+                    return;
+                }
+            };
+            let Some((_, source)) = crate::selected_clip_in_project(v) else {
+                return;
+            };
+            let mut copy = source.clone();
+            let Some(next) = new_id(v) else { return };
+            copy.id = next;
+            copy.name.push_str(" (ベイク)");
+            let Ok(shape) = model_data_mut(&mut copy) else {
+                return;
+            };
+            for key in [
+                "ModifierStackData",
+                "PartVisibilityData",
+                "CustomRigData",
+                "CustomShapeKeysData",
+                "BonePoseTimelineData",
+                "BoneTracks",
+                "ShapeKeys",
+            ] {
+                shape.as_object_mut().unwrap().remove(key);
+            }
+            if shape["NormalizeSize"] != false {
+                shape["UnitScale"] = json!(1.)
+            }
+            shape["NormalizeSize"] = json!(false);
+            shape["GroundToOrigin"] = json!(false);
+            shape["EmbeddedMeshData"] = json!(format!("IMSH1:{mesh}"));
+            if crate::insert_visual_clip(v, None, copy, cx) {
+                v.mesh_ui.tab = Tab::Mesh;
+                v.status = "ベイクしたメッシュを別アイテムに追加しました";
+            }
+        });
+    })
+    .detach();
+}
+
 fn duplicate(view: &mut Gallery, cx: &mut Context<Gallery>) {
     let Some((_, c)) = crate::selected_clip_in_project(view) else {
         return;
@@ -133,8 +220,135 @@ pub(super) fn scene(
                 Ok(())
             },
         )));
+    let state = &view.mesh_ui.props;
+    panel =
+        panel
+            .child(
+                line()
+                    .flex_wrap()
+                    .child("検索")
+                    .child(field(
+                        view,
+                        "outline-query",
+                        state.search.clone(),
+                        p,
+                        cx,
+                        |v, s, _| {
+                            v.mesh_ui.props.search = s.to_lowercase();
+                            Ok(())
+                        },
+                    ))
+                    .child(action("outline-clear", "クリア", p, cx, |v, _, cx| {
+                        v.mesh_ui.props.search.clear();
+                        cx.notify()
+                    }))
+                    .child(action(
+                        "outline-time",
+                        if state.all_frames { "全F" } else { "現在F" },
+                        p,
+                        cx,
+                        |v, _, cx| {
+                            v.mesh_ui.props.all_frames ^= true;
+                            cx.notify()
+                        },
+                    ))
+                    .child(action_button(
+                        "outline-layers",
+                        "階層",
+                        "レイヤー別に表示",
+                        p,
+                        true,
+                        state.hierarchy,
+                        cx,
+                        |v, _, cx| {
+                            v.mesh_ui.props.hierarchy ^= true;
+                            cx.notify()
+                        },
+                    )),
+            )
+            .child(
+                line()
+                    .flex_wrap()
+                    .children(
+                        ["すべて", "3D", "光源", "環境", "2D"]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, name)| {
+                                action_button(
+                                    ("outline-type", i),
+                                    name,
+                                    name,
+                                    p,
+                                    true,
+                                    state.category == i,
+                                    cx,
+                                    move |v, _, cx| {
+                                        v.mesh_ui.props.category = i;
+                                        cx.notify()
+                                    },
+                                )
+                            }),
+                    )
+                    .child(action("outline-show", "全表示", p, cx, |v, _, cx| {
+                        let mut remove = vec![];
+                        let mut insert = vec![];
+                        for track in &v.project.tracks {
+                            for c in track.clips.iter().filter(|c| {
+                                c.hidden && !c.preview_locked && c.ymmp_opaque.is_some()
+                            }) {
+                                let mut item = c.clone();
+                                item.hidden = false;
+                                remove.push((track.id, c.id));
+                                insert.push((track.id, item));
+                            }
+                        }
+                        if remove.is_empty() {
+                            return;
+                        }
+                        if let Err(e) = v.history.execute(
+                            &mut v.project,
+                            EditCommand::ReplaceClips {
+                                remove,
+                                insert,
+                                moves: Default::default(),
+                            },
+                        ) {
+                            crate::report_project_error(v, "表示を変更できません", e);
+                            return;
+                        }
+                        crate::schedule_autosave(v, cx);
+                        cx.notify()
+                    })),
+            );
+    let now = view.project.current_frame;
     for (layer, t) in view.project.tracks.iter().enumerate() {
+        let mut header = state.hierarchy;
         for c in t.clips.iter().filter(|c| c.ymmp_opaque.is_some()) {
+            if !state.all_frames
+                && !(c.start_frame..c.start_frame.saturating_add(c.duration_frames)).contains(&now)
+            {
+                continue;
+            }
+            if !state.search.is_empty() && !c.name.to_lowercase().contains(&state.search) {
+                continue;
+            }
+            let category = match model_data(c).and_then(|s| s["$type"].as_str()) {
+                Some(t) if t.contains("D3DLight") => 2,
+                Some(t) if t.contains("D3DEnvironment") => 3,
+                _ if is_native_model(c) => 1,
+                _ => 4,
+            };
+            if state.category != 0 && state.category != category {
+                continue;
+            }
+            if header {
+                panel = panel.child(line().text_color(p.muted).child(format!(
+                    "{}  {}",
+                    layer + 1,
+                    t.name
+                )));
+                header = false;
+            }
             let cid = c.id;
             let frame = c.start_frame;
             panel = panel.child(
@@ -256,7 +470,7 @@ impl Target {
         }
     }
 }
-fn edit_list(
+pub(super) fn edit_list(
     c: &mut Clip,
     key: &'static str,
     fx: Option<usize>,
@@ -314,7 +528,12 @@ fn sequence(
     p: Palette,
     cx: &Context<Gallery>,
 ) -> gpui::Div {
-    let index = view.mesh_ui.props.row.min(items.len().saturating_sub(1));
+    let slot = match key {
+        "BoneTracks" => 1,
+        "ShapeKeys" => 2,
+        _ => 0,
+    };
+    let index = view.mesh_ui.props.row[slot].min(items.len().saturating_sub(1));
     let n = items.len();
     let label = match key {
         "Keyframes" => "カメラキー",
@@ -337,7 +556,7 @@ fn sequence(
                     Ok(())
                 })
             }) {
-                v.mesh_ui.props.row = n
+                v.mesh_ui.props.row[slot] = n
             }
         },
     )));
@@ -346,24 +565,41 @@ fn sequence(
             panel.child(
                 line()
                     .child(action((key, 1usize), "◀", p, cx, move |v, _, cx| {
-                        v.mesh_ui.props.row = index.saturating_sub(1);
+                        v.mesh_ui.props.row[slot] = index.saturating_sub(1);
                         cx.notify()
                     }))
                     .child(format!("{} / {n}", index + 1))
                     .child(action((key, 2usize), "▶", p, cx, move |v, _, cx| {
-                        v.mesh_ui.props.row = (index + 1).min(n - 1);
+                        v.mesh_ui.props.row[slot] = (index + 1).min(n - 1);
                         cx.notify()
                     }))
                     .children(["↑", "↓", "複製", "削除"].into_iter().enumerate().map(
                         |(op, name)| {
                             action((key, op + 3), name, p, cx, move |v, _, cx| {
-                                edit_model(v, id, cx, |c| {
-                                    edit_list(c, key, fx, |a| rearrange(a, index, op))
-                                });
+                                if edit_model(v, id, cx, |c| {
+                                    edit_list(c, key, fx, |a| {
+                                        rearrange(a, index, op)?;
+                                        if key == "Keyframes" && op == 2 {
+                                            animation::duplicate_key(&mut a[index + 1])?;
+                                        }
+                                        Ok(())
+                                    })
+                                }) {
+                                    v.mesh_ui.props.row[slot] = match op {
+                                        0 => index - 1,
+                                        1 | 2 => index + 1,
+                                        _ => index.min(n.saturating_sub(2)),
+                                    };
+                                }
                             })
                         },
                     )),
             );
+        if key == "BoneTracks"
+            && let Some(name) = item["BoneName"].as_str().filter(|s| !s.is_empty())
+        {
+            panel = panel.child(animation::bone(view, id, name, p, cx));
+        }
         panel = panel.child(fields(
             view,
             id,
@@ -456,6 +692,12 @@ fn assign(
             entry["Value"] = val;
         } else {
             if k == "ShapeKind" {
+                if ["CustomRigData", "CustomShapeKeysData"]
+                    .iter()
+                    .any(|key| o[*key].as_str().is_some_and(|s| !s.is_empty()))
+                {
+                    return Err("リグ付き形状は別の図形に変更できません");
+                }
                 o.as_object_mut().unwrap().remove("EmbeddedMeshData");
             }
             o[k] = val;
@@ -482,6 +724,14 @@ fn fields(
         .keys()
         .filter(|k| {
             let group = defs[*k][3].as_str().unwrap_or("");
+            if matches!(k.as_str(), "EasingType" | "EasingMode")
+                && !(obj["TimeControl"] == 2 || obj["TimeControl"] == "Easing")
+            {
+                return false;
+            }
+            if matches!(k.as_str(), "SegmentTimeBezier" | "TimeBezier") {
+                return false;
+            }
             match tab {
                 Tab::Material => group.contains("マテリアル"),
                 Tab::Rig if !schema.is_empty() => {
@@ -549,7 +799,7 @@ fn fields(
         if val.is_boolean() {
             let b = val == true;
             row = row.child(action_button(
-                (wid, idx),
+                (wid, idx + 65_500_000),
                 if b { "オン" } else { "オフ" },
                 key.clone(),
                 p,
@@ -624,7 +874,7 @@ fn fields(
             {
                 let key = key.clone();
                 row = row.child(action(
-                    ("anim-off", idx),
+                    (wid, idx + 20_000_000),
                     "固定",
                     p,
                     cx,
@@ -642,7 +892,7 @@ fn fields(
             {
                 let val = val.clone();
                 row = row.child(action(
-                    ("mesh-animate", idx),
+                    (wid, idx + 10_000_000),
                     "直線移動",
                     p,
                     cx,
@@ -722,7 +972,7 @@ fn effects(view: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) -> gpui:
                         Ok(())
                     }) {
                         v.mesh_ui.props.effect = index;
-                        v.mesh_ui.props.row = 0;
+                        v.mesh_ui.props.row[0] = 0;
                     }
                 },
             )
@@ -760,7 +1010,7 @@ fn effects(view: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) -> gpui:
                         cx,
                         move |v, _, cx| {
                             v.mesh_ui.props.effect = i;
-                            v.mesh_ui.props.row = 0;
+                            v.mesh_ui.props.row[0] = 0;
                             cx.notify()
                         },
                     ))
@@ -794,11 +1044,27 @@ fn effects(view: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>) -> gpui:
                     )),
             );
         if selected == i {
+            match kind {
+                "D3DCameraPathVideoEffect" => {
+                    panel = panel.child(animation::camera(view, c, i, &e.value, p, cx))
+                }
+                "D3DMeshDeformVideoEffect" => {
+                    panel = panel.child(animation::lattice(view, id, i, &e.value, p, cx))
+                }
+                _ => {}
+            }
             panel = panel.child(fields(view, id, Target::Effect(i), &e.value, kind, p, cx));
             let (key, new) = match kind {
                 "D3DCameraPathVideoEffect" => (
                     "Keyframes",
-                    json!({"Frame":view.project.current_frame.saturating_sub(c.start_frame),"X":0.0,"Y":0.0,"Z":0.0,"RotationX":0.0,"RotationY":0.0,"RotationZ":0.0,"Fov":45.0,"TargetX":0.0,"TargetY":0.0,"TargetZ":1000.0,"TangentAngleH":0.0,"TangentAngleV":0.0,"TangentLengthIn":100.0,"TangentLengthOut":100.0}),
+                    crate::gpu_preview::camera_key(
+                        &e.value,
+                        view.project
+                            .current_frame
+                            .saturating_sub(c.start_frame)
+                            .min(c.duration_frames.saturating_sub(1)),
+                        c.duration_frames,
+                    ),
                 ),
                 "D3DMeshDeformVideoEffect" => ("Points", json!({"X":0.0,"Y":0.0,"Z":0.0})),
                 "D3DModifierVideoEffect" => (
@@ -871,6 +1137,15 @@ pub(super) fn panel(view: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>)
                     }),
             ),
         );
+        if !items.is_empty() {
+            panel = panel.child(action(
+                "stack-bake",
+                "現在の形状を別メッシュにベイク",
+                p,
+                cx,
+                |v, _, cx| bake(v, cx),
+            ));
+        }
         for (i, item) in items.iter().enumerate() {
             let enabled = item["Enabled"] != false;
             panel = panel.child(
@@ -954,9 +1229,28 @@ pub(super) fn panel(view: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>)
     }
     let mut panel = column();
     if tab == Tab::Settings && t.contains("Environment") {
-        panel = panel.child(div().text_color(p.muted).child(
-            "SVVMはGPUラスタライズで描画します。Cycles・Workbench固有設定はYMM4用に保存されます。",
-        ));
+        panel =
+            panel.child(div().text_color(p.muted).child(
+                "内蔵GPU描画はWorkbenchの一部に対応。Cyclesは3D StudioとBlenderが必要です。",
+            ));
+        if let Some(plugin) = view
+            .plugin_menu
+            .iter()
+            .find(|p| p.enabled && p.manifest.plugin.id == "org.svvm.studio3d")
+            && let Some(command) = plugin
+                .manifest
+                .commands
+                .iter()
+                .find(|cmd| cmd.id == "iyahon")
+        {
+            panel = panel.child(action(
+                "studio-render",
+                "3D Studioで合成…",
+                p,
+                cx,
+                crate::plugin_editor::menu_action(plugin, command),
+            ));
+        }
     }
     if tab == Tab::Rig {
         let controls = crate::gpu_preview::rig_controls(c);
@@ -1013,7 +1307,7 @@ pub(super) fn panel(view: &Gallery, c: &Clip, p: Palette, cx: &Context<Gallery>)
                                     Ok(())
                                 })
                             }) {
-                                v.mesh_ui.props.row = target;
+                                v.mesh_ui.props.row[1 + morph as usize] = target;
                             }
                         },
                     ));

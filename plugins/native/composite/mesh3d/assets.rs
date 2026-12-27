@@ -169,6 +169,7 @@ pub(super) struct Asset {
     pub controls: Arc<[Vec<String>; 2]>,
     pub surfaces: Vec<Draw>,
     rig: Option<pmx::Rig>,
+    custom: Option<Box<pmx::custom::Deform>>,
     pub(super) animation: Option<gltf::Animation>,
     fit: Fit,
 }
@@ -192,8 +193,20 @@ impl Asset {
         let embedded = shape["EmbeddedMeshData"]
             .as_str()
             .filter(|s| !s.trim().is_empty());
+        let mut custom = None;
         let parts = if let Some(data) = embedded {
-            model::embedded_parts(data)?
+            if ["CustomShapeKeysData", "CustomRigData"]
+                .iter()
+                .any(|k| shape[*k].as_str().is_some_and(|s| !s.is_empty()))
+            {
+                let mut deform = Box::<pmx::custom::Deform>::default();
+                let parts = model::embedded_indexed(data, Some(&mut deform))?;
+                controls = deform.load(shape)?;
+                custom = Some(deform);
+                parts
+            } else {
+                model::embedded_parts(data)?
+            }
         } else if solid {
             single(primitive::build(shape, local, duration)?)
         } else {
@@ -279,6 +292,7 @@ impl Asset {
         Ok(Self {
             names,
             controls: Arc::new(controls),
+            custom,
             surfaces,
             rig,
             animation,
@@ -298,6 +312,16 @@ impl Asset {
         if let Some(clip) = &self.animation {
             return self.fit.apply(clip.pose(frame, looped)?);
         }
+        if let Some(custom) = &self.custom {
+            return custom.pose(
+                &self.surfaces,
+                shape,
+                local,
+                duration,
+                self.fit.origin,
+                self.fit.factor,
+            );
+        }
         let Some(rig) = &self.rig else {
             return Ok(self.surfaces.clone());
         };
@@ -315,6 +339,7 @@ impl Asset {
             .iter()
             .map(|s| size_of::<String>() + s.capacity())
             .sum::<usize>()
+            + self.custom.as_ref().map_or(0, |d| d.bytes())
             + self.rig.as_ref().map_or(0, pmx::Rig::bytes)
             + self.animation.as_ref().map_or(0, gltf::Animation::bytes)
             + self
