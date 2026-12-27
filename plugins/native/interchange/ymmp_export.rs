@@ -394,7 +394,7 @@ pub(crate) fn write_bundle(mut project: Project, output: &Path) -> Result<(), St
                                 return Err(format!("{source}: expected an HLSL source file"));
                             }
                             None
-                        } else if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("svg") || extension.eq_ignore_ascii_case("obj")) {
+                        } else if crate::ymmp::is_mesh_path(path) || path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("svg")) {
                             None
                         } else { crate::probe_import_media(path).map_err(|e| format!("{source}: {e}"))?.2 };
                         let ext = path.extension().and_then(|e| e.to_str())
@@ -777,7 +777,7 @@ fn item_with_voice_profile(
             || clip.transition.is_some() || clip.layer_item.is_some()
             || clip.source.as_deref().is_some_and(|file|
                 crate::ymmp::iyahon_type_name(&opaque.shape_type2) != Some("Model3D.D3DModelShapePlugin")
-                || !Path::new(file).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("obj")))
+                || !crate::ymmp::is_mesh_path(Path::new(file)))
             || clip.source_start_frame != 0 || clip.portrait.is_some()
         {
             return Err(format!("{label}: opaque YMMP shape metadata requires a source-less shape clip"));

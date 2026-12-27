@@ -1,5 +1,6 @@
 use super::{Gallery, schedule_preview};
 mod motion;
+mod rotation;
 use crate::document::{ClipKind, EditCommand, ItemReplacement, PositionValue, Project, TransformProperty};
 use svvm_core::animation::Keyframe;
 use gpui::{Context, DispatchPhase, HitboxBehavior, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, div, point, prelude::*, px, rgb, rgba};
@@ -12,7 +13,7 @@ const HANDLES: [(Mode, f32, f32, &str, &str); 3] = [
 ];
 
 #[derive(Clone, Copy)]
-enum Mode { Move, Scale, Rotate }
+enum Mode { Move, Scale, Rotate, Depth, RotateLocal(rotation::Axis) }
 
 enum Gesture {
     Line { start: Point<Pixels>, node: usize, handle: usize, scale: f32, angle: f32, flip: f32, animate: bool },
@@ -20,14 +21,17 @@ enum Gesture {
     Move { start: Point<Pixels>, zoom: f32, projection: f32, targets: [Vec<f32>; 2] },
     Scale { center: Point<Pixels>, radius: f32 },
     Rotate { center: Point<Pixels>, previous: Point<Pixels>, angle: f32 },
+    Depth { start: Point<Pixels>, zoom: f32, projection: f32 },
+    RotateLocal { center: Point<Pixels>, previous: Point<Pixels>, angle: f32, axis: rotation::Axis },
 }
 
 pub(super) struct Drag {
     clip_id: u64,
     frame: u64,
     gesture: Gesture,
-    original: [f32; 4],
-    target: [f32; 4],
+    // x, y, scale, rotation Z, position Z, local rotation X, local rotation Y
+    original: [f32; 7],
+    target: [f32; 7],
     motion: Option<(motion::Recorder, std::time::Instant, u64)>,
 }
 
@@ -53,7 +57,7 @@ impl Drag {
                     frame: self.frame,
                     edits: run.iter().map(|pose| (pose.id, PositionValue::Static(self.target[3]))).collect(),
                 }),
-                Gesture::Mesh { .. } | Gesture::Line { .. } => {}
+                Gesture::Mesh { .. } | Gesture::Line { .. } | Gesture::Depth { .. } | Gesture::RotateLocal { .. } => {}
             }
         }
         let scalar = match self.gesture {
@@ -109,6 +113,21 @@ impl Drag {
             Gesture::Move { .. } => None,
             Gesture::Scale { .. } => Some((2, TransformProperty::Scale, &clip.scale_keyframes)),
             Gesture::Rotate { .. } => Some((3, TransformProperty::Rotation, &clip.rotation_keyframes)),
+            Gesture::Depth { .. } => Some((4, TransformProperty::PositionZ, &clip.z_keyframes)),
+            Gesture::RotateLocal { axis, .. } => {
+                let index = axis.index();
+                let delta = self.target[index] - self.original[index];
+                if delta == 0. { return None; }
+                let track = project.tracks.iter()
+                    .find(|track| track.clips.iter().any(|clip| clip.id == self.clip_id))?;
+                let mut edited = clip.clone();
+                if !rotation::offset(&mut edited, axis, delta) { return None; }
+                return Some(EditCommand::ReplaceClips {
+                    remove: vec![(track.id, self.clip_id)],
+                    insert: vec![(track.id, edited)],
+                    moves: Default::default(),
+                });
+            }
         };
         if let Some((i, property, keys)) = scalar {
             let value = self.target[i];
@@ -164,15 +183,23 @@ impl Drag {
                 self.target[2] = TransformProperty::Scale.clamp(original + sensitivity * (ratio - 1.));
             }
             Gesture::Rotate { center, previous, angle } => {
-                let next = mouse - *center;
-                if length(next) >= 2. {
-                    let (x, y) = (f32::from(previous.x), f32::from(previous.y));
-                    let (a, b) = (f32::from(next.x), f32::from(next.y));
-                    *angle += (x * b - y * a).atan2(x * a + y * b).to_degrees();
-                    *previous = next;
+                if accumulate_angle(*center, previous, angle, mouse) {
                     let raw = self.original[3] + *angle;
                     let value = if snap && *angle != 0. { nearest(raw, [(raw / 15.).round() * 15.], 3.) } else { raw };
                     self.target[3] = TransformProperty::Rotation.clamp(value);
+                }
+            }
+            Gesture::Depth { start, zoom, projection } => {
+                let delta = mouse - *start;
+                let raw = self.original[4] - f32::from(delta.y) / (*zoom * *projection);
+                self.target[4] = TransformProperty::PositionZ.clamp(raw);
+            }
+            Gesture::RotateLocal { center, previous, angle, axis } => {
+                if accumulate_angle(*center, previous, angle, mouse) {
+                    let index = (*axis).index();
+                    let raw = self.original[index] + *angle;
+                    let value = if snap && *angle != 0. { nearest(raw, [(raw / 15.).round() * 15.], 3.) } else { raw };
+                    self.target[index] = TransformProperty::Rotation.clamp(value);
                 }
             }
         }
@@ -182,6 +209,16 @@ impl Drag {
 
 fn length(point: Point<Pixels>) -> f32 {
     f32::from(point.x).hypot(f32::from(point.y))
+}
+
+fn accumulate_angle(center: Point<Pixels>, previous: &mut Point<Pixels>, angle: &mut f32, mouse: Point<Pixels>) -> bool {
+    let next = mouse - center;
+    if length(next) < 2. { return false; }
+    let (x, y) = (f32::from(previous.x), f32::from(previous.y));
+    let (a, b) = (f32::from(next.x), f32::from(next.y));
+    *angle += (x * b - y * a).atan2(x * a + y * b).to_degrees();
+    *previous = next;
+    true
 }
 
 fn nearest(value: f32, targets: impl IntoIterator<Item = f32>, threshold: f32) -> f32 {
@@ -208,7 +245,12 @@ fn projection_at(project: &Project, clip: &crate::document::Clip, frame: u64) ->
     svvm_core::camera::CameraView::new(camera, frame, project.width).perspective(depth.z)
 }
 
+fn controls_allowed(composite_enabled: bool, mesh: bool, locked: bool) -> bool {
+    !locked && (!mesh || composite_enabled)
+}
+
 fn has_preview_item(project: &Project, clip: &crate::document::Clip, frame: u64) -> bool {
+    let mesh = crate::gpu_preview::is_mesh(clip);
     !clip.hidden && !matches!(clip.kind, ClipKind::Audio) && frame >= clip.start_frame
         && frame < clip.start_frame.saturating_add(clip.duration_frames)
         && projection_at(project, clip, frame).is_some() && !clip.is_expression()
@@ -218,10 +260,10 @@ fn has_preview_item(project: &Project, clip: &crate::document::Clip, frame: u64)
                 !voice.hidden && voice.start_frame <= frame && frame < voice.start_frame.saturating_add(voice.duration_frames)
                     && voice.voice.as_ref().is_some_and(|line| line.character == p.character)
             }))
-        && (matches!(clip.kind, ClipKind::Text) || clip.source.is_some() || clip.shape.is_some() || clip.scene_ref.is_some() || clip.layer_item.is_some())
+        && (mesh || matches!(clip.kind, ClipKind::Text) || clip.source.is_some() || clip.shape.is_some() || clip.scene_ref.is_some() || clip.layer_item.is_some())
 }
 
-fn move_targets(project: &Project, clip_id: u64, frame: u64, canvas: [f32; 2], zoom: f32, projection: f32, origin: [f32; 2], values: [f32; 4]) -> [Vec<f32>; 2] {
+fn move_targets(project: &Project, clip_id: u64, frame: u64, canvas: [f32; 2], zoom: f32, projection: f32, origin: [f32; 2], values: [f32; 7]) -> [Vec<f32>; 2] {
     let mut targets = std::array::from_fn(|i| {
         let edge = canvas[i] / (2. * zoom);
         let center = origin[i] * projection;
@@ -246,8 +288,9 @@ pub(super) fn handle(view: &Gallery, canvas: [f32; 2], zoom: f32, cx: &mut Conte
     }
     let (track_id, clip) = super::selected_clip_in_project(view)?;
     let frame = view.project.current_frame;
+    let mesh = crate::gpu_preview::is_mesh(clip);
     let run = crate::clip_selection::portrait_run(&view.project, clip.id);
-    if clip.preview_locked
+    if !controls_allowed(view.packages.enabled("composite"), mesh, clip.preview_locked)
         || !(has_preview_item(&view.project, clip, frame) || run.is_some_and(|poses| poses.iter().any(|pose| has_preview_item(&view.project, pose, frame))))
         || !view.project.tracks.iter().any(|track| track.id == track_id && track.visible)
     {
@@ -257,8 +300,15 @@ pub(super) fn handle(view: &Gallery, canvas: [f32; 2], zoom: f32, cx: &mut Conte
     let (projection, origin) = projection_at(&view.project, clip, frame)?;
     let drag = view.preview_position_drag.as_ref().filter(|drag| drag.clip_id == clip_id
         && !matches!(drag.gesture, Gesture::Mesh { .. } | Gesture::Line { .. }));
-    let values = drag.map_or_else(|| [AXES[0], AXES[1], TransformProperty::Scale, TransformProperty::Rotation]
-            .map(|property| clip.value_at(property, frame)), |drag| drag.target);
+    let values = drag.map_or_else(|| [
+        clip.value_at(AXES[0], frame),
+        clip.value_at(AXES[1], frame),
+        clip.value_at(TransformProperty::Scale, frame),
+        clip.value_at(TransformProperty::Rotation, frame),
+        clip.value_at(TransformProperty::PositionZ, frame),
+        rotation::sample(clip, frame, rotation::Axis::X).unwrap_or(0.),
+        rotation::sample(clip, frame, rotation::Axis::Y).unwrap_or(0.),
+    ], |drag| drag.target);
     let [x, y] = [0, 1].map(|i| canvas[i] / 2. + (values[i] - origin[i]) * projection * zoom);
     let scale = zoom * projection * values[2] / 100.;
     let plane_size = || {
@@ -291,7 +341,7 @@ pub(super) fn handle(view: &Gallery, canvas: [f32; 2], zoom: f32, cx: &mut Conte
                 let keys = effect.channel(p);
                 if keys.is_empty() { data.values[p] } else { svvm_core::animation::sample_keys(keys, frame) }
             };
-            let original = [offset(0), offset(1), 0., 0.];
+            let original = [offset(0), offset(1), 0., 0., 0., 0., 0.];
             let target = view.preview_position_drag.as_ref().filter(|drag| matches!(drag.gesture,
                 Gesture::Mesh { node: n, index: i, .. } if n == node && i == index)).map_or(original, |drag| drag.target);
             let dx = ((node%nx) as f32 / (nx-1) as f32 * w - w/2. + target[0]) * scale * flip;
@@ -329,7 +379,7 @@ pub(super) fn handle(view: &Gallery, canvas: [f32; 2], zoom: f32, cx: &mut Conte
                 if handle != 0 && (offset == 0. || !path.is_some_and(|p|
                     p.kind == crate::document::LineKind::CubicBezier && (p.closed ||
                         if handle == 1 { node > 0 } else { node + 1 < count }))) { continue; }
-                let original = [px0 + c * offset, py0 + s * offset, 0., 0.];
+                let original = [px0 + c * offset, py0 + s * offset, 0., 0., 0., 0., 0.];
                 let target = view.preview_position_drag.as_ref().filter(|drag| matches!(drag.gesture,
                     Gesture::Line { node: n, handle: h, .. } if node == n && handle == h)).map_or(original, |drag| drag.target);
                 let dx = target[0] * scale * flip;
@@ -354,22 +404,36 @@ pub(super) fn handle(view: &Gallery, canvas: [f32; 2], zoom: f32, cx: &mut Conte
             }
         }
     }
-    let mut handles = HANDLES;
+    let mut base_handles = HANDLES;
+    let mut handles = Vec::new();
+    if mesh {
+        handles.push((Mode::Depth, 0., 36., "Z", "Z方向に移動"));
+        for (axis, dx, dy, icon, label) in [
+            (rotation::Axis::X, -36., 0., "↻X", "ローカルX軸で回転"),
+            (rotation::Axis::Y, 25.46, 25.46, "↻Y", "ローカルY軸で回転"),
+        ] {
+            if rotation::sample(clip, frame, axis).is_some() {
+                handles.push((Mode::RotateLocal(axis), dx, dy, icon, label));
+            }
+        }
+    }
     if let Some(drag) = drag {
         let label = match drag.gesture {
             Gesture::Move { .. } => format!("X {:.1}   Y {:.1}", values[0], values[1]),
             Gesture::Rotate { .. } => {
                 let (sin, cos) = (values[3] - drag.original[3]).to_radians().sin_cos();
-                for (_, dx, dy, ..) in &mut handles {
+                for (_, dx, dy, ..) in base_handles.iter_mut().chain(&mut handles) {
                     (*dx, *dy) = (*dx * cos - *dy * sin, *dx * sin + *dy * cos);
                 }
                 format!("{:.1}°", values[3])
             }
+            Gesture::Depth { .. } => format!("Z {:.1}", values[4]),
+            Gesture::RotateLocal { axis, .. } => format!("{} {:.1}°", axis.name(), values[axis.index()]),
             Gesture::Scale { .. } => format!("{:.1}%", values[2]),
             Gesture::Line { .. } | Gesture::Mesh { .. } => unreachable!(),
         };
         // Draw source bounds in the UI thread; compositing may trail the pointer.
-        if !matches!(clip.kind, ClipKind::Text) && scale > 0. && let Some([w, h]) = plane_size() {
+        if !mesh && !matches!(clip.kind, ClipKind::Text) && scale > 0. && let Some([w, h]) = plane_size() {
             let (sin, cos) = values[3].to_radians().sin_cos();
             layer = layer.child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
                 let corner = |u: f32, v: f32| bounds.origin + point(
@@ -387,16 +451,17 @@ pub(super) fn handle(view: &Gallery, canvas: [f32; 2], zoom: f32, cx: &mut Conte
                 }
             }).absolute().inset_0());
         }
-        let gap = if matches!(drag.gesture, Gesture::Rotate { .. }) { 48. } else { 14. };
+        let gap = if mesh || matches!(drag.gesture, Gesture::Rotate { .. }) { 54. } else { 14. };
         layer = layer.child(div().absolute().left(px(x + gap)).top(px(y + 14.))
             .bg(rgba(0x141414d0)).text_color(rgb(0xffffff)).text_size(px(12.))
             .px(px(5.)).py(px(2.)).whitespace_nowrap().child(label));
     }
-    Some(layer.children(handles.map(|(mode, dx, dy, icon, label)| {
+    Some(layer.children(base_handles.into_iter().chain(handles).map(|(mode, dx, dy, icon, label)| {
         let offset = point(px(dx), px(dy));
         let drag_editor = editor.clone();
-        div().id(label).absolute().left(px(x + dx - 9.)).top(px(y + dy - 9.))
-            .size(px(18.)).flex().items_center().justify_center().border_1()
+        let width = if matches!(mode, Mode::RotateLocal(_)) { 26. } else { 18. };
+        div().id(label).absolute().left(px(x + dx - width / 2.)).top(px(y + dy - 9.))
+            .w(px(width)).h(px(18.)).flex().items_center().justify_center().border_1()
             .border_color(rgb(0xffffff)).bg(rgba(0x141414b0)).text_color(rgb(0xffffff))
             .text_size(px(14.)).cursor(gpui::CursorStyle::OpenHand).child(icon)
             .when(drag.is_none(), |handle| handle.tooltip(move |_, cx| {
@@ -419,6 +484,8 @@ pub(super) fn handle(view: &Gallery, canvas: [f32; 2], zoom: f32, cx: &mut Conte
                                     } else { Default::default() } },
                                 Mode::Scale => Gesture::Scale { center, radius: length(previous).max(1.) },
                                 Mode::Rotate => Gesture::Rotate { center, previous, angle: 0. },
+                                Mode::Depth => Gesture::Depth { start: event.position, zoom, projection },
+                                Mode::RotateLocal(axis) => Gesture::RotateLocal { center, previous, angle: 0., axis },
                             };
                             let motion = (matches!(mode, Mode::Move) && event.modifiers.alt).then(|| (
                                 motion::Recorder::default(), std::time::Instant::now(),
@@ -469,6 +536,14 @@ pub(super) fn cancel(view: &mut Gallery, cx: &mut Context<Gallery>) {
 pub(super) fn finish(view: &mut Gallery, event: &MouseUpEvent, cx: &mut Context<Gallery>) {
     let Some(mut drag) = view.preview_position_drag.take() else { return };
     drag.update_target(event.position, view.preview_snap && !event.modifiers.shift);
+    let allowed = view.project.tracks.iter().flat_map(|track| &track.clips)
+        .find(|clip| clip.id == drag.clip_id)
+        .is_none_or(|clip| controls_allowed(view.packages.enabled("composite"), crate::gpu_preview::is_mesh(clip), clip.preview_locked));
+    if !allowed {
+        schedule_preview(view, cx);
+        cx.notify();
+        return;
+    }
     if let Some((mut recorder, started, last_frame)) = drag.motion.take() {
         let frame = motion::frame_at(drag.frame, started.elapsed(), view.project.frame_rate_num, view.project.frame_rate_den, last_frame);
         recorder.record(frame, drag.motion_position());
@@ -497,6 +572,8 @@ pub(super) fn finish(view: &mut Gallery, event: &MouseUpEvent, cx: &mut Context<
                 Gesture::Move { .. } => "プレビュー上で位置を変更しました",
                 Gesture::Scale { .. } => "プレビュー上で拡大率を変更しました",
                 Gesture::Rotate { .. } => "プレビュー上で回転角を変更しました",
+                Gesture::Depth { .. } => "プレビュー上で奥行きを変更しました",
+                Gesture::RotateLocal { .. } => "プレビュー上でローカル回転角を変更しました",
             };
             super::schedule_autosave(view, cx);
             cx.notify();
@@ -548,7 +625,7 @@ mod tests {
         let mut drag = Drag { clip_id: 903, frame: 8,
             gesture: Gesture::Line { start: Point::default(), node: 1, handle: 0, scale: 2.,
                 angle: 0., flip: -1., animate: true },
-            original: [50., 0., 0., 0.], target: [50., 0., 0., 0.], motion: None };
+            original: [50., 0., 0., 0., 0., 0., 0.], target: [50., 0., 0., 0., 0., 0., 0.], motion: None };
         drag.update_target(point(px(-40.), px(0.)), false);
         let mut history = History::default();
         let edit = drag.command(&project).unwrap();
@@ -578,7 +655,7 @@ mod tests {
         mesh.mesh_size = Some([3, 3]);
         mesh.values.resize(19, 0.);
         clip.effects = vec![crate::document::ClipEffect::Standard(Box::new(mesh))];
-        let mut drag = Drag { clip_id: clip.id, frame: 0, original: [0.; 4], target: [0.; 4], motion: None,
+        let mut drag = Drag { clip_id: clip.id, frame: 0, original: [0.; 7], target: [0.; 7], motion: None,
             gesture: Gesture::Mesh { start: Point::default(), index: 0, node: 8, scale: 0.5,
                 angle: std::f32::consts::FRAC_PI_2, flip: -1. } };
         let original = clip.effects.clone();
@@ -604,7 +681,7 @@ mod tests {
         ];
         let original = serde_json::to_value(&project).unwrap();
         let drag = Drag { clip_id, frame: 5, gesture: Gesture::Move { start: Default::default(), zoom: 0.5, projection: 1.0, targets: Default::default() },
-            original: [5., 10., 100., 0.], target: [45., 30., 100., 0.], motion: None };
+            original: [5., 10., 100., 0., 0., 0., 0.], target: [45., 30., 100., 0., 0., 0., 0.], motion: None };
         let mut history = History::default();
         let command = drag.command(&project).unwrap();
         history.execute(&mut project, command).unwrap();
@@ -626,8 +703,8 @@ mod tests {
         clip.depth.z = 350.;
         let (projection, origin) = projection_at(&project, &clip, 0).unwrap();
         assert_eq!(projection, 2.);
-        let targets = move_targets(&project, clip.id, 0, [640., 360.], 1., projection, origin, [0.; 4]);
-        let mut drag = Drag { clip_id: clip.id, frame: 0, original: [0.; 4], target: [0.; 4], motion: None,
+        let targets = move_targets(&project, clip.id, 0, [640., 360.], 1., projection, origin, [0.; 7]);
+        let mut drag = Drag { clip_id: clip.id, frame: 0, original: [0.; 7], target: [0.; 7], motion: None,
             gesture: Gesture::Move { start: Point::default(), zoom: 1., projection, targets } };
         drag.update_target(point(px(99.), px(-41.)), true);
         assert_eq!(&drag.target[..2], &[50., -20.]);
@@ -637,7 +714,7 @@ mod tests {
 
     #[test]
     fn projected_move_drag_uses_screen_distance_for_position_and_snap() {
-        let mut drag = Drag { clip_id: 1, frame: 0, original: [0., 0., 100., 0.], target: [0., 0., 100., 0.], motion: None,
+        let mut drag = Drag { clip_id: 1, frame: 0, original: [0., 0., 100., 0., 0., 0., 0.], target: [0., 0., 100., 0., 0., 0., 0.], motion: None,
             gesture: Gesture::Move { start: Point::default(), zoom: 1.0, projection: 0.5, targets: [vec![10.], vec![]] } };
         assert!(drag.update_target(point(px(19.), px(0.)), true));
         assert_eq!(drag.target[0], 38.); // outside the 4 px screen-space threshold
@@ -650,7 +727,7 @@ mod tests {
         let mut project = Project::sample();
         let clip_id = project.tracks[0].clips[0].id;
         let center = point(px(200.), px(200.));
-        let values = [0., 0., 100., 0.];
+        let values = [0., 0., 100., 0., 0., 0., 0.];
         let mut drag = Drag { clip_id, frame: 5, original: values, target: values, motion: None,
             gesture: Gesture::Scale { center, radius: 36. } };
         assert!(drag.update_target(center + point(px(54.), px(0.)), true));
@@ -675,7 +752,7 @@ mod tests {
 
     #[test]
     fn snap_uses_screen_distance_and_can_be_bypassed_at_the_same_pointer() {
-        let mut drag = Drag { clip_id: 1, frame: 0, original: [30., 5., 100., 0.], target: [30., 5., 100., 0.], motion: None,
+        let mut drag = Drag { clip_id: 1, frame: 0, original: [30., 5., 100., 0., 0., 0., 0.], target: [30., 5., 100., 0., 0., 0., 0.], motion: None,
             gesture: Gesture::Move { start: Point::default(), zoom: 0.5, projection: 1.0, targets: [vec![0., 25.], vec![0., 5.]] } };
         let mouse = point(px(-13.), px(4.));
         assert!(drag.update_target(mouse, true));
@@ -725,7 +802,7 @@ mod tests {
         project.tracks.push(other_track);
         let mut history = History::default();
 
-        let mut drag = Drag { clip_id: 10_001, frame: 7, original: [3., 4., 100., 0.], target: [3., 4., 100., 0.], motion: None,
+        let mut drag = Drag { clip_id: 10_001, frame: 7, original: [3., 4., 100., 0., 0., 0., 0.], target: [3., 4., 100., 0., 0., 0., 0.], motion: None,
             gesture: Gesture::Move { start: Point::default(), zoom: 1., projection: 1., targets: Default::default() } };
         drag.update_target(point(px(12.), px(8.)), false);
         let command = drag.command(&project).unwrap();
@@ -735,8 +812,8 @@ mod tests {
         assert!(history.undo(&mut project).unwrap());
         assert_eq!((project.tracks[0].clips[0].position_x, project.tracks[0].clips[1].position_x), (3., 3.));
 
-        drag.original = [3., 4., 100., 0.];
-        drag.target = [3., 4., 150., 0.];
+        drag.original = [3., 4., 100., 0., 0., 0., 0.];
+        drag.target = [3., 4., 150., 0., 0., 0., 0.];
         drag.gesture = Gesture::Scale { center: Point::default(), radius: 36. };
         let command = drag.command(&project).unwrap();
         history.execute(&mut project, command).unwrap();
@@ -744,12 +821,170 @@ mod tests {
         assert!(history.undo(&mut project).unwrap());
         assert!(project.tracks[0].clips.iter().all(|clip| clip.scale == 100.));
 
-        drag.target = [3., 4., 100., 30.];
+        drag.target = [3., 4., 100., 30., 0., 0., 0.];
         drag.gesture = Gesture::Rotate { center: Point::default(), previous: Point::default(), angle: 30. };
         let command = drag.command(&project).unwrap();
         history.execute(&mut project, command).unwrap();
         assert!(project.tracks[0].clips.iter().all(|clip| clip.rotation == 30.));
         assert!(history.undo(&mut project).unwrap());
         assert!(project.tracks[0].clips.iter().all(|clip| clip.rotation == 0.));
+    }
+
+    #[test]
+    fn depth_drag_updates_position_z_with_undo_and_preserves_existing_keys() {
+        let mut project = Project::sample();
+        let clip_id = project.tracks[0].clips[0].id;
+        let mut history = History::default();
+
+        // Static depth uses SetTransform and restores the original depth on undo.
+        project.tracks[0].clips[0].depth.z = 10.;
+        let original = serde_json::to_value(&project).unwrap();
+        let mut drag = Drag { clip_id, frame: 5, original: [0., 0., 100., 0., 10., 0., 0.], target: [0., 0., 100., 0., 10., 0., 0.],
+            gesture: Gesture::Depth { start: Point::default(), zoom: 0.5, projection: 1.0 }, motion: None };
+        assert!(drag.update_target(point(px(0.), px(-15.)), true));
+        assert_eq!(drag.target[4], 40.);
+        let command = drag.command(&project).unwrap();
+        history.execute(&mut project, command).unwrap();
+        assert_eq!(project.tracks[0].clips[0].depth.z, 40.);
+        assert!(history.undo(&mut project).unwrap());
+        assert_eq!(serde_json::to_value(&project).unwrap(), original);
+
+        // Existing z keyframes receive a key at the current frame and keep the rest.
+        project.tracks[0].clips[0].z_keyframes = vec![
+            Keyframe { frame: 0, value: 10., interpolation: InterpolationMode::Step },
+            Keyframe { frame: 10, value: 30., interpolation: InterpolationMode::Smoothstep },
+        ];
+        let original = serde_json::to_value(&project).unwrap();
+        let mut drag = Drag { clip_id, frame: 5, original: [0., 0., 100., 0., 20., 0., 0.], target: [0., 0., 100., 0., 20., 0., 0.],
+            gesture: Gesture::Depth { start: Point::default(), zoom: 0.5, projection: 1.0 }, motion: None };
+        assert!(drag.update_target(point(px(0.), px(-10.)), true));
+        assert_eq!(drag.target[4], 40.);
+        let command = drag.command(&project).unwrap();
+        history.execute(&mut project, command).unwrap();
+        let keys = &project.tracks[0].clips[0].z_keyframes;
+        assert_eq!(keys.iter().map(|key| (key.frame, key.value)).collect::<Vec<_>>(), [(0, 10.), (5, 40.), (10, 30.)]);
+        assert_eq!(project.value_at(clip_id, TransformProperty::PositionZ, 5), Some(40.));
+        assert!(history.undo(&mut project).unwrap());
+        assert_eq!(serde_json::to_value(&project).unwrap(), original);
+    }
+
+    #[test]
+    fn local_rotation_drag_offsets_shape_parameters_and_undoes_through_replace_clips() {
+        use crate::document::{YmmpOpaque, YmmpOpaqueShape};
+        let mut project = Project::sample();
+        let clip = &mut project.tracks[0].clips[0];
+        let clip_id = clip.id;
+        clip.start_frame = 2;
+        clip.duration_frames = 10;
+        clip.ymmp_opaque = Some(Box::new(YmmpOpaque {
+            shape: Some(Box::new(YmmpOpaqueShape {
+                shape_type2: "Iyahon_D3D11Renderer_Core.Model3D.D3DPrimitiveShapePlugin, Iyahon_D3D11Renderer_Core".into(),
+                shape_parameter: serde_json::json!({
+                    "ShapeKind": 13,
+                    "LocalRotX": 10.0,
+                    "LocalRotY": {"AnimationType": "直線移動", "Values": [{"Value": 0.0}, {"Value": 20.0}], "Extra": {"keep": true}},
+                    "Unknown": [1, "a"]
+                }),
+                shape_type: None,
+            })),
+            effects: Vec::new(),
+        }));
+        let original = serde_json::to_value(&project).unwrap();
+        let mut history = History::default();
+
+        let mut drag = Drag { clip_id, frame: 7, original: [0., 0., 100., 0., 0., 10., 10.], target: [0., 0., 100., 0., 0., 10., 10.],
+            gesture: Gesture::RotateLocal { center: Point::default(), previous: Point::default(), angle: 0., axis: rotation::Axis::X },
+            motion: None };
+        drag.target[5] = 25.;
+        let command = drag.command(&project).unwrap();
+        history.execute(&mut project, command).unwrap();
+        let shape = &project.tracks[0].clips[0].ymmp_opaque.as_ref().unwrap().shape.as_ref().unwrap().shape_parameter;
+        assert_eq!(shape["LocalRotX"], serde_json::json!(25.0));
+        assert_eq!(shape["LocalRotY"]["Values"], serde_json::json!([{"Value": 0.0}, {"Value": 20.0}]));
+        assert_eq!(shape["Unknown"], serde_json::json!([1, "a"]));
+        assert!(history.undo(&mut project).unwrap());
+        assert_eq!(serde_json::to_value(&project).unwrap(), original);
+
+        let drag = Drag { clip_id, frame: 7, original: [0., 0., 100., 0., 0., 10., 10.], target: [0., 0., 100., 0., 0., 10., 25.],
+            gesture: Gesture::RotateLocal { center: Point::default(), previous: Point::default(), angle: 0., axis: rotation::Axis::Y },
+            motion: None };
+        let command = drag.command(&project).unwrap();
+        history.execute(&mut project, command).unwrap();
+        let shape = &project.tracks[0].clips[0].ymmp_opaque.as_ref().unwrap().shape.as_ref().unwrap().shape_parameter;
+        assert_eq!(shape["LocalRotY"]["Values"], serde_json::json!([{"Value": 15.0}, {"Value": 35.0}]));
+        assert_eq!(shape["LocalRotY"]["AnimationType"], "直線移動");
+        assert_eq!(shape["LocalRotY"]["Extra"], serde_json::json!({"keep": true}));
+        assert_eq!(rotation::sample(&project.tracks[0].clips[0], 7, rotation::Axis::Y), Some(25.));
+        assert!(history.undo(&mut project).unwrap());
+        assert_eq!(serde_json::to_value(&project).unwrap(), original);
+    }
+
+    #[test]
+    fn local_rotation_gesture_accumulates_angle_and_skips_unsupported_parameters() {
+        use crate::document::{YmmpOpaque, YmmpOpaqueShape};
+        let mut project = Project::sample();
+        let clip = &mut project.tracks[0].clips[0];
+        let clip_id = clip.id;
+        clip.ymmp_opaque = Some(Box::new(YmmpOpaque {
+            shape: Some(Box::new(YmmpOpaqueShape {
+                shape_type2: "Iyahon_D3D11Renderer_Core.Model3D.D3DPrimitiveShapePlugin, Iyahon_D3D11Renderer_Core".into(),
+                shape_parameter: serde_json::json!({
+                    "ShapeKind": 13,
+                    "LocalRotX": 0.0,
+                    "LocalRotY": {"AnimationType": "移動量指定", "Values": [{"Value": 0.0}, {"Value": 1.0}]}
+                }),
+                shape_type: None,
+            })),
+            effects: Vec::new(),
+        }));
+        assert_eq!(rotation::sample(clip, 0, rotation::Axis::X), Some(0.));
+        assert_eq!(rotation::sample(clip, 0, rotation::Axis::Y), None);
+
+        let center = point(px(200.), px(200.));
+        let mut drag = Drag { clip_id, frame: 0, original: [0., 0., 100., 0., 0., 0., 0.], target: [0., 0., 100., 0., 0., 0., 0.],
+            gesture: Gesture::RotateLocal { center, previous: point(px(-36.), px(1.)), angle: 0., axis: rotation::Axis::X }, motion: None };
+        assert!(drag.update_target(center + point(px(-36.), px(-1.)), true));
+        assert!((3.0..3.3).contains(&drag.target[5]), "{}", drag.target[5]);
+        drag.target[5] = 20.;
+        assert!(drag.command(&project).is_some());
+
+        // Unsupported animated LocalRotY must not be overwritten.
+        drag.original[6] = 5.;
+        drag.target[6] = 15.;
+        drag.gesture = Gesture::RotateLocal { center, previous: Point::default(), angle: 0., axis: rotation::Axis::Y };
+        assert!(drag.command(&project).is_none());
+    }
+
+    #[test]
+    fn mesh_controls_require_composite_and_unlocked_clips() {
+        assert!(!controls_allowed(false, true, false));
+        assert!(controls_allowed(true, true, false));
+        assert!(!controls_allowed(true, true, true));
+        assert!(!controls_allowed(false, false, true));
+        assert!(controls_allowed(false, false, false));
+    }
+
+    #[test]
+    fn native_3d_item_is_previewable_without_source_and_uses_depth_projection() {
+        use crate::document::{YmmpOpaque, YmmpOpaqueShape, clip};
+        let mut project = Project::sample();
+        project.camera = Some(svvm_core::camera::CameraSettings {
+            position: [50., -20., 100.], focal_length: 500., ..Default::default()
+        });
+        let mut item = clip(77, "cube", 0, 10, ClipKind::Image);
+        item.ymmp_opaque = Some(Box::new(YmmpOpaque {
+            shape: Some(Box::new(YmmpOpaqueShape {
+                shape_type2: "Iyahon_D3D11Renderer_Core.Model3D.D3DPrimitiveShapePlugin, Iyahon_D3D11Renderer_Core".into(),
+                shape_parameter: serde_json::json!({"ShapeKind": 13}),
+                shape_type: None,
+            })),
+            effects: Vec::new(),
+        }));
+        project.tracks[0].clips = vec![item];
+        let item = &project.tracks[0].clips[0];
+        assert!(crate::gpu_preview::is_mesh(item));
+        assert!(has_preview_item(&project, item, 0));
+        let view = svvm_core::camera::CameraView::new(project.camera.as_ref().unwrap(),0,project.width);
+        assert_eq!(projection_at(&project,item,0),view.perspective(0.));
     }
 }

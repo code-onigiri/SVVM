@@ -1155,6 +1155,41 @@ pub fn caption_bgra(project: &Project, clip: &Clip, frame: u64, playing: bool) -
     render_preview_frame_mode_inner(&layer, frame, None, options, true)
 }
 
+/// Use the normal media decoder and playback clock for a depth-tested plane.
+/// Remove placement here: the GPU applies it once, in world space.
+pub fn plane_rgba(project: &Project, clip: &Clip, frame: u64, size: [u32;2]) -> Result<image::RgbaImage, String> {
+    if clip.ymmp_opaque.as_ref().is_some_and(|m| m.shape.is_some()) {
+        return Err("Cannot sample a mesh as a media plane".into());
+    }
+    let mut layer = crate::document::empty_timeline(
+        "3D plane".into(), [project.width, project.height],
+        [project.frame_rate_num, project.frame_rate_den], 0, project.audio_sample_rate,
+    );
+    let mut source = clip.clone();
+    source.depth_test = false;
+    source.depth = Default::default();
+    source.z_keyframes.clear();
+    source.position_x = 0.;
+    source.position_y = 0.;
+    source.position_x_keyframes.clear();
+    source.position_y_keyframes.clear();
+    source.scale = 100.;
+    source.scale_keyframes.clear();
+    source.rotation = 0.;
+    source.rotation_keyframes.clear();
+    source.opacity = 100.;
+    source.opacity_keyframes.clear();
+    source.flip_horizontal = false;
+    source.fade = Default::default();
+    layer.tracks[0].clips.push(source);
+    let options = StillOptions {
+        full_size: size == [project.width, project.height], preserve_alpha: true, usage: RenderUsage::Export,
+    };
+    let (w, h, mut pixels) = render_preview_frame_mode_inner(&layer, frame, None, options, false)?;
+    for p in pixels.chunks_exact_mut(4) { p.swap(0, 2); }
+    image::RgbaImage::from_raw(w, h, pixels).ok_or_else(|| "Incomplete 3D plane".into())
+}
+
 pub(super) fn render_transition_preview_frame_mode(
     project: &Project,
     frame: u64,

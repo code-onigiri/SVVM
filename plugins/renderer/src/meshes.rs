@@ -29,11 +29,28 @@ pub(super) fn postprocess(clip: &Clip) -> bool {
         || !clip.blend.is_normal()
 }
 
+fn plane(clip: &Clip) -> bool {
+    clip.depth_test
+        && !postprocess(clip)
+        && clip.source.is_some()
+        && matches!(
+            clip.kind,
+            crate::document::ClipKind::Video | crate::document::ClipKind::Image
+        )
+        && clip.shape.is_none()
+        && clip.ymmp_opaque.as_ref().is_none_or(|m| m.shape.is_none())
+        && clip.transition.is_none()
+        && clip.layer_item.is_none()
+}
+
 // A caption, regular layer or topmost boundary splits the depth domain.
 pub(super) fn groups(active: &[&Clip]) -> Vec<Range<usize>> {
+    if !active.iter().any(|clip| matches(clip)) {
+        return vec![];
+    }
     let mut groups: Vec<Range<usize>> = Vec::new();
     for (i, clip) in active.iter().enumerate() {
-        if !matches(clip) {
+        if !matches(clip) && !plane(clip) {
             continue;
         }
         if let Some(last) = groups.last_mut()
@@ -47,6 +64,7 @@ pub(super) fn groups(active: &[&Clip]) -> Vec<Range<usize>> {
             groups.push(i..i + 1);
         }
     }
+    groups.retain(|range| active[range.clone()].iter().any(|clip| matches(clip)));
     groups
 }
 

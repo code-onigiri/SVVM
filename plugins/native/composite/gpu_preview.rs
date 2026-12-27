@@ -11,6 +11,11 @@ use std::{
 };
 #[path = "mesh3d.rs"]
 mod mesh3d;
+pub(crate) use mesh3d::sample_f32 as mesh_parameter;
+
+pub(crate) fn is_mesh(clip: &Clip) -> bool {
+    mesh3d::matches(clip)
+}
 #[path = "target.rs"]
 mod target;
 #[path = "software.rs"]
@@ -533,7 +538,7 @@ pub(super) fn render_bgra(
             }
             if clip.scene_ref.is_some()
                 || clip.shape.is_some()
-                || mesh3d::matches(clip)
+                || is_mesh(clip)
                 || clip.transition.is_some()
                 || !clip.effects.is_empty()
                 || clip.layer_item.is_some()

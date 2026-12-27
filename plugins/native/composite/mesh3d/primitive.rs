@@ -430,7 +430,7 @@ fn iy_ease(t: f64, kind: i64, direction: i64) -> Result<f64, String> {
     }
 }
 
-fn sample_f32(
+pub(crate) fn sample_f32(
     shape: &Value,
     key: &str,
     default: f32,

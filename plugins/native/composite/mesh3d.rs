@@ -2,30 +2,47 @@ use super::{Arc, Clip, ClipKind, Mutex, Path, Project, SystemTime, TransformProp
 use serde_json::Value;
 use std::{collections::VecDeque, io::Read};
 
+#[path = "mesh3d/assets.rs"]
+mod assets;
+use assets::{Asset, Part, decode, sidecar};
+#[path = "mesh3d/gltf.rs"]
+mod gltf;
 #[path = "mesh3d/gpu.rs"]
 mod gpu;
 #[path = "mesh3d/model.rs"]
 mod model;
+#[path = "mesh3d/pmx.rs"]
+mod pmx;
 #[path = "mesh3d/primitive.rs"]
 mod primitive;
+#[path = "mesh3d/speech.rs"]
+mod speech;
+pub(crate) use primitive::sample_f32;
 
 type Vertex = [f32; 10];
 type Mesh = Vec<Vertex>;
+#[derive(Clone)]
 struct Draw {
     mesh: Arc<Mesh>,
+    uv: Arc<Vec<[f32; 2]>>,
+    texture: Option<Arc<image::RgbaImage>>,
+    material: [f32; 4],
     params: [[f32; 4]; 5],
 }
 
 struct Entry {
     shape: Value,
     file: Option<(String, SystemTime, u64)>,
-    mesh: Arc<Mesh>,
+    asset: Asset,
+    bytes: usize,
 }
 
 #[derive(Default)]
 struct Renderer {
     gpu: Option<gpu::Gpu>,
     cache: VecDeque<Entry>,
+    audio: speech::Audio,
+    images: VecDeque<(String, SystemTime, Arc<image::RgbaImage>)>,
 }
 
 static STATE: Mutex<Option<Renderer>> = Mutex::new(None);
@@ -63,75 +80,167 @@ fn tint(value: &Value) -> [f32; 4] {
     [r, g, b, if hex.len() == 6 { 255 } else { a }].map(|c| c as f32 / 255.)
 }
 
-fn align(mesh: &mut Mesh, normalize: bool, ground: bool) -> Result<(), String> {
-    if mesh.is_empty() || mesh.len() > 1_000_000 || mesh.iter().flatten().any(|x| !x.is_finite()) {
-        return Err("Invalid or oversized 3D geometry".into());
-    }
-    if !normalize && !ground {
-        return Ok(());
-    }
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    for v in &*mesh {
-        for i in 0..3 {
-            min[i] = min[i].min(v[i]);
-            max[i] = max[i].max(v[i]);
+// Local rotations are uniforms. Dragging a handle must not reparse the file or
+// re-upload static geometry, even on the first insertion of a rotation field.
+fn same_asset(a: &Value, b: &Value) -> bool {
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    let geometry = |key: &str| !matches!(key, "LocalRotX" | "LocalRotY" | "LocalRotZ");
+    a.iter().all(|(k, v)| !geometry(k) || b.get(k) == Some(v))
+        && b.keys().all(|k| !geometry(k) || a.contains_key(k))
+}
+
+fn lights(project: &Project, frame: u64) -> [f32; 2] {
+    let mut values = [0.35, 0.];
+    for clip in project
+        .tracks
+        .iter()
+        .filter(|t| t.visible)
+        .flat_map(|t| &t.clips)
+    {
+        if clip.hidden
+            || frame < clip.start_frame
+            || frame - clip.start_frame >= clip.duration_frames
+        {
+            continue;
+        }
+        let Some(shape) = clip.ymmp_opaque.as_ref().and_then(|m| m.shape.as_ref()) else {
+            continue;
+        };
+        let p = &shape.shape_parameter;
+        let sample = |key, base| {
+            primitive::value(p, key, base, frame - clip.start_frame, clip.duration_frames)
+        };
+        match crate::ymmp::iyahon_type_name(&shape.shape_type2) {
+            Some("Lighting.D3DEnvironmentShapePlugin") => {
+                if p["OverrideIblAndAmbient"] == true {
+                    values[0] = sample("IblIntensity", 0.65).clamp(0., 5.);
+                }
+                if p["WorkbenchEnableShadow"] == true {
+                    values[1] = sample("WorkbenchShadowIntensity", 0.5).clamp(0., 1.);
+                }
+            }
+            Some("Lighting.D3DLightShapePlugin") if p["CastShadow"] == true => values[1] = 1.,
+            _ => {}
         }
     }
-    let mut origin = [0.; 3];
-    let mut factor = 1.;
-    if normalize {
-        let mut span = 0f32;
-        for i in 0..3 {
-            span = span.max(max[i] - min[i]);
-            origin[i] = min[i] + (max[i] - min[i]) * 0.5;
-        }
-        if !span.is_finite() || span < 1e-12 {
-            return Err("Degenerate 3D model".into());
-        }
-        factor = 300. / span;
-    }
-    if ground {
-        origin[1] = min[1]
-    }
-    for v in mesh {
-        for i in 0..3 {
-            v[i] = (v[i] - origin[i]) * factor;
-        }
-    }
-    Ok(())
+    values
 }
 
 impl Renderer {
+    fn plane(
+        &mut self,
+        project: &Project,
+        clip: &Clip,
+        frame: u64,
+        size: [u32; 2],
+        fade: f32,
+    ) -> Result<Draw, String> {
+        use std::sync::LazyLock;
+        static QUAD: LazyLock<Arc<Mesh>> = LazyLock::new(|| {
+            Arc::new(
+                [
+                    [-0.5, 0.5],
+                    [-0.5, -0.5],
+                    [0.5, 0.5],
+                    [0.5, 0.5],
+                    [-0.5, -0.5],
+                    [0.5, -0.5],
+                ]
+                .map(|[x, y]| [x, y, 0., 0., 0., 1., 1., 1., 1., 1.])
+                .to_vec(),
+            )
+        });
+        static UV: LazyLock<Arc<Vec<[f32; 2]>>> =
+            LazyLock::new(|| Arc::new(QUAD.iter().map(|v| [v[0] + 0.5, 0.5 - v[1]]).collect()));
+        let path = clip.source.as_deref().ok_or("Missing plane source")?;
+        let mut texture = None;
+        if matches!(clip.kind, ClipKind::Image) && Path::new(path).is_file() {
+            let stamp = std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .map_err(|e| e.to_string())?;
+            if let Some((_, _, img)) = self
+                .images
+                .iter()
+                .find(|(p, t, _)| p == path && *t == stamp)
+            {
+                texture = Some(img.clone());
+            } else if let Some(px) = super::decode(Path::new(path), 4096) {
+                let img = Arc::new(
+                    image::RgbaImage::from_raw(px.width, px.height, px.data)
+                        .ok_or("Incomplete plane texture")?,
+                );
+                texture = Some(img.clone());
+                self.images.push_front((path.to_owned(), stamp, img));
+                let mut bytes = 0;
+                self.images.truncate(24);
+                self.images.retain(|(_, _, i)| {
+                    bytes += i.len();
+                    bytes <= 64 << 20
+                });
+            }
+        }
+        let (texture, w, h) = if let Some(img) = texture {
+            let (w, h) = (img.width() as f32, img.height() as f32);
+            let fit = if clip.native_image_size {
+                1.
+            } else {
+                (project.width as f32 / w).min(project.height as f32 / h)
+            };
+            (img, w * fit, h * fit)
+        } else {
+            (
+                Arc::new(svvm_renderer::export::plane_rgba(
+                    project, clip, frame, size,
+                )?),
+                project.width as f32,
+                project.height as f32,
+            )
+        };
+        let at = |p| clip.value_at(p, frame);
+        let scale = at(T::Scale) / 100.;
+        Ok(Draw {
+            mesh: QUAD.clone(),
+            uv: UV.clone(),
+            texture: Some(texture),
+            material: [0.; 4],
+            params: [
+                [at(T::PositionX), -at(T::PositionY), at(T::PositionZ), 1000.],
+                [
+                    w * scale * if clip.flip_horizontal { -1. } else { 1. },
+                    h * scale,
+                    1.,
+                    fade * at(T::Opacity) / 100.,
+                ],
+                [0., 0., -at(T::Rotation).to_radians(), 1.],
+                [1.; 4],
+                [project.width as f32, project.height as f32, 0., 0.],
+            ],
+        })
+    }
     fn draw(
         &mut self,
+        project: &Project,
         clip: &Clip,
         frame: u64,
         viewport: [f32; 4],
         fade: f32,
-    ) -> Result<Draw, String> {
+        light: [f32; 2],
+    ) -> Result<Vec<Draw>, String> {
         let (shape, solid) = parameters(clip).ok_or("Unknown 3D item")?;
         let local = frame - clip.start_frame;
         let sample = |name, base| primitive::value(shape, name, base, local, clip.duration_frames);
         let embedded = shape["EmbeddedMeshData"]
             .as_str()
-            .filter(|s| !s.trim().is_empty());
-        let file = if !solid && embedded.is_none() {
-            // Use only the media path verified at import, never follow opaque JSON references.
+            .is_some_and(|s| !s.trim().is_empty());
+        let model = embedded || !solid;
+        let file = if !solid && !embedded {
             let path = clip
                 .source
                 .as_deref()
-                .ok_or("OBJを再リンクするか、3D Studioでモデルを変換してください")?;
-            if !Path::new(path)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("obj"))
-            {
-                return Err("Expected an OBJ model".into());
-            }
+                .ok_or("モデルを再リンクするか3D Studioで変換してください")?;
             let m = std::fs::metadata(path).map_err(|e| e.to_string())?;
-            if !m.is_file() || m.len() > 32 * 1024 * 1024 {
-                return Err("OBJ requires a regular file up to 32 MiB".into());
-            }
             Some((
                 path.to_owned(),
                 m.modified().map_err(|e| e.to_string())?,
@@ -140,57 +249,55 @@ impl Renderer {
         } else {
             None
         };
-        let model = embedded.is_some() || file.is_some();
-        let normalize = model && shape["NormalizeSize"].as_bool().unwrap_or(true);
-        let animated = !model && primitive::animated(shape);
-        let hit = self
+        let transient;
+        let asset = if let Some(i) = self
             .cache
             .iter()
-            .position(|e| e.file == file && e.shape == *shape);
-        let mesh = if let Some(i) = hit {
-            let entry = self.cache.remove(i).unwrap();
-            let mesh = entry.mesh.clone();
-            self.cache.push_front(entry);
-            mesh
+            .position(|e| e.file == file && same_asset(&e.shape, shape))
+        {
+            if i > 0 {
+                let entry = self.cache.remove(i).unwrap();
+                self.cache.push_front(entry);
+            }
+            &self.cache[0].asset
         } else {
-            let mut mesh = if let Some(data) = embedded {
-                model::embedded(data)?
-            } else if let Some((path, _, len)) = &file {
-                let mut buf = Vec::with_capacity(*len as usize);
-                std::fs::File::open(path)
-                    .and_then(|f| f.take(len + 1).read_to_end(&mut buf))
-                    .map_err(|e| e.to_string())?;
-                if buf.len() as u64 != *len {
-                    return Err("OBJ changed while reading".into());
-                }
-                model::obj(&buf)?
-            } else {
-                primitive::build(shape, local, clip.duration_frames)?
-            };
-            align(
-                &mut mesh,
-                normalize,
-                shape["GroundToOrigin"].as_bool().unwrap_or(false),
+            let asset = Asset::load(
+                shape,
+                clip.source.as_deref(),
+                solid,
+                local,
+                clip.duration_frames,
             )?;
-            let mesh = Arc::new(mesh);
-            if !animated {
+            let bytes = asset.bytes() + shape["EmbeddedMeshData"].as_str().map_or(0, str::len);
+            if bytes > 192 << 20 || (!model && primitive::animated(shape)) {
+                transient = asset;
+                &transient
+            } else {
                 self.cache.push_front(Entry {
                     shape: shape.clone(),
                     file,
-                    mesh: mesh.clone(),
+                    asset,
+                    bytes,
                 });
-                let mut bytes = 0;
                 self.cache.truncate(32);
-                self.cache.retain(|e| {
-                    bytes += e.mesh.capacity() * size_of::<Vertex>()
-                        + e.shape["EmbeddedMeshData"].as_str().map_or(0, str::len);
-                    bytes <= 96 * 1024 * 1024
+                let mut total = 0;
+                self.cache.retain(|entry| {
+                    total += entry.bytes;
+                    total <= 192 << 20
                 });
+                &self.cache[0].asset
             }
-            mesh
         };
+        let tick = local as f32 * 30. * project.frame_rate_den as f32
+            / project.frame_rate_num as f32
+            * sample("VmdSpeed", 1.)
+            + sample("VmdOffsetFrame", 0.);
+        let vowels = self
+            .audio
+            .vowels(project, frame, shape, sample("LipSyncGain", 1.));
+        let mut draws = asset.pose(tick, shape["VmdLoop"] == true, vowels)?;
         let at = |p| clip.value_at(p, frame);
-        let units = if model && !normalize {
+        let units = if model && shape["NormalizeSize"] == false {
             sample("UnitScale", 100.)
         } else {
             1.
@@ -216,7 +323,16 @@ impl Renderer {
         if params.iter().flatten().any(|v| !v.is_finite()) {
             return Err("Invalid 3D transform".into());
         }
-        Ok(Draw { mesh, params })
+        for d in &mut draws {
+            d.params = params;
+            if solid || shape["OverrideMaterial"] == true {
+                d.material[0] = sample("Metallic", 0.).clamp(0., 1.);
+                d.material[1] = sample("Roughness", 0.5).clamp(0.04, 1.);
+            }
+            d.material[2] = sample("AmbientIntensity", light[0]).clamp(0., 5.);
+            d.material[3] = sample("ShadowStrength", light[1]).clamp(0., 1.);
+        }
+        Ok(draws)
     }
 }
 
@@ -234,15 +350,30 @@ fn render(
     let viewport = [project.width as f32, project.height as f32, 0., 0.];
     let mut draws = Vec::new();
     let mut vertices = 0;
+    let mut textures = std::collections::HashSet::new();
+    let mut texture_bytes = 0;
+    let lighting = lights(project, frame);
     for clip in clips {
-        let draw = renderer
-            .draw(clip, frame, viewport, fade(clip, frame, project))
-            .map_err(|e| format!("3D clip {}: {e}", clip.id))?;
-        vertices += draw.mesh.len();
-        if vertices > 4_000_000 || draws.len() >= 4096 {
+        let opacity = fade(clip, frame, project);
+        let start = draws.len();
+        if matches(clip) {
+            draws.extend(
+                renderer
+                    .draw(project, clip, frame, viewport, opacity, lighting)
+                    .map_err(|e| format!("3D clip {}: {e}", clip.id))?,
+            );
+        } else {
+            draws.push(renderer.plane(project, clip, frame, [w, h], opacity)?);
+        }
+        vertices += draws[start..].iter().map(|d| d.mesh.len()).sum::<usize>();
+        for tex in draws[start..].iter().filter_map(|d| d.texture.as_ref()) {
+            if textures.insert(Arc::as_ptr(tex)) {
+                texture_bytes += tex.len();
+            }
+        }
+        if vertices > 4_000_000 || draws.len() > 4096 || texture_bytes > 256 << 20 {
             return Err("3D scene exceeds the draw budget".into());
         }
-        draws.push(draw);
     }
     draws.sort_by(|a, b| a.params[0][2].total_cmp(&b.params[0][2]));
     if renderer.gpu.is_none() {

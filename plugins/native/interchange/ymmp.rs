@@ -526,7 +526,7 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
             && iyahon_type_name(&shape.shape_type2) == Some("Model3D.D3DModelShapePlugin")
             && shape.shape_parameter["EmbeddedMeshData"].as_str().is_none_or(|s| s.trim().is_empty())
             && let Some(file) = shape.shape_parameter["FilePath"].as_str()
-            && Path::new(file).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("obj"))
+            && is_mesh_path(Path::new(file))
         {
             // Keep unresolved references opaque for lossless round trips. Never
             // let the live renderer open the raw reference from the YMMP.
@@ -1613,6 +1613,10 @@ pub(super) fn iyahon_type_name(raw: &str) -> Option<&str> {
         }
     }
     full.strip_prefix("Iyahon_D3D11Renderer_Core.")
+}
+
+pub(crate) fn is_mesh_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ["obj", "gltf", "glb", "pmx"].iter().any(|name| ext.eq_ignore_ascii_case(name)))
 }
 
 pub(crate) fn is_iyahon_shape_plugin(value: &Value) -> bool {
