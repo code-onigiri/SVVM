@@ -413,6 +413,12 @@ pub(crate) fn write_bundle(mut project: Project, output: &Path) -> Result<(), St
                 Ok(*dimensions)
             };
             for clip in scene.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+                if let Some(metadata) = &mut clip.ymmp_opaque {
+                    for sources in metadata.shape.iter_mut().map(|s|&mut s.sources)
+                        .chain(metadata.effects.iter_mut().map(|e|&mut e.sources)) {
+                        for source in sources.values_mut() { bundle(source, false)?; }
+                    }
+                }
                 for effect in clip.all_effects_mut() {
                     if let crate::document::ClipEffect::Standard(data) = effect.base_mut()
                         && data.entry.spec.file && !data.text.is_empty() {
@@ -772,6 +778,21 @@ fn item_with_voice_profile(
     let label = format!("clip {}", clip.id);
     let opaque_shape = clip.ymmp_opaque.as_deref().and_then(|metadata| metadata.shape.as_deref());
     let opaque_effects = clip.ymmp_opaque.as_deref().map_or(&[][..], |metadata| metadata.effects.as_slice());
+    let remap=|value:&mut Value,sources:&std::collections::BTreeMap<String,String>|{
+        if sources.is_empty(){return Ok(())}
+        crate::ymmp::map_textures(value,&mut |raw|{
+            let Some(source)=sources.get(raw) else {return Ok(None)};
+            let base=output.parent().unwrap_or(Path::new("."));
+            if base.join(raw.replace('\\', "/")).canonicalize().ok().as_deref()==Some(Path::new(source)){return Ok(None)}
+            portable_path(source,output,&label).map(Some)
+        },0).map(drop)
+    };
+    let mut rewritten;
+    let opaque_effects = if opaque_effects.iter().any(|e| !e.sources.is_empty()) {
+        rewritten = opaque_effects.to_vec();
+        for effect in &mut rewritten { remap(&mut effect.value,&effect.sources)?; }
+        rewritten.as_slice()
+    } else { opaque_effects };
     if let Some(opaque) = opaque_shape {
         if !matches!(clip.kind, ClipKind::Image) || clip.scene_ref.is_some() || clip.shape.is_some()
             || clip.transition.is_some() || clip.layer_item.is_some()
@@ -1435,6 +1456,7 @@ fn item_with_voice_profile(
                 value["ShapeType"] = shape_type.clone();
             }
             value["ShapeParameter"] = opaque.shape_parameter.clone();
+            remap(&mut value["ShapeParameter"],&opaque.sources)?;
             if let Some(source) = &clip.source {
                 let key = crate::ymmp::shape_source_key(opaque).ok_or("Unsupported 3D source")?;
                 let original = opaque.shape_parameter[key].as_str().unwrap_or_default().replace('\\', "/");

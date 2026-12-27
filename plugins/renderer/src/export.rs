@@ -1166,6 +1166,14 @@ pub fn plane_rgba(project: &Project, clip: &Clip, frame: u64, size: [u32;2]) -> 
         [project.frame_rate_num, project.frame_rate_den], 0, project.audio_sample_rate,
     );
     let mut source = clip.clone();
+    // Sample the source only. The outer composition owns the 3D stack and
+    // any remaining layer effects; keeping the stack here would recurse.
+    source.ymmp_opaque = None;
+    source.effects.clear();
+    source.plugin_effect = None;
+    source.clipping = false;
+    source.matte = None;
+    source.blend = Default::default();
     source.depth_test = false;
     source.depth = Default::default();
     source.z_keyframes.clear();

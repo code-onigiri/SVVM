@@ -1179,6 +1179,8 @@ pub struct YmmpOpaque {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct YmmpOpaqueShape {
     pub shape_type2: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sources: std::collections::BTreeMap<String, String>,
     pub shape_parameter: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape_type: Option<serde_json::Value>,
@@ -1189,6 +1191,8 @@ pub struct YmmpOpaqueEffect {
     pub field: String,
     #[serde(default)]
     pub normal_before: usize,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sources: std::collections::BTreeMap<String, String>,
     pub value: serde_json::Value,
 }
 

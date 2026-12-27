@@ -69,6 +69,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Arc<image::RgbaImage>, String> {
 }
 
 pub(super) struct Part {
+    pub name: String,
     pub mesh: Mesh,
     pub uv: Vec<[f32; 2]>,
     pub texture: Option<Arc<image::RgbaImage>>,
@@ -77,6 +78,7 @@ pub(super) struct Part {
 impl Default for Part {
     fn default() -> Self {
         Self {
+            name: String::new(),
             mesh: vec![],
             uv: vec![],
             texture: None,
@@ -131,7 +133,8 @@ impl Fit {
     fn apply(self, parts: Vec<Part>) -> Result<Vec<Draw>, String> {
         parts
             .into_iter()
-            .map(|mut part| {
+            .enumerate()
+            .map(|(index, mut part)| {
                 for v in &mut part.mesh {
                     for i in 0..3 {
                         v[i] = (v[i] - self.origin[i]) * self.factor;
@@ -141,6 +144,15 @@ impl Fit {
                     }
                 }
                 Ok(Draw {
+                    extra: Extra {
+                        unit: self.factor,
+                        ..Default::default()
+                    },
+                    name: if part.name.trim().is_empty() {
+                        format!("Part_{index}").into()
+                    } else {
+                        part.name.into()
+                    },
                     mesh: Arc::new(part.mesh),
                     uv: Arc::new(part.uv),
                     texture: part.texture,
@@ -178,7 +190,7 @@ impl Asset {
             .as_str()
             .filter(|s| !s.trim().is_empty());
         let parts = if let Some(data) = embedded {
-            single(model::embedded(data)?)
+            model::embedded_parts(data)?
         } else if solid {
             single(primitive::build(shape, local, duration)?)
         } else {
@@ -196,7 +208,7 @@ impl Asset {
                 .to_ascii_lowercase()
                 .as_str()
             {
-                "obj" => single(model::obj(&bytes)?),
+                "obj" => model::obj_parts(&bytes, path)?,
                 "pmx" => {
                     let motion = shape["VmdFilePath"]
                         .as_str()
@@ -220,6 +232,7 @@ impl Asset {
                     if shape["VmdApplyMorphs"] == false {
                         r.disable_morph_tracks()
                     }
+                    r.settings(shape)?;
                     let parts = r.pose(-1., [0.; 5])?;
                     if motion.is_some() || speech::mode(shape) != 0 || r.dynamic() {
                         rig = Some(r)
@@ -259,7 +272,16 @@ impl Asset {
             fit,
         })
     }
-    pub fn pose(&self, frame: f32, looped: bool, vowels: [f32; 5]) -> Result<Vec<Draw>, String> {
+    pub fn pose(
+        &self,
+        frame: f32,
+        looped: bool,
+        vowels: [f32; 5],
+        shape: &Value,
+        local: u64,
+        duration: u64,
+        fps: f32,
+    ) -> Result<Vec<Draw>, String> {
         if let Some(clip) = &self.animation {
             return self.fit.apply(clip.pose(frame, looped)?);
         }
@@ -272,7 +294,8 @@ impl Asset {
         } else {
             frame.max(0.)
         };
-        self.fit.apply(rig.pose(tick, vowels)?)
+        self.fit
+            .apply(rig.sample(tick, vowels, shape, local, duration, fps)?)
     }
     pub fn bytes(&self) -> usize {
         self.rig.as_ref().map_or(0, pmx::Rig::bytes)

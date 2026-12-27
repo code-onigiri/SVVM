@@ -1,5 +1,9 @@
-use super::Mesh;
+use super::{Mesh, Part};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
 
 const MAX_OUTPUT_VERTICES: usize = 1_000_000;
 const MAX_SOURCE_VERTICES: usize = 2_000_000;
@@ -8,6 +12,9 @@ const MAX_CORNERS: usize = 8_000_000;
 const MAX_MATERIALS: usize = 4096;
 const MAX_PARTS: usize = 4096;
 const MAX_EMBEDDED_SOURCE: usize = 32 * 1024 * 1024;
+const MAX_EMBEDDED_DECODED: usize = 64 * 1024 * 1024;
+const MAX_TEXTURE_BYTES: usize = 128 << 20;
+const DEFAULT_MATERIAL: [f32; 4] = [0.0, 0.65, 0.35, 0.0];
 
 fn parse_f32(token: &str) -> Result<f32, String> {
     let value = token
@@ -39,49 +46,218 @@ fn face_normal(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]) -> [f32; 3] {
     unit_f32([ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx]).unwrap_or([0.0, 1.0, 0.0])
 }
 
-fn emit_triangle(
-    out: &mut Mesh,
-    points: [[f32; 3]; 3],
-    normals: [Option<[f32; 3]>; 3],
-    colors: [[f32; 4]; 3],
-) -> Result<(), String> {
-    if out.len() + 3 > MAX_OUTPUT_VERTICES {
+#[derive(Clone, Copy)]
+struct Corner {
+    point: [f32; 3],
+    normal: Option<[f32; 3]>,
+    uv: Option<[f32; 2]>,
+    color: [f32; 4],
+}
+
+struct PartBuf {
+    name: String,
+    mat: String,
+    mesh: Mesh,
+    uv: Vec<[f32; 2]>,
+    has_uv: bool,
+    texture: Option<Arc<image::RgbaImage>>,
+    material: [f32; 4],
+    color: [f32; 4],
+}
+
+impl PartBuf {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            mat: String::new(),
+            mesh: Vec::new(),
+            uv: Vec::new(),
+            has_uv: false,
+            texture: None,
+            material: DEFAULT_MATERIAL,
+            color: [1.0; 4],
+        }
+    }
+}
+
+fn emit_face(part: &mut PartBuf, corners: &[Corner], vertices: &mut usize) -> Result<(), String> {
+    if corners.len() < 3 {
+        return Ok(());
+    }
+    let add = (corners.len() - 2)
+        .checked_mul(3)
+        .ok_or("mesh face is too large")?;
+    if add > MAX_OUTPUT_VERTICES.saturating_sub(*vertices) {
         return Err(format!(
             "mesh output exceeds {MAX_OUTPUT_VERTICES} vertices"
         ));
     }
-    let face = if normals[0].is_none() || normals[1].is_none() || normals[2].is_none() {
-        Some(face_normal(points[0], points[1], points[2]))
-    } else {
-        None
-    };
-    for ((point, normal), color) in points.into_iter().zip(normals).zip(colors) {
-        let normal = normal.or(face).unwrap_or([0.0, 1.0, 0.0]);
-        out.push([
-            point[0], point[1], point[2], normal[0], normal[1], normal[2], color[0], color[1],
-            color[2], color[3],
-        ]);
+    *vertices += add;
+    let first = corners[0];
+    for i in 1..corners.len() - 1 {
+        let tri = [first, corners[i], corners[i + 1]];
+        let face = tri
+            .iter()
+            .any(|c| c.normal.is_none())
+            .then(|| face_normal(tri[0].point, tri[1].point, tri[2].point));
+        for c in tri {
+            let normal = c.normal.or(face).unwrap_or([0.0, 1.0, 0.0]);
+            part.mesh.push([
+                c.point[0], c.point[1], c.point[2], normal[0], normal[1], normal[2], c.color[0],
+                c.color[1], c.color[2], c.color[3],
+            ]);
+            part.uv.push(c.uv.unwrap_or([0.0, 0.0]));
+            part.has_uv |= c.uv.is_some();
+        }
     }
     Ok(())
 }
 
-struct ObjLoader {
+fn finish_part(mut part: PartBuf) -> Part {
+    for v in &mut part.mesh {
+        for i in 0..4 {
+            v[6 + i] = (v[6 + i] * part.color[i]).clamp(0.0, 1.0);
+        }
+    }
+    let uv = if part.has_uv { part.uv } else { Vec::new() };
+    Part {
+        name: part.name,
+        mesh: part.mesh,
+        uv,
+        texture: part.texture,
+        material: part.material,
+    }
+}
+
+// ── OBJ + MTL ───────────────────────────────────────────────────────────────
+
+struct Mtl {
+    color: [f32; 4],
+    metallic: f32,
+    roughness: Option<f32>,
+    has_pr: bool,
+    has_ks: bool,
+    ks: [f32; 3],
+    texture: Option<String>,
+}
+
+impl Mtl {
+    fn new() -> Self {
+        Self {
+            color: [1.0; 4],
+            metallic: 0.0,
+            roughness: None,
+            has_pr: false,
+            has_ks: false,
+            ks: [0.0; 3],
+            texture: None,
+        }
+    }
+
+    fn roughness(&self) -> f32 {
+        let mut roughness = self.roughness.unwrap_or(DEFAULT_MATERIAL[1]);
+        if !self.has_pr && self.has_ks && self.ks.into_iter().fold(0.0, f32::max) < 0.02 {
+            roughness = if self.roughness.is_some() {
+                roughness.max(0.90)
+            } else {
+                0.90
+            };
+        }
+        roughness
+    }
+}
+
+fn join_relative(dir: &str, file: &str) -> String {
+    let file = file.replace('\\', "/");
+    if file.starts_with('/') || file.contains(':') {
+        return file;
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in dir.split('/').chain(file.split('/')) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if segments.last().is_some_and(|s| *s != "..") {
+                    segments.pop();
+                } else {
+                    segments.push("..");
+                }
+            }
+            value => segments.push(value),
+        }
+    }
+    segments.join("/")
+}
+
+fn strip_mtl_options(rest: &str) -> String {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() && tokens[i].starts_with('-') {
+        let opt = tokens[i].to_ascii_lowercase();
+        i += 1;
+        let mut skip = match opt.as_str() {
+            "-s" | "-o" | "-t" => 3,
+            "-mm" => 2,
+            "-bm" | "-clamp" | "-blendu" | "-blendv" | "-boost" | "-imfchan" | "-texres" => 1,
+            _ => 0,
+        };
+        while skip > 0 && i < tokens.len() && tokens[i].parse::<f32>().is_ok() {
+            i += 1;
+            skip -= 1;
+        }
+        if skip > 0
+            && i < tokens.len()
+            && (tokens[i].eq_ignore_ascii_case("on") || tokens[i].eq_ignore_ascii_case("off"))
+        {
+            i += 1;
+        }
+    }
+    if i >= tokens.len() {
+        String::new()
+    } else {
+        tokens[i..].join(" ")
+    }
+}
+
+struct ObjLoader<'a> {
+    path: &'a Path,
     positions: Vec<[f32; 3]>,
     colors: Vec<[f32; 4]>,
     normals: Vec<Option<[f32; 3]>>,
-    texcoords: usize,
-    mesh: Mesh,
+    texcoords: Vec<[f32; 2]>,
+    materials: HashMap<String, Mtl>,
+    loaded_mtls: HashSet<String>,
+    saw_library: bool,
+    tried_sibling: bool,
+    parts: Vec<PartBuf>,
+    buckets: HashMap<(String, String), usize>,
+    group: String,
+    mat: String,
+    vertices: usize,
+    faces: usize,
+    corners: usize,
     saw_geometry: bool,
 }
 
-impl ObjLoader {
-    fn new() -> Self {
+impl<'a> ObjLoader<'a> {
+    fn new(path: &'a Path) -> Self {
         Self {
+            path,
             positions: Vec::new(),
             colors: Vec::new(),
             normals: Vec::new(),
-            texcoords: 0,
-            mesh: Vec::new(),
+            texcoords: Vec::new(),
+            materials: HashMap::new(),
+            loaded_mtls: HashSet::new(),
+            saw_library: false,
+            tried_sibling: false,
+            parts: Vec::new(),
+            buckets: HashMap::new(),
+            group: String::new(),
+            mat: String::new(),
+            vertices: 0,
+            faces: 0,
+            corners: 0,
             saw_geometry: false,
         }
     }
@@ -91,31 +267,49 @@ impl ObjLoader {
         if line.is_empty() {
             return Ok(());
         }
-        let mut tokens = line.split_whitespace();
-        let Some(keyword) = tokens.next() else {
-            return Ok(());
-        };
+        let mut split = line.splitn(2, char::is_whitespace);
+        let keyword = split.next().unwrap_or("");
+        let rest = split.next().unwrap_or("").trim();
         match keyword {
-            "v" => self.vertex(tokens, line_no),
-            "vn" => self.normal(tokens, line_no),
-            "vt" => self.texcoord(tokens, line_no),
-            "f" => self.face(tokens, line_no),
-            "o" | "g" | "s" | "mtllib" | "usemtl" | "maplib" | "usemap" | "l" | "p" | "vp"
-            | "cstype" | "deg" | "bmat" | "step" | "curv" | "curv2" | "surf" | "parm" | "trim"
-            | "hole" | "scrv" | "sp" | "end" | "con" | "mg" | "bevel" | "c_interp" | "d_interp"
-            | "lod" | "shadow_obj" | "trace_obj" | "ctech" | "stech" => Ok(()),
+            "v" => self.vertex(rest, line_no),
+            "vn" => self.normal(rest, line_no),
+            "vt" => self.texcoord(rest, line_no),
+            "f" => self.face(rest, line_no),
+            "o" | "g" => {
+                self.group = rest.to_string();
+                Ok(())
+            }
+            "usemtl" => {
+                if !self.saw_library && !self.tried_sibling {
+                    self.tried_sibling = true;
+                    self.try_sibling()?;
+                }
+                self.mat = rest.to_string();
+                Ok(())
+            }
+            "mtllib" => {
+                if rest.is_empty() {
+                    Ok(())
+                } else {
+                    self.saw_library = true;
+                    self.load_mtl_library(rest)
+                }
+            }
+            "s" | "maplib" | "usemap" | "l" | "p" | "vp" | "cstype" | "deg" | "bmat" | "step"
+            | "curv" | "curv2" | "surf" | "parm" | "trim" | "hole" | "scrv" | "sp" | "end"
+            | "con" | "mg" | "bevel" | "c_interp" | "d_interp" | "lod" | "shadow_obj"
+            | "trace_obj" | "ctech" | "stech" => Ok(()),
             _ => Err(format!("OBJ line {line_no}: unknown statement {keyword:?}")),
         }
     }
 
-    fn vertex(
-        &mut self,
-        tokens: std::str::SplitWhitespace<'_>,
-        line_no: usize,
-    ) -> Result<(), String> {
+    fn vertex(&mut self, rest: &str, line_no: usize) -> Result<(), String> {
+        if self.positions.len() >= MAX_SOURCE_VERTICES {
+            return Err("OBJ exceeds source vertex limit".into());
+        }
         let mut values = [0.0f32; 9];
         let mut count = 0usize;
-        for token in tokens {
+        for token in rest.split_whitespace() {
             if count == values.len() {
                 return Err(format!("OBJ line {line_no}: vertex has too many values"));
             }
@@ -160,14 +354,13 @@ impl ObjLoader {
         Ok(())
     }
 
-    fn normal(
-        &mut self,
-        tokens: std::str::SplitWhitespace<'_>,
-        line_no: usize,
-    ) -> Result<(), String> {
+    fn normal(&mut self, rest: &str, line_no: usize) -> Result<(), String> {
+        if self.normals.len() >= MAX_SOURCE_VERTICES {
+            return Err("OBJ exceeds source normal limit".into());
+        }
         let mut values = [0.0f32; 3];
         let mut count = 0usize;
-        for token in tokens {
+        for token in rest.split_whitespace() {
             if count == 3 {
                 return Err(format!("OBJ line {line_no}: normal needs 3 values"));
             }
@@ -182,34 +375,40 @@ impl ObjLoader {
         Ok(())
     }
 
-    fn texcoord(
-        &mut self,
-        tokens: std::str::SplitWhitespace<'_>,
-        line_no: usize,
-    ) -> Result<(), String> {
+    fn texcoord(&mut self, rest: &str, line_no: usize) -> Result<(), String> {
+        if self.texcoords.len() >= MAX_SOURCE_VERTICES {
+            return Err("OBJ exceeds source texcoord limit".into());
+        }
+        let mut values = [0.0f32; 3];
         let mut count = 0usize;
-        for token in tokens {
+        for token in rest.split_whitespace() {
             if count == 3 {
                 return Err(format!("OBJ line {line_no}: texcoord has too many values"));
             }
-            parse_f32(token).map_err(|err| format!("OBJ line {line_no}: texcoord {err}"))?;
+            values[count] =
+                parse_f32(token).map_err(|err| format!("OBJ line {line_no}: texcoord {err}"))?;
             count += 1;
         }
         if count == 0 {
             return Err(format!("OBJ line {line_no}: texcoord needs a value"));
         }
-        self.texcoords += 1;
+        let uv = if count >= 2 {
+            [values[0], 1.0 - values[1]]
+        } else {
+            [0.0, 0.0]
+        };
+        self.texcoords.push(uv);
         Ok(())
     }
 
-    fn face(
-        &mut self,
-        tokens: std::str::SplitWhitespace<'_>,
-        line_no: usize,
-    ) -> Result<(), String> {
+    fn face(&mut self, rest: &str, line_no: usize) -> Result<(), String> {
         self.saw_geometry = true;
+        if self.faces >= MAX_FACES {
+            return Err(format!("OBJ exceeds {MAX_FACES} faces"));
+        }
+        self.faces += 1;
         let mut corners = Vec::new();
-        for token in tokens {
+        for token in rest.split_whitespace() {
             if corners.len() >= MAX_OUTPUT_VERTICES / 3 + 2 {
                 return Err(format!("OBJ line {line_no}: face is too large"));
             }
@@ -220,37 +419,56 @@ impl ObjLoader {
                 "OBJ line {line_no}: face needs at least 3 vertices"
             ));
         }
-        let triangles = corners.len() - 2;
-        let add = triangles
-            .checked_mul(3)
-            .ok_or_else(|| format!("OBJ line {line_no}: face is too large"))?;
-        if add > MAX_OUTPUT_VERTICES.saturating_sub(self.mesh.len()) {
-            return Err(format!("OBJ output exceeds {MAX_OUTPUT_VERTICES} vertices"));
+        self.corners = self.corners.saturating_add(corners.len());
+        if self.corners > MAX_CORNERS {
+            return Err(format!("OBJ exceeds {MAX_CORNERS} face corners"));
         }
-        let first = corners[0];
-        let p0 = self.positions[first.0];
-        let c0 = self.colors[first.0];
-        let n0 = first
-            .1
-            .and_then(|index| self.normals.get(index).copied().flatten());
-        for i in 1..corners.len() - 1 {
-            let second = corners[i];
-            let third = corners[i + 1];
-            let p1 = self.positions[second.0];
-            let p2 = self.positions[third.0];
-            let n1 = second
-                .1
-                .and_then(|index| self.normals.get(index).copied().flatten());
-            let n2 = third
-                .1
-                .and_then(|index| self.normals.get(index).copied().flatten());
-            let colors = [c0, self.colors[second.0], self.colors[third.0]];
-            emit_triangle(&mut self.mesh, [p0, p1, p2], [n0, n1, n2], colors)?;
+        let key = (self.group.clone(), self.mat.clone());
+        let existing = self.buckets.get(&key).copied();
+        let part_index = match existing {
+            Some(index) => index,
+            None => {
+                if self.parts.len() >= MAX_PARTS {
+                    return Err(format!("OBJ exceeds {MAX_PARTS} parts"));
+                }
+                let name = if !self.group.trim().is_empty() {
+                    self.group.trim().to_string()
+                } else if !self.mat.trim().is_empty() {
+                    self.mat.trim().to_string()
+                } else {
+                    format!("Part_{}", self.parts.len())
+                };
+                let mut part = PartBuf::new(name);
+                part.mat = self.mat.clone();
+                self.parts.push(part);
+                let index = self.parts.len() - 1;
+                self.buckets.insert(key, index);
+                index
+            }
+        };
+        let mut corners_out = Vec::with_capacity(corners.len());
+        for (vertex, texcoord, normal) in corners {
+            let uv = texcoord.map(|index| self.texcoords[index]);
+            let normal = normal.and_then(|index| self.normals.get(index).copied().flatten());
+            corners_out.push(Corner {
+                point: self.positions[vertex],
+                normal,
+                uv,
+                color: self.colors[vertex],
+            });
         }
-        Ok(())
+        emit_face(
+            &mut self.parts[part_index],
+            &corners_out,
+            &mut self.vertices,
+        )
     }
 
-    fn corner(&self, token: &str, line_no: usize) -> Result<(usize, Option<usize>), String> {
+    fn corner(
+        &self,
+        token: &str,
+        line_no: usize,
+    ) -> Result<(usize, Option<usize>, Option<usize>), String> {
         let mut parts = token.split('/');
         let vertex = parts.next().unwrap_or("");
         let texcoord = parts.next();
@@ -259,15 +477,21 @@ impl ObjLoader {
             return Err(format!("OBJ line {line_no}: invalid face corner {token:?}"));
         }
         let vertex = resolve_index(vertex, self.positions.len(), "vertex", line_no)?;
-        if let Some(value) = texcoord {
-            if value.is_empty() {
+        let texcoord = match texcoord {
+            None => None,
+            Some("") => {
                 if normal.is_none() || normal == Some("") {
                     return Err(format!("OBJ line {line_no}: invalid face corner {token:?}"));
                 }
-            } else {
-                resolve_index(value, self.texcoords, "texcoord", line_no)?;
+                None
             }
-        }
+            Some(value) => Some(resolve_index(
+                value,
+                self.texcoords.len(),
+                "texcoord",
+                line_no,
+            )?),
+        };
         let normal = match normal {
             None => None,
             Some("") => {
@@ -275,8 +499,146 @@ impl ObjLoader {
             }
             Some(value) => Some(resolve_index(value, self.normals.len(), "normal", line_no)?),
         };
-        Ok((vertex, normal))
+        Ok((vertex, texcoord, normal))
     }
+
+    fn try_sibling(&mut self) -> Result<(), String> {
+        let Some(name) = self.path.file_name().and_then(|n| n.to_str()) else {
+            return Ok(());
+        };
+        let sibling = Path::new(name).with_extension("mtl");
+        let Some(sibling) = sibling.to_str() else {
+            return Ok(());
+        };
+        let Ok(bytes) = super::sidecar(self.path, sibling) else {
+            return Ok(());
+        };
+        self.parse_mtl(&bytes, sibling)
+    }
+
+    fn load_mtl_library(&mut self, rest: &str) -> Result<(), String> {
+        match super::sidecar(self.path, rest) {
+            Ok(bytes) => return self.parse_mtl(&bytes, rest),
+            Err(err) if rest.split_whitespace().count() <= 1 => return Err(err),
+            Err(_) => {}
+        }
+        for token in rest.split_whitespace() {
+            let bytes = super::sidecar(self.path, token)?;
+            self.parse_mtl(&bytes, token)?;
+        }
+        Ok(())
+    }
+
+    fn parse_mtl(&mut self, bytes: &[u8], relative: &str) -> Result<(), String> {
+        if !self.loaded_mtls.insert(relative.to_string()) {
+            return Ok(());
+        }
+        let text =
+            std::str::from_utf8(bytes).map_err(|_| format!("MTL {relative}: not valid UTF-8"))?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let normalized = relative.replace('\\', "/");
+        let dir = Path::new(&normalized)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("");
+        let mut current: Option<String> = None;
+        for (index, raw) in text.lines().enumerate() {
+            let line_no = index + 1;
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut split = line.splitn(2, char::is_whitespace);
+            let keyword = split.next().unwrap_or("").to_ascii_lowercase();
+            let rest = split.next().unwrap_or("").trim();
+            if keyword == "newmtl" {
+                if !rest.is_empty() {
+                    if !self.materials.contains_key(rest) {
+                        if self.materials.len() >= MAX_MATERIALS {
+                            return Err(format!("MTL {relative}: exceeds material limit"));
+                        }
+                        self.materials.insert(rest.to_string(), Mtl::new());
+                    }
+                    current = Some(rest.to_string());
+                }
+                continue;
+            }
+            let Some(name) = current.as_deref() else {
+                continue;
+            };
+            let Some(mat) = self.materials.get_mut(name) else {
+                continue;
+            };
+            match keyword.as_str() {
+                "kd" => {
+                    let values = mtl_floats(rest, 3, "Kd", relative, line_no)?;
+                    for i in 0..3 {
+                        mat.color[i] = values[i];
+                    }
+                }
+                "d" => {
+                    let value = mtl_floats(rest, 1, "d", relative, line_no)?[0];
+                    mat.color[3] = value.clamp(0.0, 1.0);
+                }
+                "tr" => {
+                    let value = mtl_floats(rest, 1, "Tr", relative, line_no)?[0];
+                    mat.color[3] = (1.0 - value).clamp(0.0, 1.0);
+                }
+                "ks" => {
+                    let values = mtl_floats(rest, 3, "Ks", relative, line_no)?;
+                    mat.ks = [values[0], values[1], values[2]];
+                    mat.has_ks = true;
+                }
+                "pm" => {
+                    let value = mtl_floats(rest, 1, "Pm", relative, line_no)?[0];
+                    mat.metallic = value.clamp(0.0, 1.0);
+                }
+                "pr" => {
+                    let value = mtl_floats(rest, 1, "Pr", relative, line_no)?[0];
+                    mat.roughness = Some(value.clamp(0.04, 1.0));
+                    mat.has_pr = true;
+                }
+                "ns" => {
+                    if !mat.has_pr {
+                        let value = mtl_floats(rest, 1, "Ns", relative, line_no)?[0];
+                        mat.roughness =
+                            Some((2.0 / (value.max(0.0) + 2.0)).powf(0.25).clamp(0.06, 1.0));
+                    }
+                }
+                "map_kd" => {
+                    let path = strip_mtl_options(rest);
+                    let path = path.trim().trim_matches('"');
+                    if !path.is_empty() {
+                        mat.texture = Some(join_relative(dir, path));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mtl_floats(
+    rest: &str,
+    count: usize,
+    what: &str,
+    file: &str,
+    line_no: usize,
+) -> Result<Vec<f32>, String> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() < count {
+        return Err(format!(
+            "MTL {file} line {line_no}: {what} needs {count} values"
+        ));
+    }
+    let mut values = Vec::with_capacity(count);
+    for token in &tokens[..count] {
+        values.push(
+            parse_f32(token).map_err(|err| format!("MTL {file} line {line_no}: {what} {err}"))?,
+        );
+    }
+    Ok(values)
 }
 
 fn resolve_index(token: &str, count: usize, what: &str, line_no: usize) -> Result<usize, String> {
@@ -306,10 +668,10 @@ fn resolve_index(token: &str, count: usize, what: &str, line_no: usize) -> Resul
     Ok(index)
 }
 
-pub(super) fn obj(bytes: &[u8]) -> Result<Mesh, String> {
+pub(super) fn obj_parts(bytes: &[u8], path: &Path) -> Result<Vec<Part>, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "OBJ is not valid UTF-8".to_string())?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut loader = ObjLoader::new();
+    let mut loader = ObjLoader::new(path);
     let mut pending: Option<String> = None;
     let mut last_line = 0usize;
     for (index, raw) in text.lines().enumerate() {
@@ -342,8 +704,49 @@ pub(super) fn obj(bytes: &[u8]) -> Result<Mesh, String> {
     if !loader.saw_geometry {
         return Err("OBJ contains no geometry".to_string());
     }
-    Ok(loader.mesh)
+    let ObjLoader {
+        parts,
+        materials,
+        path,
+        ..
+    } = loader;
+    let mut cache: HashMap<String, Arc<image::RgbaImage>> = HashMap::new();
+    let mut cache_bytes = 0usize;
+    let mut out = Vec::with_capacity(parts.len());
+    for mut part in parts {
+        if part.mesh.is_empty() {
+            continue;
+        }
+        if let Some(material) = materials.get(&part.mat) {
+            part.color = material.color;
+            part.material = [
+                material.metallic,
+                material.roughness(),
+                DEFAULT_MATERIAL[2],
+                DEFAULT_MATERIAL[3],
+            ];
+            if let Some(texture) = &material.texture {
+                let image = if let Some(image) = cache.get(texture).cloned() {
+                    image
+                } else {
+                    let bytes = super::sidecar(path, texture)?;
+                    let image = super::decode(&bytes)?;
+                    cache_bytes += image.len();
+                    if cache_bytes > MAX_TEXTURE_BYTES {
+                        return Err("OBJ texture memory limit exceeded".into());
+                    }
+                    cache.insert(texture.clone(), image.clone());
+                    image
+                };
+                part.texture = Some(image);
+            }
+        }
+        out.push(finish_part(part));
+    }
+    Ok(out)
 }
+
+// ── Embedded IMSH1 ──────────────────────────────────────────────────────────
 
 fn json_finite(value: &Value) -> Option<f64> {
     value.as_f64().filter(|number| number.is_finite())
@@ -419,52 +822,80 @@ fn parse_positions(value: Option<&Value>) -> Result<Vec<[f32; 3]>, String> {
     Ok(positions)
 }
 
-fn validate_float_list(value: Option<&Value>, what: &str, limit: usize) -> Result<(), String> {
+fn parse_vertex_uvs(
+    value: Option<&Value>,
+    vertex_count: usize,
+) -> Result<Option<Vec<[f32; 2]>>, String> {
     let Some(value) = value else {
-        return Ok(());
+        return Ok(None);
     };
     if value.is_null() {
-        return Ok(());
+        return Ok(None);
     }
     let entries = value
         .as_array()
-        .ok_or_else(|| format!("EmbeddedMeshData {what} must be a list"))?;
-    if entries.len() > limit {
-        return Err(format!("EmbeddedMeshData {what} exceeds size limit"));
+        .ok_or_else(|| "EmbeddedMeshData uvs must be a list".to_string())?;
+    if entries.len() > MAX_SOURCE_VERTICES * 2 {
+        return Err("EmbeddedMeshData uvs exceeds size limit".to_string());
     }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut values = Vec::with_capacity(entries.len());
     for entry in entries {
-        if json_finite(entry).is_none() {
-            return Err(format!(
-                "EmbeddedMeshData {what} contains a non-finite number"
-            ));
-        }
+        values.push(json_f32(entry, "uvs")?);
     }
-    Ok(())
+    let mut uvs = Vec::with_capacity(vertex_count);
+    for i in 0..vertex_count {
+        uvs.push([
+            values.get(i * 2).copied().unwrap_or(0.0),
+            values.get(i * 2 + 1).copied().unwrap_or(0.0),
+        ]);
+    }
+    Ok(Some(uvs))
 }
 
-fn parse_materials(value: Option<&Value>) -> Result<Vec<[f32; 4]>, String> {
-    let default = [1.0, 1.0, 1.0, 1.0];
+struct EmbMaterial {
+    name: String,
+    color: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+}
+
+fn parse_materials(value: Option<&Value>) -> Result<Vec<EmbMaterial>, String> {
+    let default = || EmbMaterial {
+        name: "Material".to_string(),
+        color: [1.0; 4],
+        metallic: 0.0,
+        roughness: 0.5,
+    };
     let Some(value) = value else {
-        return Ok(vec![default]);
+        return Ok(vec![default()]);
     };
     if value.is_null() {
-        return Ok(vec![default]);
+        return Ok(vec![default()]);
     }
     let entries = value
         .as_array()
         .ok_or_else(|| "EmbeddedMeshData materials must be a list".to_string())?;
     if entries.is_empty() {
-        return Ok(vec![default]);
+        return Ok(vec![default()]);
     }
     if entries.len() > MAX_MATERIALS {
         return Err("EmbeddedMeshData materials exceed size limit".to_string());
     }
     let mut materials = Vec::with_capacity(entries.len());
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         let material = entry
             .as_object()
             .ok_or_else(|| "EmbeddedMeshData material must be an object".to_string())?;
-        let mut color = default;
+        let name = material
+            .get("n")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Material.{index:03}"));
+        let mut color = [1.0f32; 4];
         if let Some(base) = material
             .get("bc")
             .and_then(Value::as_array)
@@ -474,17 +905,32 @@ fn parse_materials(value: Option<&Value>) -> Result<Vec<[f32; 4]>, String> {
                 *slot = json_finite(value).unwrap_or(1.0).clamp(0.0, 1.0) as f32;
             }
         }
-        materials.push(color);
+        let metallic = material
+            .get("mt")
+            .and_then(json_finite)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0) as f32;
+        let roughness = material
+            .get("rg")
+            .and_then(json_finite)
+            .unwrap_or(0.5)
+            .clamp(0.04, 1.0) as f32;
+        materials.push(EmbMaterial {
+            name,
+            color,
+            metallic,
+            roughness,
+        });
     }
     Ok(materials)
 }
 
-fn validate_parts(value: Option<&Value>) -> Result<(), String> {
+fn parse_part_names(value: Option<&Value>) -> Result<Vec<String>, String> {
     let Some(value) = value else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     if value.is_null() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let entries = value
         .as_array()
@@ -492,20 +938,22 @@ fn validate_parts(value: Option<&Value>) -> Result<(), String> {
     if entries.len() > MAX_PARTS {
         return Err("EmbeddedMeshData parts exceed size limit".to_string());
     }
+    let mut names = Vec::with_capacity(entries.len());
     for entry in entries {
-        if !entry.is_string() {
-            return Err("EmbeddedMeshData part name must be a string".to_string());
-        }
+        let name = entry
+            .as_str()
+            .ok_or_else(|| "EmbeddedMeshData part name must be a string".to_string())?;
+        names.push(name.to_string());
     }
-    Ok(())
+    Ok(names)
 }
 
-fn validate_face_uvs(value: Option<&Value>, corners: usize) -> Result<(), String> {
+fn parse_face_uvs(value: Option<&Value>, corners: usize) -> Result<Option<Vec<[f32; 2]>>, String> {
     let Some(value) = value else {
-        return Ok(());
+        return Ok(None);
     };
     if value.is_null() {
-        return Ok(());
+        return Ok(None);
     }
     let entries = value
         .as_array()
@@ -514,12 +962,15 @@ fn validate_face_uvs(value: Option<&Value>, corners: usize) -> Result<(), String
     if entries.len() > limit {
         return Err("EmbeddedMeshData face UVs exceeds size limit".to_string());
     }
+    let mut values = Vec::with_capacity(entries.len());
     for entry in entries {
-        if json_finite(entry).is_none() {
-            return Err("EmbeddedMeshData face UVs contains a non-finite number".to_string());
-        }
+        values.push(json_f32(entry, "face UVs")?);
     }
-    Ok(())
+    let mut uvs = Vec::with_capacity(values.len() / 2);
+    for chunk in values.chunks_exact(2) {
+        uvs.push([chunk[0], chunk[1]]);
+    }
+    Ok(Some(uvs))
 }
 
 fn parse_face_normals(
@@ -558,7 +1009,42 @@ fn get_array<'a>(object: &'a serde_json::Map<String, Value>, key: &str) -> Optio
     object.get(key).and_then(Value::as_array)
 }
 
-pub(super) fn embedded(data: &str) -> Result<Mesh, String> {
+fn inflate_gzip(raw: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if raw.len() > MAX_EMBEDDED_SOURCE {
+        return Err("EmbeddedMeshData exceeds source size limit".into());
+    }
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(raw)
+        .take(MAX_EMBEDDED_DECODED as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|err| format!("EmbeddedMeshData gzip: {err}"))?;
+    if out.len() > MAX_EMBEDDED_DECODED {
+        return Err("EmbeddedMeshData exceeds decompressed size limit".into());
+    }
+    Ok(out)
+}
+
+fn inflate_zlib(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    if raw.len() > MAX_EMBEDDED_SOURCE {
+        return Err("EmbeddedMeshData exceeds source size limit".into());
+    }
+    let mut out = Vec::new();
+    if flate2::read::ZlibDecoder::new(raw)
+        .take(MAX_EMBEDDED_DECODED as u64 + 1)
+        .read_to_end(&mut out)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    if out.len() > MAX_EMBEDDED_DECODED {
+        return Err("EmbeddedMeshData exceeds decompressed size limit".into());
+    }
+    Ok(Some(out))
+}
+
+fn embedded_text(data: &str) -> Result<String, String> {
     if data.len() > MAX_EMBEDDED_SOURCE {
         return Err("EmbeddedMeshData exceeds source size limit".to_string());
     }
@@ -567,16 +1053,55 @@ pub(super) fn embedded(data: &str) -> Result<Mesh, String> {
     if text.is_empty() {
         return Err("EmbeddedMeshData is empty".to_string());
     }
+    if !(text.starts_with('{') || text.starts_with('[')) {
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        if !compact.is_empty() && compact.len() % 4 == 0 {
+            if let Ok(raw) = STANDARD.decode(compact.as_bytes()) {
+                let raw = if raw.starts_with(&[0x1f, 0x8b]) {
+                    inflate_gzip(&raw)?
+                } else {
+                    inflate_zlib(&raw)?.unwrap_or(raw)
+                };
+                if raw.len() > MAX_EMBEDDED_DECODED {
+                    return Err("EmbeddedMeshData exceeds decoded size limit".to_string());
+                }
+                if let Ok(candidate) = std::str::from_utf8(&raw) {
+                    let candidate = candidate
+                        .strip_prefix('\u{feff}')
+                        .unwrap_or(candidate)
+                        .trim();
+                    let candidate = candidate
+                        .strip_prefix("IMSH1:")
+                        .map(str::trim)
+                        .unwrap_or(candidate);
+                    if candidate.starts_with('{') || candidate.starts_with('[') {
+                        if candidate.len() > MAX_EMBEDDED_DECODED {
+                            return Err("EmbeddedMeshData exceeds decoded size limit".to_string());
+                        }
+                        return Ok(candidate.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if text.len() > MAX_EMBEDDED_DECODED {
+        return Err("EmbeddedMeshData exceeds decoded size limit".to_string());
+    }
+    Ok(text.to_string())
+}
+
+pub(super) fn embedded_parts(data: &str) -> Result<Vec<Part>, String> {
+    let text = embedded_text(data)?;
     let value: Value =
-        serde_json::from_str(text).map_err(|err| format!("EmbeddedMeshData JSON: {err}"))?;
+        serde_json::from_str(&text).map_err(|err| format!("EmbeddedMeshData JSON: {err}"))?;
     let object = value
         .as_object()
         .ok_or_else(|| "EmbeddedMeshData must be a JSON object".to_string())?;
 
     let positions = parse_positions(object.get("p"))?;
-    validate_float_list(object.get("u"), "uvs", MAX_SOURCE_VERTICES * 2)?;
+    let vertex_uvs = parse_vertex_uvs(object.get("u"), positions.len())?;
     let materials = parse_materials(object.get("m"))?;
-    validate_parts(object.get("pt"))?;
+    let part_names = parse_part_names(object.get("pt"))?;
 
     let empty: &[Value] = &[];
     let raw_faces: &[Value] = match object.get("f") {
@@ -591,6 +1116,7 @@ pub(super) fn embedded(data: &str) -> Result<Mesh, String> {
         return Err("EmbeddedMeshData faces exceed size limit".to_string());
     }
     let face_materials = get_array(object, "fm");
+    let face_parts = get_array(object, "fp");
     let face_uvs = get_array(object, "fu");
     let face_normals = get_array(object, "fn");
 
@@ -605,7 +1131,8 @@ pub(super) fn embedded(data: &str) -> Result<Mesh, String> {
         }
     }
 
-    let mut mesh = Vec::new();
+    let mut parts: BTreeMap<(usize, usize), PartBuf> = BTreeMap::new();
+    let mut vertices = 0usize;
     let mut corner_count = 0usize;
     for (face_index, entry) in raw_faces.iter().enumerate() {
         let Some(corners) = entry.as_array() else {
@@ -634,7 +1161,7 @@ pub(super) fn embedded(data: &str) -> Result<Mesh, String> {
         if corner_count > MAX_CORNERS {
             return Err("EmbeddedMeshData face corners exceed size limit".to_string());
         }
-        validate_face_uvs(
+        let fuvs = parse_face_uvs(
             face_uvs.and_then(|array| array.get(face_index)),
             indices.len(),
         )?;
@@ -647,30 +1174,57 @@ pub(super) fn embedded(data: &str) -> Result<Mesh, String> {
             .and_then(json_int)
             .unwrap_or(0)
             .clamp(0, materials.len() as i64 - 1) as usize;
-        let color = materials[material_index];
-        let triangles = indices.len() - 2;
-        let add = triangles
-            .checked_mul(3)
-            .ok_or_else(|| "EmbeddedMeshData face is too large".to_string())?;
-        if add > MAX_OUTPUT_VERTICES.saturating_sub(mesh.len()) {
-            return Err(format!(
-                "EmbeddedMeshData output exceeds {MAX_OUTPUT_VERTICES} vertices"
-            ));
+        let part_index = if part_names.is_empty() {
+            0
+        } else {
+            face_parts
+                .and_then(|array| array.get(face_index))
+                .and_then(json_int)
+                .unwrap_or(0)
+                .clamp(0, part_names.len() as i64 - 1) as usize
+        };
+        let key = (part_index, material_index);
+        if !parts.contains_key(&key) {
+            if parts.len() >= MAX_PARTS {
+                return Err("EmbeddedMeshData parts exceed size limit".to_string());
+            }
+            let material = &materials[material_index];
+            let name = match part_names.get(part_index) {
+                Some(name) if !name.trim().is_empty() => name.clone(),
+                Some(_) => format!("Part_{part_index}"),
+                None => material.name.clone(),
+            };
+            let mut part = PartBuf::new(name);
+            part.color = material.color;
+            part.material = [
+                material.metallic,
+                material.roughness,
+                DEFAULT_MATERIAL[2],
+                DEFAULT_MATERIAL[3],
+            ];
+            parts.insert(key, part);
         }
-        let first = indices[0];
-        let p0 = positions[first];
-        let n0 = normals.as_ref().map(|normals| normals[0]);
-        for i in 1..indices.len() - 1 {
-            let second = indices[i];
-            let third = indices[i + 1];
-            let p1 = positions[second];
-            let p2 = positions[third];
-            let n1 = normals.as_ref().map(|normals| normals[i]);
-            let n2 = normals.as_ref().map(|normals| normals[i + 1]);
-            emit_triangle(&mut mesh, [p0, p1, p2], [n0, n1, n2], [color; 3])?;
-        }
+        let corners: Vec<Corner> = indices
+            .iter()
+            .enumerate()
+            .map(|(k, &vi)| Corner {
+                point: positions[vi],
+                normal: normals.as_ref().map(|normals| normals[k]),
+                uv: fuvs
+                    .as_ref()
+                    .and_then(|uvs| uvs.get(k).copied())
+                    .or_else(|| vertex_uvs.as_ref().map(|uvs| uvs[vi])),
+                color: [1.0; 4],
+            })
+            .collect();
+        let part = parts.get_mut(&key).unwrap();
+        emit_face(part, &corners, &mut vertices)?;
     }
-    Ok(mesh)
+    Ok(parts
+        .into_values()
+        .filter(|part| !part.mesh.is_empty())
+        .map(finish_part)
+        .collect())
 }
 
 #[cfg(test)]
@@ -692,6 +1246,20 @@ mod tests {
 
     fn color(vertex: &Vertex) -> [f32; 4] {
         [vertex[6], vertex[7], vertex[8], vertex[9]]
+    }
+
+    fn obj(bytes: &[u8]) -> Result<Mesh, String> {
+        let mut parts = obj_parts(bytes, Path::new("model.obj"))?;
+        Ok(parts.remove(0).mesh)
+    }
+
+    fn png_1x1() -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png
     }
 
     #[test]
@@ -752,15 +1320,77 @@ f 1//1 2//1 3//1 4//1
     }
 
     #[test]
-    fn embedded_decodes_imsh1_materials_normals_and_polygons() {
+    fn obj_groups_mtl_texture_and_uvs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let obj_path = root.join("model.obj");
+        std::fs::write(root.join("tex.png"), png_1x1()).unwrap();
+        std::fs::write(
+            root.join("model.mtl"),
+            "newmtl BodyMat\nKd 0.8 0.2 0.1\nd 0.5\nPm 0.3\nPr 0.4\nmap_Kd tex.png\n\
+             newmtl ArmMat\nKd 0.1 0.2 0.8\nKs 0 0 0\n",
+        )
+        .unwrap();
+        let source = "\
+mtllib model.mtl
+v 0 0 0
+v 1 0 0
+v 0 1 0
+vt 0.25 0.75
+vt 0.5 0.25
+vt 0.75 0.5
+g Body
+usemtl BodyMat
+f 1/1 2/2 3/3
+g Arm
+usemtl ArmMat
+f 1/1 2/2 3/3
+";
+        let parts = obj_parts(source.as_bytes(), &obj_path).unwrap();
+        assert_eq!(parts.len(), 2);
+        let body = &parts[0];
+        assert_eq!(body.name, "Body");
+        assert_eq!(body.mesh.len(), 3);
+        assert_eq!(body.uv, vec![[0.25, 0.25], [0.5, 0.75], [0.75, 0.5]]);
+        assert!(body.texture.is_some());
+        assert!(close(body.material[0], 0.3) && close(body.material[1], 0.4));
+        assert!(close(color(&body.mesh[0])[0], 0.8));
+        assert!(close(color(&body.mesh[0])[1], 0.2));
+        assert!(close(color(&body.mesh[0])[2], 0.1));
+        assert!(close(color(&body.mesh[0])[3], 0.5));
+        let arm = &parts[1];
+        assert_eq!(arm.name, "Arm");
+        assert!(arm.texture.is_none());
+        assert!(close(arm.material[1], 0.9));
+        assert!(close(color(&arm.mesh[0])[2], 0.8));
+    }
+
+    #[test]
+    fn obj_rejects_sidecar_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let obj_path = root.join("model.obj");
+        let source = "mtllib ../secret.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        assert!(obj_parts(source.as_bytes(), &obj_path).is_err());
+        std::fs::write(root.join("model.mtl"), "newmtl M\nmap_Kd ../secret.png\n").unwrap();
+        let source = "mtllib model.mtl\nusemtl M\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        assert!(obj_parts(source.as_bytes(), &obj_path).is_err());
+    }
+
+    #[test]
+    fn embedded_decodes_groups_materials_uvs_and_normals() {
         let data = serde_json::json!({
             "p": [0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 2, 0],
+            "u": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+            "pt": ["Body", "Arm"],
             "m": [
-                {"bc": [0.25, 0.5, 0.75, 0.5]},
-                {"bc": [2.0, -1.0, 0.0, 1.0]}
+                {"n": "BodyMat", "bc": [0.25, 0.5, 0.75, 0.5], "mt": 0.2, "rg": 0.3, "ng": {"nodes": []}},
+                {"n": "ArmMat", "bc": [2.0, -1.0, 0.0, 1.0], "mt": 0.1, "rg": 0.7}
             ],
             "f": [[0, 1, 2, 3], [0, 1, 99], [0, 1], [0, 1, 2]],
             "fm": [1, 0, 0, 0],
+            "fp": [1, 0, 0, 0],
+            "fu": [[0, 0, 1, 0, 0, 1, 1, 1], null, null, [0.5, 0.5, 0.25, 0.25, 0.125, 0.125]],
             "fn": [
                 [0, 0, 5, 0, 0, 5, 0, 0, 5, 0, 0, 5],
                 null,
@@ -768,33 +1398,66 @@ f 1//1 2//1 3//1 4//1
                 [0, 0, 0, 0, 0, 0, 0, 0, 0]
             ]
         });
-        let mesh = embedded(&format!("IMSH1:{data}")).unwrap();
-        assert_eq!(mesh.len(), 9);
-        assert_eq!(pos(&mesh[0]), [0.0, 0.0, 0.0]);
-        assert_eq!(pos(&mesh[2]), [2.0, 2.0, 0.0]);
-        assert_eq!(color(&mesh[0]), [1.0, 0.0, 0.0, 1.0]);
-        assert!(close(normal(&mesh[0])[2], 1.0));
-        assert_eq!(color(&mesh[6]), [0.25, 0.5, 0.75, 0.5]);
-        assert_eq!(normal(&mesh[6]), [0.0, 1.0, 0.0]);
+        let parts = embedded_parts(&format!("IMSH1:{data}")).unwrap();
+        assert_eq!(parts.len(), 2);
+        let body = &parts[0];
+        assert_eq!(body.name, "Body");
+        assert_eq!(body.mesh.len(), 3);
+        assert_eq!(body.uv, vec![[0.5, 0.5], [0.25, 0.25], [0.125, 0.125]]);
+        assert!(close(body.material[0], 0.2) && close(body.material[1], 0.3));
+        assert_eq!(color(&body.mesh[0]), [0.25, 0.5, 0.75, 0.5]);
+        assert_eq!(normal(&body.mesh[0]), [0.0, 1.0, 0.0]);
+        let arm = &parts[1];
+        assert_eq!(arm.name, "Arm");
+        assert_eq!(arm.mesh.len(), 6);
+        assert_eq!(arm.uv.len(), 6);
+        assert_eq!(arm.uv[0], [0.0, 0.0]);
+        assert_eq!(arm.uv[1], [1.0, 0.0]);
+        assert!(close(arm.material[0], 0.1) && close(arm.material[1], 0.7));
+        assert_eq!(color(&arm.mesh[0]), [1.0, 0.0, 0.0, 1.0]);
+        assert!(close(normal(&arm.mesh[0])[2], 1.0));
     }
 
     #[test]
-    fn embedded_accepts_raw_json_and_default_material() {
-        let mesh = embedded(r#"{"p":[0,0,0,1,0,0,0,1,0],"f":[[0,1,2]]}"#).unwrap();
-        assert_eq!(mesh.len(), 3);
-        assert_eq!(color(&mesh[0]), [1.0, 1.0, 1.0, 1.0]);
-        assert_eq!(normal(&mesh[0]), [0.0, 0.0, 1.0]);
+    fn embedded_accepts_raw_json_and_compressed_base64() {
+        let data = r#"{"p":[0,0,0,1,0,0,0,1,0],"f":[[0,1,2]]}"#;
+        let parts = embedded_parts(data).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].name, "Material");
+        assert_eq!(parts[0].mesh.len(), 3);
+        assert_eq!(color(&parts[0].mesh[0]), [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(normal(&parts[0].mesh[0]), [0.0, 0.0, 1.0]);
+
+        use flate2::{Compression, write::GzEncoder, write::ZlibEncoder};
+        use std::io::Write;
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(data.as_bytes()).unwrap();
+        let gz = gz.finish().unwrap();
+        let encoded = STANDARD.encode(&gz);
+        assert_eq!(
+            embedded_parts(&format!("IMSH1:{encoded}")).unwrap()[0]
+                .mesh
+                .len(),
+            3
+        );
+        let mut zl = ZlibEncoder::new(Vec::new(), Compression::default());
+        zl.write_all(data.as_bytes()).unwrap();
+        let zl = zl.finish().unwrap();
+        assert_eq!(
+            embedded_parts(&STANDARD.encode(&zl)).unwrap()[0].mesh.len(),
+            3
+        );
     }
 
     #[test]
-    fn embedded_rejects_invalid_and_bounds_output() {
-        assert!(embedded("").is_err());
-        assert!(embedded("IMSH1: {broken").is_err());
-        assert!(embedded("[]").is_err());
-        assert!(embedded(r#"{"p":[0,0],"f":[]}"#).is_err());
-        assert!(embedded(r#"{"p":[0,0,true],"f":[]}"#).is_err());
-        assert!(embedded(r#"{"p":[0,0,0],"f":"bad"}"#).is_err());
-        assert!(embedded(r#"{"p":[0,0,0,1,0,0,0,1,0],"f":[[0,1,2]],"fu":[["x"]]}"#).is_err());
+    fn embedded_rejects_invalid_geometry_and_bounds_output() {
+        assert!(embedded_parts("").is_err());
+        assert!(embedded_parts("IMSH1: {broken").is_err());
+        assert!(embedded_parts("[]").is_err());
+        assert!(embedded_parts(r#"{"p":[0,0],"f":[]}"#).is_err());
+        assert!(embedded_parts(r#"{"p":[0,0,true],"f":[]}"#).is_err());
+        assert!(embedded_parts(r#"{"p":[0,0,0],"f":"bad"}"#).is_err());
+        assert!(embedded_parts(r#"{"p":[0,0,0,1,0,0,0,1,0],"f":[[0,1,2]],"fu":[["x"]]}"#).is_err());
 
         let corners = MAX_OUTPUT_VERTICES / 3 + 3;
         let mut json = String::from(r#"{"p":[0,0,0,1,0,0,0,1,0],"f":[[1"#);
@@ -802,6 +1465,6 @@ f 1//1 2//1 3//1 4//1
             json.push_str(",1");
         }
         json.push_str("]]}");
-        assert!(embedded(&json).is_err());
+        assert!(embedded_parts(&json).is_err());
     }
 }

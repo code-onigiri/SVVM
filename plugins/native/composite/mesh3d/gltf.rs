@@ -1,5 +1,5 @@
-use super::{decode, sidecar, Mesh, Part};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use super::{Mesh, Part, decode, sidecar};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::RgbaImage;
 use serde_json::Value;
 use std::{cell::RefCell, path::PathBuf, sync::Arc};
@@ -576,6 +576,7 @@ struct MorphTarget {
 }
 
 struct AnimPart {
+    name: String,
     node: usize,
     positions: Vec<[f32; 3]>,
     normals: Option<Vec<[f32; 3]>>,
@@ -923,7 +924,7 @@ impl Animation {
                 }
             }
             let mut mesh: Mesh = Vec::with_capacity(part.indices.len());
-            let mut uv = if part.texture.is_some() {
+            let mut uv = if part.texture.is_some() || part.uvs.is_some() {
                 Vec::with_capacity(part.indices.len())
             } else {
                 Vec::new()
@@ -947,13 +948,14 @@ impl Animation {
                         p[0], p[1], p[2], normal[0], normal[1], normal[2], color[0], color[1],
                         color[2], color[3],
                     ]);
-                    if part.texture.is_some() {
+                    if part.texture.is_some() || part.uvs.is_some() {
                         let uv_value = part.uvs.as_ref().map_or([0.0, 0.0], |uvs| uvs[i]);
                         uv.push(uv_value);
                     }
                 }
             }
             parts.push(Part {
+                name: part.name.clone(),
                 mesh,
                 uv,
                 texture: part.texture.clone(),
@@ -1032,11 +1034,7 @@ fn blend_matrix(mats: &[Mat], joints: &[u32; 4], weights: &[f32; 4]) -> Mat {
             out[i] += matrix.0[i] * w;
         }
     }
-    if any {
-        Mat(out)
-    } else {
-        Mat::ID
-    }
+    if any { Mat(out) } else { Mat::ID }
 }
 
 fn parse_weights(
@@ -1309,11 +1307,7 @@ impl Loader {
             }
             5121 => {
                 let v = data[p] as f32;
-                if acc.normalized {
-                    v / 255.0
-                } else {
-                    v
-                }
+                if acc.normalized { v / 255.0 } else { v }
             }
             5122 => {
                 let v = i16::from_le_bytes([data[p], data[p + 1]]) as f32;
@@ -1325,19 +1319,11 @@ impl Loader {
             }
             5123 => {
                 let v = u16::from_le_bytes([data[p], data[p + 1]]) as f32;
-                if acc.normalized {
-                    v / 65535.0
-                } else {
-                    v
-                }
+                if acc.normalized { v / 65535.0 } else { v }
             }
             5125 => {
                 let v = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as f32;
-                if acc.normalized {
-                    v / 4294967295.0
-                } else {
-                    v
-                }
+                if acc.normalized { v / 4294967295.0 } else { v }
             }
             _ => f32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]),
         };
@@ -2193,19 +2179,28 @@ impl Loader {
             Some(image_idx) => Some(self.texture(image_idx)?),
             None => None,
         };
-        let uv = if texture.is_some() {
-            match attributes.get("TEXCOORD_0") {
-                Some(value) => {
-                    let acc = self.accessor(as_index(value, "TEXCOORD_0 accessor")?, &["VEC2"])?;
-                    if acc.count != pos.count {
-                        return Err("gltf: TEXCOORD_0 count does not match POSITION".into());
-                    }
-                    Some(acc)
+        let name = self.json["nodes"]
+            .get(node_idx)
+            .and_then(|n| n["name"].as_str())
+            .or_else(|| {
+                primitive
+                    .get("material")
+                    .and_then(Value::as_u64)
+                    .and_then(|i| self.json["materials"][i as usize]["name"].as_str())
+            })
+            .unwrap_or_default();
+        if name.len() > 4096 {
+            return Err("glTF part name too long".into());
+        }
+        let uv = match attributes.get("TEXCOORD_0") {
+            Some(value) => {
+                let acc = self.accessor(as_index(value, "TEXCOORD_0 accessor")?, &["VEC2"])?;
+                if acc.count != pos.count {
+                    return Err("gltf: TEXCOORD_0 count does not match POSITION".into());
                 }
-                None => None,
+                Some(acc)
             }
-        } else {
-            None
+            None => None,
         };
         let indices = match primitive.get("indices") {
             Some(value) => {
@@ -2325,7 +2320,7 @@ impl Loader {
                             p[0], p[1], p[2], normal[0], normal[1], normal[2], color[0], color[1],
                             color[2], color[3],
                         ]);
-                        if texture.is_some() {
+                        if texture.is_some() || uv.is_some() {
                             let uv_value = match &uv {
                                 Some(acc) => {
                                     let value = self.acc_f32(acc, idx)?;
@@ -2349,6 +2344,7 @@ impl Loader {
             }
             out.vertices = base_vertices + added;
             out.parts.push(Part {
+                name: name.into(),
                 mesh,
                 uv: uv_out,
                 texture,
@@ -2393,14 +2389,7 @@ impl Loader {
             material.factor[2].clamp(0.0, 1.0),
             material.factor[3].clamp(0.0, 1.0),
         ];
-        let uvs = if texture.is_some() {
-            match &uv {
-                Some(acc) => Some(self.read_vec2s(acc)?),
-                None => None,
-            }
-        } else {
-            None
-        };
+        let uvs = uv.as_ref().map(|acc| self.read_vec2s(acc)).transpose()?;
         let (joints_out, skin_weights_out) = match &skin_data {
             Some((joints_acc, weights_acc, _, joints_len)) => {
                 let mut joints_out = Vec::with_capacity(pos.count);
@@ -2543,7 +2532,7 @@ impl Loader {
             }
         }
         let mut mesh: Mesh = Vec::with_capacity(tri_indices.len());
-        let mut uv_out: Vec<[f32; 2]> = if texture.is_some() {
+        let mut uv_out: Vec<[f32; 2]> = if texture.is_some() || uvs.is_some() {
             Vec::with_capacity(tri_indices.len())
         } else {
             Vec::new()
@@ -2564,7 +2553,7 @@ impl Loader {
                     p[0], p[1], p[2], normal[0], normal[1], normal[2], color[0], color[1],
                     color[2], color[3],
                 ]);
-                if texture.is_some() {
+                if texture.is_some() || uvs.is_some() {
                     let uv_value = uvs.as_ref().map_or([0.0, 0.0], |uvs| uvs[i]);
                     uv_out.push(uv_value);
                 }
@@ -2573,6 +2562,7 @@ impl Loader {
         out.vertices = base_vertices + tri_indices.len();
         if let Some(capture) = capture.as_mut() {
             capture.parts.push(AnimPart {
+                name: name.into(),
                 node: node_idx,
                 positions,
                 normals,
@@ -2590,6 +2580,7 @@ impl Loader {
             });
         }
         out.parts.push(Part {
+            name: name.into(),
             mesh,
             uv: uv_out,
             texture,
@@ -2889,10 +2880,12 @@ mod tests {
         let looped = animation.pose(1.5, true).unwrap();
         assert!(close(looped[0].mesh[1][0], 6.0));
         assert!(animation.pose(f32::NAN, false).is_err());
-        assert!(load(&bytes, std::path::Path::new("skin.gltf"), 1)
-            .unwrap()
-            .1
-            .is_none());
+        assert!(
+            load(&bytes, std::path::Path::new("skin.gltf"), 1)
+                .unwrap()
+                .1
+                .is_none()
+        );
     }
 
     #[test]

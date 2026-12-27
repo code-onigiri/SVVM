@@ -315,7 +315,7 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
             tolerance: transition_tolerance_keyframes,
         } = decoded_transition.channels;
         let mut channels = ShapeChannels::default();
-        let opaque_shape = if kind == "ShapeItem" && !timer_item && svg_source.is_none() {
+        let mut opaque_shape = if kind == "ShapeItem" && !timer_item && svg_source.is_none() {
             opaque_iyahon_shape(item, &label)?
         } else { None };
         let geometry = if kind == "EffectItem" || kind == "ShapeItem" && !timer_item
@@ -761,6 +761,22 @@ fn import_timeline(timeline: &Value, input: &Path, output: &Path, scene_index: u
             track.kind = track_kind;
         } else if !track.kind.accepts(clip_kind) {
             track.kind = TrackKind::Mixed;
+        }
+        let resolve_maps=|value:&mut Value,sources:&mut std::collections::BTreeMap<String,String>|{
+            map_textures(value, &mut |raw|{
+                if sources.len()<64 && !sources.contains_key(raw)
+                    && let Ok(path)=resolve_media(project_dir,raw,project_file_path,input,output,false)
+                {
+                    sources.insert(raw.to_owned(),path.to_string_lossy().into_owned());
+                }
+                Ok(None)
+            },0).map(drop)
+        };
+        if let Some(shape)=&mut opaque_shape {
+            resolve_maps(&mut shape.shape_parameter,&mut shape.sources)?;
+        }
+        for entry in &mut opaque_effects {
+            resolve_maps(&mut entry.value,&mut entry.sources)?;
         }
         let mut clip = Clip {
             item_color,
@@ -1645,6 +1661,34 @@ pub(crate) fn is_iyahon_effect(effect: &Value) -> bool {
             .is_some_and(|name| name.ends_with("VideoEffect"))
 }
 
+// Traverse only texture slots; unknown plugin strings must round-trip byte for byte.
+pub(super) fn map_textures(value:&mut Value,visit:&mut impl FnMut(&str)->Result<Option<String>,String>,depth:u8)->Result<bool,String>{
+    if depth>32 {return Ok(false)}
+    let mut changed=false;
+    match value {
+        Value::Array(values)=>for v in values {changed|=map_textures(v,visit,depth+1)?},
+        Value::Object(items)=>for (k,v) in items {
+            if let Some(raw)=v.as_str(){
+                if (matches!(k.as_str(),"NormalMapPath"|"RoughnessMapPath"|"ImagePath"|"DisplaceImagePath"|"TexturePath") || (depth>0 && k=="FilePath"))
+                    && Path::new(raw).extension().is_some_and(|e| ["png","jpg","jpeg"].iter().any(|k|e.eq_ignore_ascii_case(k)))
+                    && let Some(path)=visit(raw)? {
+                    *v=Value::String(path);
+                    changed=true;
+                } else if matches!(k.as_str(),"ModifierStackData"|"MaterialNodeGraph"|"NodeGraph"|"EmbeddedMeshData"|"GeometryNodesJson"|"ng"|"MaterialNodeGraphJson"|"ShaderGraph"|"MaterialGraph")
+                    && raw.len()<=16<<20 && raw.contains("Path")
+                    && let Some(start)=raw.find(['{','['])
+                    && let Ok(mut nested)=serde_json::from_str::<Value>(&raw[start..])
+                    && map_textures(&mut nested,visit,depth+1)?{
+                    *v=Value::String(format!("{}{nested}",&raw[..start]));
+                    changed=true;
+                }
+            }else{changed|=map_textures(v,visit,depth+1)?}
+        },
+        _=>{}
+    }
+    Ok(changed)
+}
+
 fn opaque_iyahon_shape(item: &Value, label: &str) -> Result<Option<YmmpOpaqueShape>, String> {
     let Some(shape_type2) = item.get("ShapeType2").filter(|value| !value.is_null()) else {
         return Ok(None);
@@ -1661,6 +1705,7 @@ fn opaque_iyahon_shape(item: &Value, label: &str) -> Result<Option<YmmpOpaqueSha
     }
     Ok(Some(YmmpOpaqueShape {
         shape_type2,
+        sources:Default::default(),
         shape_parameter: shape_parameter.clone(),
         shape_type: item.get("ShapeType").filter(|value| !value.is_null()).cloned(),
     }))

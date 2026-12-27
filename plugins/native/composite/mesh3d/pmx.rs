@@ -6,6 +6,8 @@ use std::{
 
 #[path = "pmx_dynamics.rs"]
 mod pmx_dynamics;
+#[path = "pmx_pose.rs"]
+mod pmx_pose;
 
 use pmx_dynamics::{Ik, IkLink, Joint, RigidBody};
 
@@ -150,6 +152,7 @@ struct Weights {
 }
 
 struct Material {
+    name: String,
     start: usize,
     count: usize,
     diffuse: [f32; 4],
@@ -179,7 +182,7 @@ pub(super) struct Bone {
 }
 
 struct BoneTrack {
-    keys: Vec<(u32, [f32; 3], [f32; 4])>,
+    keys: Vec<(u32, [f32; 3], [f32; 4], [u8; 16])>,
 }
 
 struct MorphTrack {
@@ -194,10 +197,19 @@ pub(super) struct Rig {
     indices: Vec<u32>,
     materials: Vec<Material>,
     bones: Vec<Bone>,
+    bone_names: HashMap<String, usize>,
+    bone_names_lower: HashMap<String, usize>,
     morphs: Vec<Morph>,
+    morph_names: HashMap<String, usize>,
+    morph_names_lower: HashMap<String, usize>,
     vowels: [Option<usize>; 5],
     bone_tracks: Vec<Option<BoneTrack>>,
     morph_tracks: Vec<Option<MorphTrack>>,
+    timeline: Option<pmx_pose::Timeline>,
+    timeline_raw: String,
+    has_custom_pose: bool,
+    auto_blink: bool,
+    shape_keys_present: bool,
     apply_morphs: bool,
     max_frame: f32,
     bytes: usize,
@@ -207,6 +219,61 @@ pub(super) struct Rig {
     physics_enabled: bool,
     colliders_enabled: bool,
 }
+
+const MORPH_ALIASES: &[(&str, &[&str])] = &[
+    ("あ", &["vrc.v_aa", "aa", "a", "Fcl_MTH_A", "MTH_A"]),
+    ("い", &["vrc.v_ih", "ih", "i", "Fcl_MTH_I", "MTH_I"]),
+    ("う", &["vrc.v_ou", "ou", "u", "Fcl_MTH_U", "MTH_U"]),
+    ("え", &["vrc.v_e", "ee", "e", "Fcl_MTH_E", "MTH_E"]),
+    ("お", &["vrc.v_oh", "oh", "o", "Fcl_MTH_O", "MTH_O"]),
+    (
+        "まばたき",
+        &["blink", "Fcl_EYE_Close", "EYE_Close", "Blink"],
+    ),
+    (
+        "ウィンク",
+        &["blinkLeft", "Fcl_EYE_Close_L", "wink_l", "Wink"],
+    ),
+    ("ウィンク右", &["blinkRight", "Fcl_EYE_Close_R", "wink_r"]),
+    (
+        "笑い",
+        &["happy", "joy", "smile", "Fcl_ALL_Joy", "Fcl_EYE_Joy"],
+    ),
+    (
+        "怒り",
+        &["angry", "anger", "Fcl_ALL_Angry", "Fcl_BRW_Angry"],
+    ),
+    (
+        "困る",
+        &["sad", "sorrow", "Fcl_ALL_Sorrow", "Fcl_BRW_Sorrow"],
+    ),
+    ("びっくり", &["surprised", "surprise", "Fcl_ALL_Surprised"]),
+];
+
+const VOWEL_KEYS: [&[&str]; 5] = [
+    &["あ", "vrc.v_aa", "aa", "A", "Fcl_MTH_A", "MTH_A", "あ２"],
+    &["い", "vrc.v_ih", "ih", "I", "Fcl_MTH_I", "MTH_I"],
+    &["う", "vrc.v_ou", "ou", "u", "U", "Fcl_MTH_U", "MTH_U"],
+    &["え", "vrc.v_e", "ee", "e", "E", "Fcl_MTH_E", "MTH_E"],
+    &["お", "vrc.v_oh", "oh", "o", "O", "Fcl_MTH_O", "MTH_O"],
+];
+const BLINK_KEYS: &[&str] = &[
+    "まばたき",
+    "blink",
+    "Blink",
+    "Fcl_EYE_Close",
+    "EYE_Close",
+    "eyes_close",
+];
+const BLINK_L_KEYS: &[&str] = &[
+    "ウィンク",
+    "ウィンク左",
+    "blinkLeft",
+    "Fcl_EYE_Close_L",
+    "wink_l",
+    "Wink",
+];
+const BLINK_R_KEYS: &[&str] = &["ウィンク右", "blinkRight", "Fcl_EYE_Close_R", "wink_r"];
 
 fn vowel_slot(name: &str) -> Option<usize> {
     match name.trim() {
@@ -249,7 +316,9 @@ fn dedup_last<T>(keys: &mut Vec<T>, tick: impl Fn(&T) -> u32) {
 fn parse_vmd(
     bytes: &[u8],
     bones: &HashMap<String, usize>,
+    bones_lower: &HashMap<String, usize>,
     morphs: &HashMap<String, usize>,
+    morphs_lower: &HashMap<String, usize>,
     bone_count: usize,
     morph_count: usize,
 ) -> Result<(Vec<Option<BoneTrack>>, Vec<Option<MorphTrack>>, f32), String> {
@@ -273,15 +342,21 @@ fn parse_vmd(
         let frame = rd.u32()?;
         let pos = rd.vec3()?;
         let rot = rd.vec4()?;
-        rd.take(64)?; // interpolation curves
+        let raw_interp = rd.take(64)?; // interpolation curves
+        let mut interp = [0u8; 16];
+        interp.copy_from_slice(&raw_interp[..16]);
         max_frame = max_frame.max(frame as f32);
-        if let Some(&index) = bones.get(&name) {
+        let index = bones
+            .get(&name)
+            .or_else(|| bones_lower.get(&name.to_lowercase()))
+            .copied();
+        if let Some(index) = index {
             let trans = [pos[0], pos[1], -pos[2]];
             let quat = normalize_quat([-rot[0], -rot[1], rot[2], rot[3]]);
             bone_tracks[index]
                 .get_or_insert_with(|| BoneTrack { keys: Vec::new() })
                 .keys
-                .push((frame, trans, quat));
+                .push((frame, trans, quat, interp));
         }
     }
 
@@ -294,7 +369,11 @@ fn parse_vmd(
         let frame = rd.u32()?;
         let weight = rd.f32()?;
         max_frame = max_frame.max(frame as f32);
-        if let Some(&index) = morphs.get(&name) {
+        let index = morphs
+            .get(&name)
+            .or_else(|| morphs_lower.get(&name.to_lowercase()))
+            .copied();
+        if let Some(index) = index {
             morph_tracks[index]
                 .get_or_insert_with(|| MorphTrack { keys: Vec::new() })
                 .keys
@@ -551,7 +630,7 @@ impl Rig {
         let mut surface = 0usize;
         let mut materials = Vec::with_capacity(material_count as usize);
         for _ in 0..material_count {
-            rd.text(encoding)?; // name
+            let name = rd.text(encoding)?;
             rd.text(encoding)?; // name_en
             let diffuse = rd.vec4()?.map(|x| x.clamp(0.0, 1.0));
             for _ in 0..3 {
@@ -585,6 +664,7 @@ impl Rig {
                 return Err("PMX material surfaces out of range".into());
             }
             materials.push(Material {
+                name,
                 start: surface,
                 count,
                 diffuse,
@@ -812,27 +892,56 @@ impl Rig {
         }
 
         let mut bone_names = HashMap::new();
+        let mut bone_names_lower = HashMap::new();
         for (i, bone) in bones.iter().enumerate() {
-            if !bone.name.is_empty() {
-                bone_names.entry(bone.name.clone()).or_insert(i);
-            }
-            if !bone.name_en.is_empty() {
-                bone_names.entry(bone.name_en.clone()).or_insert(i);
+            for name in [&bone.name, &bone.name_en] {
+                if !name.is_empty() {
+                    bone_names.entry(name.clone()).or_insert(i);
+                    bone_names_lower.entry(name.to_lowercase()).or_insert(i);
+                }
             }
         }
         let mut morph_names = HashMap::new();
+        let mut morph_names_lower = HashMap::new();
         for (i, morph) in morphs.iter().enumerate() {
-            if !morph.name.is_empty() {
-                morph_names.entry(morph.name.clone()).or_insert(i);
+            for name in [&morph.name, &morph.name_en] {
+                if !name.is_empty() {
+                    morph_names.entry(name.clone()).or_insert(i);
+                    morph_names_lower.entry(name.to_lowercase()).or_insert(i);
+                }
             }
-            if !morph.name_en.is_empty() {
-                morph_names.entry(morph.name_en.clone()).or_insert(i);
+        }
+        for (mmd, candidates) in MORPH_ALIASES {
+            let mut found = morph_names
+                .get(*mmd)
+                .or_else(|| morph_names_lower.get(&mmd.to_lowercase()))
+                .copied();
+            if found.is_none() {
+                for candidate in candidates.iter() {
+                    if let Some(&index) = morph_names
+                        .get(*candidate)
+                        .or_else(|| morph_names_lower.get(&candidate.to_lowercase()))
+                    {
+                        found = Some(index);
+                        break;
+                    }
+                }
+            }
+            if let Some(index) = found {
+                morph_names.entry((*mmd).to_string()).or_insert(index);
+                morph_names_lower.entry(mmd.to_lowercase()).or_insert(index);
             }
         }
         let (bone_tracks, morph_tracks, max_frame) = match motion {
-            Some(m) if !m.is_empty() => {
-                parse_vmd(m, &bone_names, &morph_names, bones.len(), morphs.len())?
-            }
+            Some(m) if !m.is_empty() => parse_vmd(
+                m,
+                &bone_names,
+                &bone_names_lower,
+                &morph_names,
+                &morph_names_lower,
+                bones.len(),
+                morphs.len(),
+            )?,
             _ => (
                 (0..bones.len()).map(|_| None).collect(),
                 (0..morphs.len()).map(|_| None).collect(),
@@ -848,10 +957,19 @@ impl Rig {
             indices,
             materials,
             bones,
+            bone_names,
+            bone_names_lower,
             morphs,
+            morph_names,
+            morph_names_lower,
             vowels,
             bone_tracks,
             morph_tracks,
+            timeline: None,
+            timeline_raw: String::new(),
+            has_custom_pose: false,
+            auto_blink: false,
+            shape_keys_present: false,
             apply_morphs: true,
             max_frame,
             bytes: 0,
@@ -872,7 +990,66 @@ impl Rig {
         let use_vmd = frame >= 0.0;
         let (bpos, brot) = self.bone_transforms(if use_vmd { frame } else { -1.0 })?;
         let offsets = self.morph_offsets(if use_vmd { frame } else { -1.0 }, vowels)?;
+        self.build_parts(&bpos, &brot, &offsets)
+    }
 
+    pub(super) fn settings(&mut self, shape: &serde_json::Value) -> Result<(), String> {
+        self.ik_enabled = pmx_pose::flag(shape, "EnableIK", true);
+        self.physics_enabled = pmx_pose::flag(shape, "EnableSpringBone", false);
+        self.colliders_enabled = pmx_pose::flag(shape, "SpringEnableColliders", true);
+        self.apply_morphs = pmx_pose::flag(shape, "VmdApplyMorphs", true);
+        self.auto_blink = pmx_pose::flag(shape, "EnableAutoBlink", false);
+        let timeline_raw = shape
+            .get("BonePoseTimelineData")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let timeline = if timeline_raw.trim().is_empty() {
+            None
+        } else {
+            pmx_pose::parse_timeline(&timeline_raw, |name| {
+                self.bone_names
+                    .get(name)
+                    .or_else(|| self.bone_names_lower.get(&name.to_lowercase()))
+                    .copied()
+            })
+        };
+        self.has_custom_pose = timeline.as_ref().is_some_and(|t| t.has_any_pose())
+            || pmx_pose::bone_tracks_present(shape);
+        self.shape_keys_present = pmx_pose::shape_keys_present(shape);
+        self.timeline = timeline;
+        self.timeline_raw = timeline_raw;
+        Ok(())
+    }
+
+    pub(super) fn sample(
+        &self,
+        frame: f32,
+        vowels: [f32; 5],
+        shape: &serde_json::Value,
+        local: u64,
+        duration: u64,
+        fps: f32,
+    ) -> Result<Vec<super::Part>, String> {
+        if !frame.is_finite() {
+            return Err("Invalid animation frame".into());
+        }
+        let fps = if fps.is_finite() && fps > 0.0 {
+            fps
+        } else {
+            30.0
+        };
+        let offsets = self.morph_offsets_sample(frame, vowels, shape, local, duration, fps)?;
+        let (bpos, brot) = self.bone_transforms_sample(frame, shape, local, duration, fps)?;
+        self.build_parts(&bpos, &brot, &offsets)
+    }
+
+    fn build_parts(
+        &self,
+        bpos: &[[f32; 3]],
+        brot: &[Mat3],
+        offsets: &[[f32; 3]],
+    ) -> Result<Vec<super::Part>, String> {
         let mut parts = Vec::new();
         for material in &self.materials {
             if material.count == 0 {
@@ -881,30 +1058,24 @@ impl Rig {
             if parts.len() >= MAX_PARTS {
                 return Err("Too many PMX material groups".into());
             }
-            let textured = material.texture.is_some();
             let mut mesh: super::Mesh = Vec::with_capacity(material.count);
-            let mut uv: Vec<[f32; 2]> = if textured {
-                Vec::with_capacity(material.count)
-            } else {
-                Vec::new()
-            };
+            let mut uv = Vec::with_capacity(material.count);
             let [r, g, b, a] = material.diffuse;
             let range = &self.indices[material.start..material.start + material.count];
             for tri in range.chunks_exact(3) {
                 for &vi in &[tri[0], tri[2], tri[1]] {
                     let v = vi as usize;
                     let offset = offsets.get(v).copied().unwrap_or([0.0; 3]);
-                    let (p, n) = self.skin(v, offset, &bpos, &brot);
+                    let (p, n) = self.skin(v, offset, bpos, brot);
                     mesh.push([p[0], p[1], p[2], n[0], n[1], n[2], r, g, b, a]);
-                    if textured {
-                        uv.push(self.uvs[v]);
-                    }
+                    uv.push(self.uvs[v]);
                 }
             }
             if mesh.is_empty() {
                 continue;
             }
             parts.push(super::Part {
+                name: material.name.clone(),
                 mesh,
                 uv,
                 texture: material.texture.clone(),
@@ -942,7 +1113,7 @@ impl Rig {
                 .rigid_bodies
                 .iter()
                 .any(|rb| rb.mode != 0 && rb.bone >= 0 && (rb.bone as usize) < self.bones.len());
-        ik || physics
+        ik || physics || self.auto_blink || self.has_custom_pose || self.shape_keys_present
     }
 
     pub(super) fn bytes(&self) -> usize {
@@ -978,8 +1149,15 @@ impl Rig {
             }
         }
         for track in self.bone_tracks.iter().flatten() {
-            total += track.keys.capacity() * std::mem::size_of::<(u32, [f32; 3], [f32; 4])>();
+            total +=
+                track.keys.capacity() * std::mem::size_of::<(u32, [f32; 3], [f32; 4], [u8; 16])>();
         }
+        total += (self.bone_names.len() + self.bone_names_lower.len()) * 48
+            + (self.morph_names.len() + self.morph_names_lower.len()) * 48;
+        if let Some(timeline) = &self.timeline {
+            total += timeline.bytes();
+        }
+        total += self.timeline_raw.len();
         for track in self.morph_tracks.iter().flatten() {
             total += track.keys.capacity() * std::mem::size_of::<(u32, f32)>();
         }
@@ -1114,6 +1292,100 @@ impl Rig {
         Ok((pos, rot))
     }
 
+    fn resolve_bone(&self, name: &str) -> Option<usize> {
+        if let Some(&index) = self.bone_names.get(name) {
+            return Some(index);
+        }
+        if let Some(stripped) = name.strip_prefix("[IK] ") {
+            if let Some(&index) = self
+                .bone_names
+                .get(stripped)
+                .or_else(|| self.bone_names_lower.get(&stripped.to_lowercase()))
+            {
+                return Some(index);
+            }
+        }
+        self.bone_names_lower.get(&name.to_lowercase()).copied()
+    }
+
+    fn animated_pose_with_sample(
+        &self,
+        frame: f32,
+        shape: &serde_json::Value,
+        local: u64,
+        duration: u64,
+        order: &[usize],
+    ) -> Result<(Vec<[f32; 3]>, Vec<Mat3>, Vec<[f32; 3]>, Vec<[f32; 4]>), String> {
+        let count = self.bones.len();
+        let mut delta_t = vec![[0.0; 3]; count];
+        let mut delta_q = vec![[0.0, 0.0, 0.0, 1.0]; count];
+        let weight =
+            super::primitive::value(shape, "RigPoseWeight", 100.0, local, duration) / 100.0;
+        let weight = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if weight > 1e-4 {
+            if frame >= 0.0 {
+                let clamped = frame.min(self.max_frame.max(0.0));
+                for c in 0..count {
+                    if let Some(track) = &self.bone_tracks[c] {
+                        let (trans, quat) = sample_bone(track, clamped);
+                        delta_t[c] = trans;
+                        delta_q[c] = quat;
+                    }
+                }
+            }
+            let raw = shape
+                .get("BonePoseTimelineData")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let fallback = if raw != self.timeline_raw && !raw.trim().is_empty() {
+                pmx_pose::parse_timeline(raw, |name| self.resolve_bone(name))
+            } else {
+                None
+            };
+            let timeline = if raw == self.timeline_raw {
+                self.timeline.as_ref().or(fallback.as_ref())
+            } else {
+                fallback.as_ref()
+            };
+            if let Some(timeline) = timeline {
+                timeline.evaluate(local as f32, &mut delta_t, &mut delta_q);
+            }
+            let mut resolve = |name: &str| self.resolve_bone(name);
+            pmx_pose::eval_bone_tracks(
+                shape,
+                local,
+                duration,
+                &mut resolve,
+                &mut delta_t,
+                &mut delta_q,
+            );
+            if weight < 1.0 - 1e-6 {
+                for c in 0..count {
+                    delta_t[c] = scale3(delta_t[c], weight);
+                    delta_q[c] = slerp([0.0, 0.0, 0.0, 1.0], delta_q[c], weight);
+                }
+            }
+        }
+        let mut local_t = vec![[0.0; 3]; count];
+        let mut local_q = vec![[0.0, 0.0, 0.0, 1.0]; count];
+        for c in 0..count {
+            let rest = self.rest_local(c);
+            local_t[c] = add3(rest, delta_t[c]);
+            local_q[c] = delta_q[c];
+        }
+        let mut pos = vec![[0.0; 3]; count];
+        let mut rot = vec![identity(); count];
+        self.fk_into(&local_t, &local_q, order, &mut pos, &mut rot);
+        if frame >= 0.0 && self.ik_enabled {
+            self.solve_ik(&local_t, &mut local_q, &mut pos, &mut rot, order)?;
+        }
+        Ok((pos, rot, local_t, local_q))
+    }
+
     fn solve_ik(
         &self,
         local_t: &[[f32; 3]],
@@ -1221,43 +1493,148 @@ impl Rig {
                 frame,
                 |f| self.animated_pose(f),
             )?;
-            let count = self.bones.len();
-            for motion in motions {
-                let b = motion.bone;
-                if b >= count {
-                    continue;
+            self.apply_motions(
+                &motions,
+                &order,
+                &mut local_t,
+                &mut local_q,
+                &mut pos,
+                &mut rot,
+            );
+        }
+        Ok((pos, rot))
+    }
+
+    fn bone_transforms_sample(
+        &self,
+        frame: f32,
+        shape: &serde_json::Value,
+        local: u64,
+        duration: u64,
+        fps: f32,
+    ) -> Result<(Vec<[f32; 3]>, Vec<Mat3>), String> {
+        let order = self.bone_order()?;
+        let (mut pos, mut rot, mut local_t, mut local_q) =
+            self.animated_pose_with_sample(frame, shape, local, duration, &order)?;
+        if frame >= 0.0 && self.physics_enabled && !self.rigid_bodies.is_empty() {
+            let target = frame.floor();
+            let local_at = |f: f32| -> u64 {
+                if (f - target).abs() < 1e-4 {
+                    local
+                } else {
+                    let delta = (target - f).max(0.0);
+                    let value = local as f32 - delta * fps / 30.0;
+                    if value <= 0.0 {
+                        0
+                    } else {
+                        value.round() as u64
+                    }
                 }
-                let tip = add3(motion.arm, motion.disp);
-                if let (Some(from), Some(to)) = (normalize3(motion.arm), normalize3(tip)) {
-                    let angle = dot3(from, to).clamp(-1.0, 1.0).acos();
-                    if angle > 1e-5 {
-                        if let Some(axis) = normalize3(cross3(from, to)) {
-                            let parent = self.bones[b].parent;
-                            let local_axis = if parent >= 0 {
-                                transpose_rotate(rot[parent as usize], axis)
-                            } else {
-                                axis
-                            };
-                            if let Some(local_axis) = normalize3(local_axis) {
-                                let delta = quat_from_axis_angle(local_axis, angle);
-                                local_q[b] = normalize_quat(quat_mul(delta, local_q[b]));
-                            }
+            };
+            let settings_at = |f: f32| {
+                let local_frame = local_at(f);
+                pmx_dynamics::Settings {
+                    stiffness: super::primitive::value(
+                        shape,
+                        "SpringStiffness",
+                        1.0,
+                        local_frame,
+                        duration,
+                    ),
+                    drag: super::primitive::value(shape, "SpringDrag", 1.0, local_frame, duration),
+                    gravity: super::primitive::value(
+                        shape,
+                        "SpringGravity",
+                        1.0,
+                        local_frame,
+                        duration,
+                    ),
+                    wind_strength: super::primitive::value(
+                        shape,
+                        "SpringWindStrength",
+                        0.0,
+                        local_frame,
+                        duration,
+                    ),
+                    wind_dir_deg: super::primitive::value(
+                        shape,
+                        "SpringWindDirection",
+                        0.0,
+                        local_frame,
+                        duration,
+                    ),
+                }
+            };
+            let motions = pmx_dynamics::simulate_with(
+                &self.bones,
+                &self.rigid_bodies,
+                &self.joints,
+                self.colliders_enabled,
+                frame,
+                settings_at,
+                |f| {
+                    let local_frame = local_at(f);
+                    let (pos, rot, _, _) =
+                        self.animated_pose_with_sample(f, shape, local_frame, duration, &order)?;
+                    Ok((pos, rot))
+                },
+            )?;
+            self.apply_motions(
+                &motions,
+                &order,
+                &mut local_t,
+                &mut local_q,
+                &mut pos,
+                &mut rot,
+            );
+        }
+        Ok((pos, rot))
+    }
+
+    fn apply_motions(
+        &self,
+        motions: &[pmx_dynamics::BodyMotion],
+        order: &[usize],
+        local_t: &mut [[f32; 3]],
+        local_q: &mut [[f32; 4]],
+        pos: &mut [[f32; 3]],
+        rot: &mut [Mat3],
+    ) {
+        let count = self.bones.len();
+        for motion in motions {
+            let b = motion.bone;
+            if b >= count {
+                continue;
+            }
+            let tip = add3(motion.arm, motion.disp);
+            if let (Some(from), Some(to)) = (normalize3(motion.arm), normalize3(tip)) {
+                let angle = dot3(from, to).clamp(-1.0, 1.0).acos();
+                if angle > 1e-5 {
+                    if let Some(axis) = normalize3(cross3(from, to)) {
+                        let parent = self.bones[b].parent;
+                        let local_axis = if parent >= 0 {
+                            transpose_rotate(rot[parent as usize], axis)
+                        } else {
+                            axis
+                        };
+                        if let Some(local_axis) = normalize3(local_axis) {
+                            let delta = quat_from_axis_angle(local_axis, angle);
+                            local_q[b] = normalize_quat(quat_mul(delta, local_q[b]));
                         }
                     }
                 }
-                if motion.mode >= 2 && len3(motion.disp) > 1e-8 {
-                    let parent = self.bones[b].parent;
-                    let d_local = if parent >= 0 {
-                        transpose_rotate(rot[parent as usize], motion.disp)
-                    } else {
-                        motion.disp
-                    };
-                    local_t[b] = add3(local_t[b], d_local);
-                }
             }
-            self.fk_into(&local_t, &local_q, &order, &mut pos, &mut rot);
+            if motion.mode >= 2 && len3(motion.disp) > 1e-8 {
+                let parent = self.bones[b].parent;
+                let d_local = if parent >= 0 {
+                    transpose_rotate(rot[parent as usize], motion.disp)
+                } else {
+                    motion.disp
+                };
+                local_t[b] = add3(local_t[b], d_local);
+            }
         }
-        Ok((pos, rot))
+        self.fk_into(local_t, local_q, order, pos, rot);
     }
 
     fn morph_offsets(&self, frame: f32, vowels: [f32; 5]) -> Result<Vec<[f32; 3]>, String> {
@@ -1291,6 +1668,155 @@ impl Rig {
         if !any {
             return Ok(Vec::new());
         }
+        self.morph_offsets_from(&direct, true)
+    }
+
+    fn resolve_morph_key(&self, name: &str) -> Option<usize> {
+        self.morph_names
+            .get(name)
+            .or_else(|| self.morph_names_lower.get(&name.to_lowercase()))
+            .copied()
+    }
+
+    fn resolve_morph_candidates(&self, candidates: &[&str]) -> Option<usize> {
+        for candidate in candidates {
+            if let Some(&index) = self.morph_names.get(*candidate) {
+                return Some(index);
+            }
+            if let Some(&index) = self.morph_names_lower.get(&candidate.to_lowercase()) {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    fn morph_offsets_sample(
+        &self,
+        frame: f32,
+        vowels: [f32; 5],
+        shape: &serde_json::Value,
+        local: u64,
+        duration: u64,
+        fps: f32,
+    ) -> Result<Vec<[f32; 3]>, String> {
+        let count = self.morphs.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut direct = vec![0.0f32; count];
+        let mut any = false;
+        let mut manual_indices = HashSet::new();
+        let mut manual_lower = HashSet::new();
+        let mut used_lower = HashSet::new();
+        pmx_pose::for_each_entry(shape, "ShapeKeys", |entry| {
+            if !pmx_pose::flag(entry, "IsEnabled", true) {
+                return;
+            }
+            let Some(name) = entry.get("KeyName").and_then(serde_json::Value::as_str) else {
+                return;
+            };
+            if name.is_empty() {
+                return;
+            }
+            let weight = super::primitive::value(entry, "Weight", 0.0, local, duration) / 100.0;
+            manual_lower.insert(name.to_lowercase());
+            if weight.is_finite() && weight.abs() > 1e-4 {
+                if let Some(index) = self.resolve_morph_key(name) {
+                    direct[index] += weight;
+                    any = true;
+                    manual_indices.insert(index);
+                    let morph = &self.morphs[index];
+                    used_lower.insert(morph.name.to_lowercase());
+                    used_lower.insert(morph.name_en.to_lowercase());
+                }
+            }
+        });
+        let apply_vmd = self.apply_morphs && pmx_pose::flag(shape, "VmdApplyMorphs", true);
+        if frame >= 0.0 && apply_vmd {
+            for (i, track) in self.morph_tracks.iter().enumerate() {
+                let Some(track) = track else {
+                    continue;
+                };
+                let weight = sample_morph(track, frame);
+                if !weight.is_finite() || weight.abs() <= 1e-4 {
+                    continue;
+                }
+                let morph = &self.morphs[i];
+                let name_lower = morph.name.to_lowercase();
+                let en_lower = morph.name_en.to_lowercase();
+                if manual_indices.contains(&i)
+                    || manual_lower.contains(&name_lower)
+                    || manual_lower.contains(&en_lower)
+                {
+                    continue;
+                }
+                direct[i] += weight;
+                any = true;
+                used_lower.insert(name_lower);
+                used_lower.insert(en_lower);
+            }
+        }
+        for (k, weight) in vowels.iter().copied().enumerate() {
+            if !weight.is_finite() || weight <= 1e-3 {
+                continue;
+            }
+            let weight = weight.clamp(0.0, 1.0);
+            let Some(index) = self.resolve_morph_candidates(VOWEL_KEYS[k]) else {
+                continue;
+            };
+            let morph = &self.morphs[index];
+            let name_lower = morph.name.to_lowercase();
+            let en_lower = morph.name_en.to_lowercase();
+            if used_lower.contains(&name_lower) || used_lower.contains(&en_lower) {
+                continue;
+            }
+            direct[index] += weight;
+            any = true;
+            used_lower.insert(name_lower);
+            used_lower.insert(en_lower);
+        }
+        if pmx_pose::flag(shape, "EnableAutoBlink", false) {
+            let interval =
+                super::primitive::value(shape, "AutoBlinkInterval", 3.5, local, duration);
+            let blink = pmx_pose::auto_blink(local, fps, interval, 0).clamp(0.0, 1.0);
+            if blink > 1e-3 {
+                if let Some(index) = self.resolve_morph_candidates(BLINK_KEYS) {
+                    let morph = &self.morphs[index];
+                    let name_lower = morph.name.to_lowercase();
+                    let en_lower = morph.name_en.to_lowercase();
+                    if !used_lower.contains(&name_lower) && !used_lower.contains(&en_lower) {
+                        direct[index] += blink;
+                        any = true;
+                        used_lower.insert(name_lower);
+                        used_lower.insert(en_lower);
+                    }
+                } else {
+                    for candidates in [BLINK_L_KEYS, BLINK_R_KEYS] {
+                        let Some(index) = self.resolve_morph_candidates(candidates) else {
+                            continue;
+                        };
+                        let morph = &self.morphs[index];
+                        let name_lower = morph.name.to_lowercase();
+                        let en_lower = morph.name_en.to_lowercase();
+                        if used_lower.contains(&name_lower) || used_lower.contains(&en_lower) {
+                            continue;
+                        }
+                        direct[index] += blink;
+                        any = true;
+                        used_lower.insert(name_lower);
+                        used_lower.insert(en_lower);
+                    }
+                }
+            }
+        }
+        if !any {
+            return Ok(Vec::new());
+        }
+        self.morph_offsets_from(&direct, false)
+    }
+
+    fn morph_offsets_from(&self, direct: &[f32], clamp: bool) -> Result<Vec<[f32; 3]>, String> {
+        let count = self.morphs.len();
         // Acyclic morph groups can still expand exponentially via shared children.
         let mut budget = 1_000_000;
         let mut effective = vec![0.0f32; count];
@@ -1308,9 +1834,16 @@ impl Rig {
                 )?;
             }
         }
+        let active = |weight: f32| {
+            if clamp {
+                weight > 0.0
+            } else {
+                weight != 0.0 && weight.is_finite()
+            }
+        };
         let mut any_vertex = false;
         for i in 0..count {
-            if effective[i] > 0.0 {
+            if active(effective[i]) {
                 if let MorphKind::Vertex(offsets) = &self.morphs[i].kind {
                     if !offsets.is_empty() {
                         any_vertex = true;
@@ -1324,11 +1857,13 @@ impl Rig {
         }
         let mut offsets = vec![[0.0f32; 3]; self.positions.len()];
         for i in 0..count {
-            let weight = effective[i];
-            if !weight.is_finite() || weight <= 0.0 {
+            let mut weight = effective[i];
+            if !weight.is_finite() || !active(weight) {
                 continue;
             }
-            let weight = weight.clamp(0.0, 1.0);
+            if clamp {
+                weight = weight.clamp(0.0, 1.0);
+            }
             if let MorphKind::Vertex(vertex_offsets) = &self.morphs[i].kind {
                 for &(vi, offset) in vertex_offsets {
                     let p = &mut offsets[vi as usize];
@@ -1470,18 +2005,71 @@ fn sample_bone(track: &BoneTrack, frame: f32) -> ([f32; 3], [f32; 4]) {
     let next = keys.partition_point(|k| k.0 as f32 <= frame);
     let a = &keys[next - 1];
     let b = &keys[next];
-    let span = b.0 as f32 - a.0 as f32;
-    let t = if span > 0.0 {
-        ((frame - a.0 as f32) / span).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let span = (b.0 as f32 - a.0 as f32).max(1e-5);
+    let t = ((frame - a.0 as f32) / span).clamp(0.0, 1.0);
+    let curve = b.3;
+    let tx = solve_bezier_y(
+        t,
+        curve[0] as f32 / 127.0,
+        curve[4] as f32 / 127.0,
+        curve[8] as f32 / 127.0,
+        curve[12] as f32 / 127.0,
+    );
+    let ty = solve_bezier_y(
+        t,
+        curve[1] as f32 / 127.0,
+        curve[5] as f32 / 127.0,
+        curve[9] as f32 / 127.0,
+        curve[13] as f32 / 127.0,
+    );
+    let tz = solve_bezier_y(
+        t,
+        curve[2] as f32 / 127.0,
+        curve[6] as f32 / 127.0,
+        curve[10] as f32 / 127.0,
+        curve[14] as f32 / 127.0,
+    );
+    let tr = solve_bezier_y(
+        t,
+        curve[3] as f32 / 127.0,
+        curve[7] as f32 / 127.0,
+        curve[11] as f32 / 127.0,
+        curve[15] as f32 / 127.0,
+    );
     let trans = [
-        a.1[0] + (b.1[0] - a.1[0]) * t,
-        a.1[1] + (b.1[1] - a.1[1]) * t,
-        a.1[2] + (b.1[2] - a.1[2]) * t,
+        a.1[0] + (b.1[0] - a.1[0]) * tx,
+        a.1[1] + (b.1[1] - a.1[1]) * ty,
+        a.1[2] + (b.1[2] - a.1[2]) * tz,
     ];
-    (trans, slerp(a.2, b.2, t))
+    (trans, slerp(a.2, b.2, tr))
+}
+
+fn solve_bezier_y(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    if (x1 - y1).abs() < 1e-4 && (x2 - y2).abs() < 1e-4 {
+        return t;
+    }
+    let x = t;
+    let mut low = 0.0f32;
+    let mut high = 1.0f32;
+    let mut s = t;
+    for _ in 0..8 {
+        let bx = eval_bezier(s, x1, x2) - x;
+        if bx.abs() < 1e-4 {
+            break;
+        }
+        if bx < 0.0 {
+            low = s;
+        } else {
+            high = s;
+        }
+        s = (low + high) * 0.5;
+    }
+    eval_bezier(s, y1, y2)
+}
+
+fn eval_bezier(s: f32, p1: f32, p2: f32) -> f32 {
+    let u = 1.0 - s;
+    3.0 * u * u * s * p1 + 3.0 * u * s * s * p2 + s * s * s
 }
 
 fn sample_morph(track: &MorphTrack, frame: f32) -> f32 {
@@ -1697,6 +2285,10 @@ mod tests {
     }
 
     fn minimal_pmx() -> Vec<u8> {
+        pmx_with_morph("あ")
+    }
+
+    fn pmx_with_morph(morph_name: &str) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"PMX ");
         f32v(&mut out, 2.0);
@@ -1749,7 +2341,7 @@ mod tests {
         u16v(&mut out, 0);
         vec3(&mut out, [0.0; 3]);
         i32v(&mut out, 1); // morphs
-        text(&mut out, "あ");
+        text(&mut out, morph_name);
         text(&mut out, "");
         u8v(&mut out, 1);
         u8v(&mut out, 1); // vertex morph
@@ -1791,7 +2383,7 @@ mod tests {
 
         let parts = rig.pose(0.0, [1.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
         assert_eq!(parts.len(), 1);
-        assert!(parts[0].uv.is_empty());
+        assert_eq!(parts[0].uv.len(), parts[0].mesh.len());
         assert_eq!(parts[0].material, [0.0, 0.65, 0.35, 0.0]);
         let mesh = &parts[0].mesh;
         assert_eq!(mesh.len(), 3);
@@ -1949,11 +2541,19 @@ mod tests {
     }
 
     fn vmd_bone_keys(keys: &[(&str, u32, [f32; 3])]) -> Vec<u8> {
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|&(name, frame, pos)| (name, frame, pos, [0u8; 16]))
+            .collect();
+        vmd_bone_keys_interp(&keys)
+    }
+
+    fn vmd_bone_keys_interp(keys: &[(&str, u32, [f32; 3], [u8; 16])]) -> Vec<u8> {
         let mut out = vec![0u8; 30];
         out[..25].copy_from_slice(b"Vocaloid Motion Data 0002");
         out.extend_from_slice(&[0u8; 20]);
         out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-        for &(name, frame, pos) in keys {
+        for &(name, frame, pos, interp) in keys {
             let mut n = [0u8; 15];
             let b = name.as_bytes();
             let l = b.len().min(15);
@@ -1962,7 +2562,8 @@ mod tests {
             out.extend_from_slice(&frame.to_le_bytes());
             vec3(&mut out, pos);
             vec4(&mut out, [0.0, 0.0, 0.0, 1.0]);
-            out.extend_from_slice(&[0u8; 64]);
+            out.extend_from_slice(&interp);
+            out.extend_from_slice(&[0u8; 48]);
         }
         out.extend_from_slice(&0u32.to_le_bytes());
         out
@@ -2181,6 +2782,320 @@ mod tests {
         assert!(
             dist3(particle, center) < radius + 0.1 - 1e-3,
             "disabling colliders should allow penetration"
+        );
+    }
+
+    const TIMELINE_KEYS: &str = "IPK1:H4sIAAAAAAAC/6tWKlOyMtRRSlKyio7VUcoGUtVKaUpWBhChaqU8JSulovz8EiUdpQKggIEOEAIVFsHYOoaxtbG1OmBNhrh0GWHXFVsLAIPqRXd/AAAA";
+    const TIMELINE_BASE: &str = "IPK1:H4sIAAAAAAAC/6tWKlOyMtRRSlKyiq5WylOyUirKzy9R0lEqAAoY6hjoGMTqKBUB2QYgto5hbG1sLQBbXjkRNAAAAA==";
+    const TIMELINE_DYNAMIC: &str = "IPK1:H4sIAAAAAAAC/32UzU7DMBCE38Vns9p/23kV1AsHLkgUVYgL6rtjpy0XmChKpFjZL+Mdz36Xr7JJLS9le/4u72Url/P5s9TyMReENOoTU1SmFqdaLnOR67rkdJ3vb3vVa9kYEJjmx7f7T/m17qUBS1Oa9irU1/8jEEAYyzePrEZtAswgICCgh3Rfu18PEURQJEHJc4hWpRiTkAkJSIMR9/Tq5EuCOwIYQ0Bjy9VH75OgCglIgpMpj9VHsyMnnSFgWNel39qhlY4kxCyKWH1UPfQykIak/TQ5cTu0MgIC2mBefRQ5tDKRhEbOzXJuYjbzyMtEGjqxevo9UtjKxhCQLkMfoYJWNqRgzJEw62+RwkZ2hvW95X4Q90hhIzsM5ezcsJaPTGErBxwMy0Ph31RhL0dgxDxOpo9YYTOFoQyl+3zac/WfnafrDwVTvcqhBQAA";
+
+    #[test]
+    fn sample_applies_timeline_bone_tracks_and_rig_weight() {
+        let bones = vec![TBone {
+            name: "root",
+            pos: [0.0; 3],
+            parent: -1,
+            tail: [0.0; 3],
+            ik: None,
+        }];
+        let pmx = pmx_model(&bones, &[], &[]);
+        let path = std::path::Path::new("/tmp/model.pmx");
+        let mut rig = Rig::load(&pmx, path, None).unwrap();
+        assert!(!rig.dynamic());
+
+        let shape = serde_json::json!({ "BonePoseTimelineData": TIMELINE_KEYS });
+        rig.settings(&shape).unwrap();
+        assert!(rig.dynamic());
+        let parts = rig.sample(0.0, [0.0; 5], &shape, 5, 100, 30.0).unwrap();
+        assert!(
+            (parts[0].mesh[0][0] - 1.0).abs() < 1e-4,
+            "timeline keyframes should interpolate root position: {:?}",
+            parts[0].mesh[0]
+        );
+        let dynamic = serde_json::json!({ "BonePoseTimelineData": TIMELINE_DYNAMIC });
+        let parts = rig.sample(0.0, [0.0; 5], &dynamic, 10, 100, 30.0).unwrap();
+        assert!(
+            (parts[0].mesh[0][0] - 1.23456).abs() < 1e-3,
+            "dynamic-deflate timeline payload: {:?}",
+            parts[0].mesh[0]
+        );
+
+        let half = serde_json::json!({
+            "BonePoseTimelineData": TIMELINE_KEYS,
+            "RigPoseWeight": 50.0
+        });
+        let parts = rig.sample(0.0, [0.0; 5], &half, 5, 100, 30.0).unwrap();
+        assert!((parts[0].mesh[0][0] - 0.5).abs() < 1e-4);
+
+        let base = serde_json::json!({ "BonePoseTimelineData": TIMELINE_BASE });
+        let parts = rig.sample(0.0, [0.0; 5], &base, 0, 100, 30.0).unwrap();
+        assert!((parts[0].mesh[0][0] - 1.0).abs() < 1e-4);
+
+        let animated_weight = serde_json::json!({
+            "BonePoseTimelineData": TIMELINE_BASE,
+            "RigPoseWeight": {
+                "AnimationType": 1,
+                "Values": [
+                    { "Frame": 0, "Value": 0.0 },
+                    { "Frame": 10, "Value": 100.0 }
+                ]
+            }
+        });
+        let start = rig
+            .sample(0.0, [0.0; 5], &animated_weight, 0, 100, 30.0)
+            .unwrap();
+        let end = rig
+            .sample(0.0, [0.0; 5], &animated_weight, 10, 100, 30.0)
+            .unwrap();
+        assert!(start[0].mesh[0][0].abs() < 1e-4);
+        assert!((end[0].mesh[0][0] - 1.0).abs() < 1e-4);
+
+        let tracks = serde_json::json!({
+            "BoneTracks": [
+                { "BoneName": "root", "IsEnabled": true, "PosX": 2.0 }
+            ]
+        });
+        rig.settings(&tracks).unwrap();
+        assert!(rig.dynamic());
+        let parts = rig.sample(0.0, [0.0; 5], &tracks, 0, 100, 30.0).unwrap();
+        assert!((parts[0].mesh[0][0] - 2.0).abs() < 1e-4);
+
+        let bad = serde_json::json!({ "BonePoseTimelineData": "IPK1:not-valid" });
+        rig.settings(&bad).unwrap();
+        assert!(!rig.dynamic(), "invalid timeline should be ignored");
+    }
+
+    #[test]
+    fn sample_auto_blink_and_manual_shape_keys() {
+        let pmx = pmx_with_morph("まばたき");
+        let path = std::path::Path::new("/tmp/model.pmx");
+        let mut rig = Rig::load(&pmx, path, None).unwrap();
+        let shape = serde_json::json!({
+            "EnableAutoBlink": true,
+            "AutoBlinkInterval": 3.5
+        });
+        rig.settings(&shape).unwrap();
+        assert!(rig.dynamic());
+        let bind = rig.sample(0.0, [0.0; 5], &shape, 0, 100, 30.0).unwrap();
+        assert_eq!(&bind[0].mesh[0][..3], &[0.0, 0.0, 0.0]);
+
+        let mut blinked = false;
+        for local in 0..400u64 {
+            let parts = rig.sample(0.0, [0.0; 5], &shape, local, 100, 30.0).unwrap();
+            if parts[0].mesh[0][1] > 0.01 {
+                let again = rig.sample(0.0, [0.0; 5], &shape, local, 100, 30.0).unwrap();
+                assert_eq!(parts[0].mesh[0][1], again[0].mesh[0][1]);
+                blinked = true;
+                break;
+            }
+        }
+        assert!(blinked, "auto blink should fire within 400 frames");
+
+        let manual = serde_json::json!({
+            "ShapeKeys": [
+                { "KeyName": "まばたき", "IsEnabled": true, "Weight": 50.0 }
+            ]
+        });
+        rig.settings(&manual).unwrap();
+        let parts = rig.sample(0.0, [0.0; 5], &manual, 0, 100, 30.0).unwrap();
+        assert!((parts[0].mesh[0][1] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn vmd_bezier_interpolation_matches_curve() {
+        let bones = vec![TBone {
+            name: "root",
+            pos: [0.0; 3],
+            parent: -1,
+            tail: [0.0; 3],
+            ik: None,
+        }];
+        let pmx = pmx_model(&bones, &[], &[]);
+        let path = std::path::Path::new("/tmp/model.pmx");
+        let mut curve = [0u8; 16];
+        curve[0] = 64;
+        curve[4] = 0;
+        curve[8] = 64;
+        curve[12] = 127;
+        let vmd = vmd_bone_keys_interp(&[
+            ("root", 0, [0.0, 0.0, 0.0], [0u8; 16]),
+            ("root", 10, [10.0, 0.0, 0.0], curve),
+        ]);
+        let rig = Rig::load(&pmx, path, Some(&vmd)).unwrap();
+        let bez = rig.pose(2.5, [0.0; 5]).unwrap()[0].mesh[0][0];
+
+        let linear_vmd =
+            vmd_bone_keys(&[("root", 0, [0.0, 0.0, 0.0]), ("root", 10, [10.0, 0.0, 0.0])]);
+        let linear_rig = Rig::load(&pmx, path, Some(&linear_vmd)).unwrap();
+        let linear = linear_rig.pose(2.5, [0.0; 5]).unwrap()[0].mesh[0][0];
+        assert!((linear - 2.5).abs() < 1e-4);
+        assert!(
+            bez > 0.2 && bez < linear * 0.8,
+            "ease curve should bend interpolation, got {bez}"
+        );
+    }
+
+    #[test]
+    fn sample_spring_settings_and_animation() {
+        let pmx = physics_model(None, 0.0);
+        let path = std::path::Path::new("/tmp/model.pmx");
+        let rig = Rig::load(&pmx, path, None).unwrap();
+        let gravity0 = serde_json::json!({
+            "EnableSpringBone": true,
+            "SpringGravity": 0.0
+        });
+        let (_, rot0) = rig
+            .bone_transforms_sample(30.0, &gravity0, 30, 100, 30.0)
+            .unwrap();
+        assert_eq!(rot0[1], identity(), "zero gravity should stay at rest");
+
+        let gravity1 = serde_json::json!({
+            "EnableSpringBone": true,
+            "SpringGravity": 1.0
+        });
+        let (_, rot1) = rig
+            .bone_transforms_sample(30.0, &gravity1, 30, 100, 30.0)
+            .unwrap();
+        assert!(rot1[1][0][0] < 0.999);
+
+        let animated = serde_json::json!({
+            "EnableSpringBone": true,
+            "SpringGravity": {
+                "AnimationType": 1,
+                "Values": [
+                    { "Frame": 0, "Value": 0.0 },
+                    { "Frame": 30, "Value": 1.0 }
+                ]
+            }
+        });
+        let (_, anim0) = rig
+            .bone_transforms_sample(30.0, &animated, 0, 100, 30.0)
+            .unwrap();
+        assert_eq!(anim0[1], identity());
+        let (_, anim30) = rig
+            .bone_transforms_sample(30.0, &animated, 30, 100, 30.0)
+            .unwrap();
+        assert!(anim30[1][0][0] < 0.999);
+
+        let stiffness_anim = serde_json::json!({
+            "EnableSpringBone": true,
+            "SpringGravity": 1.0,
+            "SpringStiffness": {
+                "AnimationType": 1,
+                "Values": [
+                    { "Frame": 0, "Value": 0.0 },
+                    { "Frame": 30, "Value": 10.0 }
+                ]
+            }
+        });
+        let (_, stiff0) = rig
+            .bone_transforms_sample(30.0, &stiffness_anim, 0, 100, 30.0)
+            .unwrap();
+        let (_, stiff30) = rig
+            .bone_transforms_sample(30.0, &stiffness_anim, 30, 100, 30.0)
+            .unwrap();
+        assert_ne!(stiff0[1], stiff30[1], "animated stiffness must affect sway");
+
+        let wind_a = serde_json::json!({
+            "EnableSpringBone": true,
+            "SpringGravity": 0.0,
+            "SpringWindStrength": 3.0,
+            "SpringWindDirection": 0.0
+        });
+        let wind_b = serde_json::json!({
+            "EnableSpringBone": true,
+            "SpringGravity": 0.0,
+            "SpringWindStrength": 3.0,
+            "SpringWindDirection": 180.0
+        });
+        let (_, wa) = rig
+            .bone_transforms_sample(30.0, &wind_a, 30, 100, 30.0)
+            .unwrap();
+        let (_, wb) = rig
+            .bone_transforms_sample(30.0, &wind_b, 30, 100, 30.0)
+            .unwrap();
+        assert_ne!(wa[1], identity());
+        assert_ne!(wb[1], identity());
+        assert_ne!(wa[1], wb[1], "wind direction must change sway");
+    }
+
+    #[test]
+    fn dynamic_bodies_collide_with_each_other() {
+        let bones = vec![
+            TBone {
+                name: "root",
+                pos: [0.0; 3],
+                parent: -1,
+                tail: [0.0; 3],
+                ik: None,
+            },
+            TBone {
+                name: "a",
+                pos: [0.0, 2.0, 0.0],
+                parent: 0,
+                tail: [0.0, 1.0, 0.0],
+                ik: None,
+            },
+            TBone {
+                name: "b",
+                pos: [0.1, 2.0, 0.0],
+                parent: 0,
+                tail: [0.0, 1.0, 0.0],
+                ik: None,
+            },
+        ];
+        let bodies = vec![
+            TBody {
+                bone: 1,
+                group: 1,
+                mask: 0xFFFF,
+                shape: 0,
+                size: [0.2, 0.0, 0.0],
+                pos: [0.5, 2.0, 0.0],
+                lin_damp: 0.5,
+                mode: 2,
+            },
+            TBody {
+                bone: 2,
+                group: 2,
+                mask: 0xFFFF,
+                shape: 0,
+                size: [0.2, 0.0, 0.0],
+                pos: [0.6, 2.0, 0.0],
+                lin_damp: 0.5,
+                mode: 2,
+            },
+        ];
+        let pmx = pmx_model(&bones, &bodies, &[]);
+        let path = std::path::Path::new("/tmp/model.pmx");
+        let rig = Rig::load(&pmx, path, None).unwrap();
+        let distance = |enabled: bool| -> f32 {
+            let motions = pmx_dynamics::simulate(
+                &rig.bones,
+                &rig.rigid_bodies,
+                &rig.joints,
+                enabled,
+                30.0,
+                |f| rig.animated_pose(f),
+            )
+            .unwrap();
+            let (pos, _) = rig.animated_pose(30.0).unwrap();
+            let mut centers = Vec::new();
+            for bone in [1usize, 2] {
+                let motion = motions.iter().find(|m| m.bone == bone).unwrap();
+                centers.push(add3(add3(pos[bone], motion.arm), motion.disp));
+            }
+            dist3(centers[0], centers[1])
+        };
+        let collided = distance(true);
+        assert!(
+            collided >= 0.4 - 0.02,
+            "dynamic bodies should stay separated, distance {collided}"
+        );
+        let free = distance(false);
+        assert!(
+            free < 0.35,
+            "without colliders dynamic bodies overlap, distance {free}"
         );
     }
 }

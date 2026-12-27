@@ -86,7 +86,9 @@ Python 3.11 以降で `python3 plugins/package.py --studio3d studio3d.svvmp` を
 - **編集**：停止中にアイテムを選び、プレビュー上の操作点で移動・拡大縮小・回転します。Z で奥行き、X・Y の回転操作でモデルの向きを変更します。アニメーション中のローカル回転は対応する全キーを同じ角度だけずらします。連続する3Dアイテムと深度判定を有効にした画像・動画は深度を共有します。字幕、通常レイヤー、最前面指定の切り替え、個別の後処理で区切ります。透過はオブジェクト単位の奥行き順です。
 - **光源と質感**：glTF の基本色テクスチャ・金属度・粗さ、PMX のテクスチャに対応します。Iyahon の平行光・点光源・スポット・面光源は同時に16個まで。影は平行光1灯分です。モデルの `ShadowStrength`（0〜1）で強さを指定できます。環境アイテムの `OverrideEnvironmentMap` を有効にし、`EnvironmentMapPath` にプロジェクト配下の正距円筒図法の Radiance `.hdr` を指定すると、反射と環境光に使います。
 - **glTF・GLB**：スキニング、移動・回転・拡縮、モーフを再生します。SVVM の `ShapeParameter` で `AnimationIndex`（0始まり）、`AnimationSpeed`（倍率）、`AnimationOffsetSeconds`（秒）、`AnimationLoop` を指定できます。`EnableAnimation` を false にすると初期姿勢になります。
-- **PMX**：`VmdFilePath`、`VmdLoop`、`VmdSpeed`、`VmdOffsetFrame`、`VmdApplyMorphs` に対応。`EnableIK` は既定で有効です。`EnableSpringBone` で剛体を設定した髪や衣装を揺らし、`SpringEnableColliders` で静的な当たり判定を切り替えます。直近45フレーム分の簡易計算で、剛体間の相互衝突は再現しません。`LipSyncMode` は 1 で自動、2 で読み仮名の母音、3 で音量から「あ」の開きを求めます。`LipSyncCharacterName` で話者を絞れます。
+- **PMX**：`VmdFilePath`、`VmdLoop`、`VmdSpeed`、`VmdOffsetFrame`、`VmdApplyMorphs` に対応。保存したポーズ、表情、まばたきも反映します。`EnableIK` は既定で有効です。`EnableSpringBone` で髪や衣装を揺らし、`SpringEnableColliders` で当たり判定を切り替えます。剛体間の衝突は簡易計算です。`LipSyncMode` は 1 で自動、2 で読み仮名の母音、3 で音量から「あ」の開きを求めます。`LipSyncCharacterName` で話者を絞れます。
+- **映像エフェクト**：画像・動画・テキストやモデルに設定した立体化、変形、配置、パーティクル、材質、中心点を読み込みます。カメラパスや輪郭・大気・被写界深度は同時に描画する3Dグループに作用します。個別設定は元の YMMP で無効にできます。
+- **モデルの編集情報**：OBJ の MTL、パーツごとの表示と変形、埋め込みメッシュ、モディファイア、マテリアル・ジオメトリノードの一部を再生します。外部画像はプロジェクト配下に配置してください。YMM4 の編集ビューポートは含みません。ノードの種類や陰影・物理の計算方法は元のプラグインと異なります。
 - **使い分け**：複雑な物理演算、独自のノード・エフェクトには下記の 3D Studio を使用し、変換後は元の3Dレイヤーを非表示にしてください。
 
 - **設定の保持**：通常の YMMP 読み込み・保存で、Iyahon の図形と映像エフェクトの独自設定を保持します。読み込みだけでは外部コードは起動しません。SVVM 側で参照先を変更したり、プロジェクトを移動した場合は別途モデルやテクスチャのパスを確認してください。

@@ -44,6 +44,7 @@ impl Environment {
 }
 
 pub(super) struct Lighting {
+    pub post: post::Settings,
     pub lights: Vec<[[f32; 4]; 4]>,
     pub environment: Option<Arc<image::Rgb32FImage>>,
     pub rotation: f32,
@@ -58,6 +59,7 @@ impl Default for Lighting {
             rotation: 0.,
             intensity: 1.,
             defaults: [0.35, 0.],
+            post: Default::default(),
         }
     }
 }
@@ -92,6 +94,12 @@ pub(super) fn sample(
         };
         match crate::ymmp::iyahon_type_name(&shape.shape_type2) {
             Some("Lighting.D3DEnvironmentShapePlugin") => {
+                scene.post.apply(
+                    "D3DEnvironmentShapePlugin",
+                    p,
+                    frame - clip.start_frame,
+                    clip.duration_frames,
+                )?;
                 if p["OverrideIblAndAmbient"] == true {
                     ibl = get("IblIntensity", 0.65).clamp(0., 5.);
                     scene.defaults[0] = get("AmbientIntensity", ibl).clamp(0., 5.);

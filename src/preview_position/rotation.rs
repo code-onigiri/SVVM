@@ -268,7 +268,7 @@ mod tests {
     fn mesh_clip(parameter: Value) -> Clip {
         let mut item = clip(1, "mesh", 0, 10, ClipKind::Image);
         item.ymmp_opaque = Some(Box::new(YmmpOpaque {
-            shape: Some(Box::new(YmmpOpaqueShape {
+            shape: Some(Box::new(YmmpOpaqueShape { sources: Default::default(),
                 shape_type2: "Iyahon_D3D11Renderer_Core.Model3D.D3DPrimitiveShapePlugin, Iyahon_D3D11Renderer_Core".into(),
                 shape_parameter: parameter,
                 shape_type: None,

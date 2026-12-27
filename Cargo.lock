@@ -5399,6 +5399,7 @@ dependencies = [
  "crc32fast",
  "dynamic-aero2-for-gpui",
  "encoding_rs",
+ "flate2",
  "gpui",
  "image",
  "libc",

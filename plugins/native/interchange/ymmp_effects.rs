@@ -111,6 +111,7 @@ pub(crate) fn decode_for_clip_with_opaque(
             opaque.push(crate::document::YmmpOpaqueEffect {
                 field: video_key.to_owned(),
                 normal_before: video_normal,
+                sources: Default::default(),
                 value: effect.clone(),
             });
             continue;

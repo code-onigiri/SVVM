@@ -1,4 +1,4 @@
-use super::{rotate, Bone, Mat3};
+use super::{Bone, Mat3, rotate};
 
 const MAX_PHYS_BODIES: usize = 256;
 const MAX_COLLIDERS: usize = 128;
@@ -44,6 +44,27 @@ pub(super) struct BodyMotion {
     pub disp: [f32; 3],
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Settings {
+    pub stiffness: f32,
+    pub drag: f32,
+    pub gravity: f32,
+    pub wind_strength: f32,
+    pub wind_dir_deg: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            stiffness: 1.0,
+            drag: 1.0,
+            gravity: 1.0,
+            wind_strength: 0.0,
+            wind_dir_deg: 0.0,
+        }
+    }
+}
+
 struct DynBody {
     bone: usize,
     lever: [f32; 3],
@@ -51,7 +72,7 @@ struct DynBody {
     group: u8,
     mask: u16,
     radius: f32,
-    damp: f32,
+    drag_base: f32,
     stiffness: f32,
     max_swing: f32,
     parent: i32,
@@ -62,6 +83,8 @@ struct Collider {
     offset: [f32; 3],
     radius: f32,
     group: u8,
+    mask: u16,
+    slot: i32,
 }
 
 fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -116,8 +139,8 @@ fn rotate_axis(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
 fn body_radius(body: &RigidBody, min_radius: f32) -> f32 {
     let r = match body.shape {
         0 => body.size[0].abs(),
-        1 => (body.size[0].abs() + body.size[1].abs() + body.size[2].abs()) / 6.0,
-        2 => body.size[0].abs().max(body.size[1].abs() * 0.5),
+        1 => (body.size[0].abs() + body.size[1].abs() + body.size[2].abs()) / 3.0,
+        2 => body.size[0].abs(),
         _ => 0.0,
     };
     r.max(min_radius)
@@ -133,6 +156,26 @@ pub(super) fn simulate(
     joints: &[Joint],
     colliders_enabled: bool,
     frame: f32,
+    pose_at: impl FnMut(f32) -> Result<(Vec<[f32; 3]>, Vec<Mat3>), String>,
+) -> Result<Vec<BodyMotion>, String> {
+    simulate_with(
+        bones,
+        bodies,
+        joints,
+        colliders_enabled,
+        frame,
+        |_| Settings::default(),
+        pose_at,
+    )
+}
+
+pub(super) fn simulate_with(
+    bones: &[Bone],
+    bodies: &[RigidBody],
+    joints: &[Joint],
+    colliders_enabled: bool,
+    frame: f32,
+    settings_at: impl Fn(f32) -> Settings,
     mut pose_at: impl FnMut(f32) -> Result<(Vec<[f32; 3]>, Vec<Mat3>), String>,
 ) -> Result<Vec<BodyMotion>, String> {
     let bone_count = bones.len();
@@ -154,7 +197,6 @@ pub(super) fn simulate(
         1.0
     };
     let min_radius = 0.01 * model_scale;
-    let gravity = -9.8 * model_scale * 0.5;
 
     // Map rigid body index -> dynamic slot.
     let mut body_slot = vec![-1i32; bodies.len()];
@@ -166,15 +208,17 @@ pub(super) fn simulate(
             continue;
         }
         let bone = body.bone as usize;
+        let offset = sub(body.pos, bones[bone].pos);
         if body.mode == 0 {
             if colliders_enabled && colliders.len() < MAX_COLLIDERS {
-                let offset = sub(body.pos, bones[bone].pos);
                 let radius = body_radius(body, min_radius);
                 colliders.push(Collider {
                     bone,
                     offset,
                     radius,
                     group: body.group,
+                    mask: body.mask,
+                    slot: -1,
                 });
             }
             continue;
@@ -183,7 +227,7 @@ pub(super) fn simulate(
             continue;
         }
         seen_bones[bone] = true;
-        let mut lever = sub(body.pos, bones[bone].pos);
+        let mut lever = offset;
         if len(lever) < 1e-5 {
             lever = bones[bone].tail;
         }
@@ -207,19 +251,34 @@ pub(super) fn simulate(
             }
             break;
         }
-        body_slot[bi] = dyns.len() as i32;
+        let radius = body_radius(body, min_radius);
+        let damp = (1.0 - body.lin_damp.clamp(0.0, 1.0) * 0.15).clamp(0.7, 0.999);
+        let drag_base = (1.0 - damp.sqrt()).clamp(0.02, 0.98);
+        let slot = dyns.len() as i32;
+        body_slot[bi] = slot;
         dyns.push(DynBody {
             bone,
             lever,
             mode: body.mode,
             group: body.group,
             mask: body.mask,
-            radius: body_radius(body, min_radius),
-            damp: (1.0 - body.lin_damp.clamp(0.0, 1.0) * 0.15).clamp(0.7, 0.999),
+            radius,
+            drag_base,
             stiffness,
             max_swing,
             parent,
         });
+        // Dynamic bodies also collide with other bodies (PMX dynamic colliders).
+        if colliders_enabled && colliders.len() < MAX_COLLIDERS {
+            colliders.push(Collider {
+                bone,
+                offset,
+                radius,
+                group: body.group,
+                mask: body.mask,
+                slot,
+            });
+        }
     }
     if dyns.is_empty() {
         return Ok(Vec::new());
@@ -252,7 +311,39 @@ pub(super) fn simulate(
         pos[i] = anchor;
         prev[i] = anchor;
     }
+    let mut collider_world: Vec<([f32; 3], f32, u8, u16, i32, usize)> =
+        Vec::with_capacity(colliders.len());
     for step in (start + 1)..=t {
+        let settings = settings_at(step as f32);
+        let stiffness_scale = if settings.stiffness.is_finite() {
+            settings.stiffness
+        } else {
+            1.0
+        };
+        let drag_scale = if settings.drag.is_finite() {
+            settings.drag
+        } else {
+            1.0
+        };
+        let gravity_scale = if settings.gravity.is_finite() {
+            settings.gravity
+        } else {
+            1.0
+        };
+        let wind_mag = if settings.wind_strength.is_finite() {
+            settings.wind_strength.clamp(0.0, 10.0)
+        } else {
+            0.0
+        };
+        let wind_rad = if settings.wind_dir_deg.is_finite() {
+            settings.wind_dir_deg.to_radians()
+        } else {
+            0.0
+        };
+        let wind_dir = [wind_rad.sin(), 0.0, wind_rad.cos()];
+        let time_sec = step as f32 / 30.0;
+        let gravity_mag = 9.8 * model_scale * 0.5;
+
         last = pose_at(step as f32)?;
         for i in 0..count {
             let d = &dyns[i];
@@ -260,10 +351,14 @@ pub(super) fn simulate(
             heads[i] = last.0[d.bone];
             anchors[i] = add(heads[i], arms[i]);
         }
-        let mut collider_world: Vec<([f32; 3], f32, u8)> = Vec::with_capacity(colliders.len());
+        collider_world.clear();
         for c in &colliders {
-            let center = add(last.0[c.bone], rotate(last.1[c.bone], c.offset));
-            collider_world.push((center, c.radius, c.group));
+            let center = if c.slot >= 0 && (c.slot as usize) < count {
+                pos[c.slot as usize]
+            } else {
+                add(last.0[c.bone], rotate(last.1[c.bone], c.offset))
+            };
+            collider_world.push((center, c.radius, c.group, c.mask, c.slot, c.bone));
         }
         for i in 0..count {
             let d = &dyns[i];
@@ -275,9 +370,23 @@ pub(super) fn simulate(
                 let pj = ps as usize;
                 target = add(anchor, sub(pos[pj], anchors[pj]));
             }
-            let vel = scale(sub(old_p, prev[i]), d.damp);
-            let spring = scale(sub(target, old_p), d.stiffness * DT2);
-            let grav = [0.0, gravity * DT2, 0.0];
+            let eff_drag = (d.drag_base * drag_scale).clamp(0.02, 0.98);
+            let keep = (1.0 - eff_drag).powf(2.0);
+            let eff_stiff = (d.stiffness * stiffness_scale).clamp(0.0, 200.0);
+            let vel = scale(sub(old_p, prev[i]), keep);
+            let spring = scale(sub(target, old_p), eff_stiff * DT2);
+            let mut ext = [0.0, -gravity_mag * gravity_scale, 0.0];
+            if wind_mag > 1e-4 {
+                let gust = 0.5
+                    + 0.5
+                        * (0.65 * (time_sec * 2.3 + i as f32 * 1.17).sin()
+                            + 0.35 * (time_sec * 5.1 + i as f32 * 0.73).sin());
+                let accel = wind_mag * (0.55 + 0.90 * gust) * 0.85 * gravity_mag / 0.25;
+                ext[0] += wind_dir[0] * accel;
+                ext[1] += wind_dir[1] * accel;
+                ext[2] += wind_dir[2] * accel;
+            }
+            let grav = scale(ext, DT2);
             let mut next = add(add(old_p, vel), add(spring, grav));
             // Joint angular limit relative to the animated arm.
             if len(arms[i]) > 1e-5 && len(sub(next, heads[i])) > 1e-5 {
@@ -302,8 +411,14 @@ pub(super) fn simulate(
                 }
             }
             let mut new_prev = old_p;
-            for &(center, radius, group) in &collider_world {
-                if d.group == group || (d.mask & (1u16 << group)) == 0 {
+            for &(center, radius, group, mask, slot, col_bone) in &collider_world {
+                if slot == i as i32 || col_bone == d.bone {
+                    continue;
+                }
+                if d.group >= 16 || group >= 16 || d.group == group {
+                    continue;
+                }
+                if (d.mask & (1u16 << group)) == 0 || (mask & (1u16 << d.group)) == 0 {
                     continue;
                 }
                 let r = radius + d.radius;

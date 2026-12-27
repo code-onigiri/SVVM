@@ -2,6 +2,25 @@ use super::{Arc, Clip, ClipKind, Mutex, Path, Project, SystemTime, TransformProp
 use serde_json::Value;
 use std::{collections::VecDeque, io::Read};
 
+#[path = "mesh3d/camera.rs"]
+mod camera;
+#[path = "mesh3d/deform.rs"]
+mod deform;
+#[path = "mesh3d/instances.rs"]
+mod instances;
+#[path = "mesh3d/material.rs"]
+mod material;
+#[path = "mesh3d/nodes.rs"]
+mod nodes;
+#[path = "mesh3d/parts.rs"]
+mod parts;
+#[path = "mesh3d/post.rs"]
+mod post;
+#[path = "mesh3d/projection.rs"]
+mod projection;
+#[path = "mesh3d/shading.rs"]
+mod shading;
+use material::Extra;
 #[path = "mesh3d/assets.rs"]
 mod assets;
 use assets::{Asset, Part, decode, sidecar};
@@ -26,8 +45,10 @@ pub(crate) use primitive::sample_f32;
 
 type Vertex = [f32; 10];
 type Mesh = Vec<Vertex>;
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Draw {
+    name: Arc<str>,
+    extra: Extra,
     mesh: Arc<Mesh>,
     uv: Arc<Vec<[f32; 2]>>,
     texture: Option<Arc<image::RgbaImage>>,
@@ -72,8 +93,52 @@ fn parameters(clip: &Clip) -> Option<(&Value, bool)> {
     Some((&shape.shape_parameter, primitive))
 }
 
+fn effects(clip: &Clip) -> impl Iterator<Item = (&str, &crate::document::YmmpOpaqueEffect)> {
+    clip.ymmp_opaque
+        .iter()
+        .flat_map(|m| &m.effects)
+        .filter_map(|entry| {
+            let e = &entry.value;
+            if !matches!(entry.field.as_str(), "VideoEffects" | "TachieFaceEffects")
+                || e["IsEnabled"] == false
+            {
+                return None;
+            }
+            let name = crate::ymmp::iyahon_type_name(e["$type"].as_str()?)?;
+            let kind = name
+                .strip_prefix("D3DEffect.Effects.")
+                .or_else(|| name.strip_prefix("CameraPath."))?;
+            matches!(
+                kind,
+                "CubeD3DVideoEffect"
+                    | "SphereD3DVideoEffect"
+                    | "ExtrusionD3DVideoEffect"
+                    | "D3DModifierVideoEffect"
+                    | "D3DMeshDeformVideoEffect"
+                    | "D3DRandomPlacementVideoEffect"
+                    | "ParticleD3DVideoEffect"
+                    | "D3DMaterialVideoEffect"
+                    | "D3DCenterPointVideoEffect"
+                    | "D3DCameraPathVideoEffect"
+                    | "D3DOutlineVideoEffect"
+                    | "D3DDepthOfFieldVideoEffect"
+                    | "D3DAtmosphereVideoEffect"
+            )
+            .then_some((kind, entry))
+        })
+}
+
 pub(super) fn matches(clip: &Clip) -> bool {
-    matches!(clip.kind, ClipKind::Image) && parameters(clip).is_some()
+    if clip.ymmp_opaque.is_none() {
+        return false;
+    }
+    if clip.ymmp_opaque.as_ref().is_some_and(|m| m.shape.is_some()) {
+        return matches!(clip.kind, ClipKind::Image) && parameters(clip).is_some();
+    }
+    !matches!(clip.kind, ClipKind::Audio)
+        && clip.layer_item.is_none()
+        && clip.transition.is_none()
+        && effects(clip).next().is_some()
 }
 
 fn tint(value: &Value) -> [f32; 4] {
@@ -99,6 +164,40 @@ fn same_asset(a: &Value, b: &Value) -> bool {
 }
 
 impl Renderer {
+    fn image(&mut self, path: &str, map: bool) -> Result<Option<Arc<image::RgbaImage>>, String> {
+        let file = Path::new(path);
+        let stamp = file
+            .metadata()
+            .and_then(|m| m.modified())
+            .map_err(|e| e.to_string())?;
+        if let Some((_, _, image)) = self
+            .images
+            .iter()
+            .find(|(p, t, _)| p == path && *t == stamp)
+        {
+            return Ok(Some(image.clone()));
+        }
+        let image = if map {
+            decode(&assets::read(file)?)?
+        } else if let Some(px) = super::decode(file, 4096) {
+            Arc::new(
+                image::RgbaImage::from_raw(px.width, px.height, px.data)
+                    .ok_or("Incomplete plane texture")?,
+            )
+        } else {
+            return Ok(None);
+        };
+        self.images
+            .push_front((path.to_owned(), stamp, image.clone()));
+        let mut bytes = 0;
+        self.images.truncate(24);
+        self.images.retain(|(_, _, i)| {
+            bytes += i.len();
+            bytes <= 64 << 20
+        });
+        Ok(Some(image))
+    }
+
     fn plane(
         &mut self,
         project: &Project,
@@ -124,36 +223,13 @@ impl Renderer {
         });
         static UV: LazyLock<Arc<Vec<[f32; 2]>>> =
             LazyLock::new(|| Arc::new(QUAD.iter().map(|v| [v[0] + 0.5, 0.5 - v[1]]).collect()));
-        let path = clip.source.as_deref().ok_or("Missing plane source")?;
-        let mut texture = None;
-        if matches!(clip.kind, ClipKind::Image) && Path::new(path).is_file() {
-            let stamp = std::fs::metadata(path)
-                .and_then(|m| m.modified())
-                .map_err(|e| e.to_string())?;
-            if let Some((_, _, img)) = self
-                .images
-                .iter()
-                .find(|(p, t, _)| p == path && *t == stamp)
-            {
-                texture = Some(img.clone());
-            } else if let Some(px) = super::decode(Path::new(path), 4096) {
-                let img = Arc::new(
-                    image::RgbaImage::from_raw(px.width, px.height, px.data)
-                        .ok_or("Incomplete plane texture")?,
-                );
-                texture = Some(img.clone());
-                self.images.push_front((path.to_owned(), stamp, img));
-                let mut bytes = 0;
-                self.images.truncate(24);
-                self.images.retain(|(_, _, i)| {
-                    bytes += i.len();
-                    bytes <= 64 << 20
-                });
+        let texture = match (&clip.kind, clip.source.as_deref()) {
+            (ClipKind::Image, Some(path)) if Path::new(path).is_file() && clip.shape.is_none() => {
+                self.image(path, false)?
             }
-        }
-        if matches!(clip.kind, ClipKind::Video) {
-            texture = self.videos.next(project, clip, frame, size);
-        }
+            (ClipKind::Video, _) => self.videos.next(project, clip, frame, size),
+            _ => None,
+        };
         let (texture, w, h) = if let Some(img) = texture {
             let (w, h) = (img.width() as f32, img.height() as f32);
             let fit = if clip.native_image_size {
@@ -174,6 +250,12 @@ impl Renderer {
         let at = |p| clip.value_at(p, frame);
         let scale = at(T::Scale) / 100.;
         Ok(Draw {
+            name: "Part_0".into(),
+            extra: Extra {
+                unit: 1.,
+                fps: project.frame_rate_num as f32 / project.frame_rate_den as f32,
+                ..Default::default()
+            },
             mesh: QUAD.clone(),
             uv: UV.clone(),
             texture: Some(texture),
@@ -276,7 +358,15 @@ impl Renderer {
         let vowels = self
             .audio
             .vowels(project, frame, shape, sample("LipSyncGain", 1.));
-        let mut draws = asset.pose(tick, looped, vowels)?;
+        let mut draws = asset.pose(
+            tick,
+            looped,
+            vowels,
+            shape,
+            local,
+            clip.duration_frames,
+            project.frame_rate_num as f32 / project.frame_rate_den as f32,
+        )?;
         let at = |p| clip.value_at(p, frame);
         let units = if model && shape["NormalizeSize"] == false {
             sample("UnitScale", 100.)
@@ -306,6 +396,11 @@ impl Renderer {
         }
         for d in &mut draws {
             d.params = params;
+            if solid && !embedded {
+                d.extra.unit = 150.;
+            }
+            d.extra.fps = project.frame_rate_num as f32 / project.frame_rate_den as f32;
+            d.extra.cull = shape["CullBackface"] == true;
             if solid || shape["OverrideMaterial"] == true {
                 d.material[0] = sample("Metallic", 0.).clamp(0., 1.);
                 d.material[1] = sample("Roughness", 0.5).clamp(0.04, 1.);
@@ -313,7 +408,25 @@ impl Renderer {
             d.material[2] = sample("AmbientIntensity", light[0]).clamp(0., 5.);
             d.material[3] = sample("ShadowStrength", light[1]).clamp(0., 1.);
         }
+        parts::apply(&mut draws, shape)?;
         Ok(draws)
+    }
+}
+
+// Resolve layer references against the unmodified pose. A references B and B
+// references A therefore never cause a recursive render.
+fn target_layers(value: &Value, layers: &mut std::collections::BTreeSet<u64>) {
+    if let Some(list) = value
+        .get("Modifiers")
+        .or_else(|| value.get("Items"))
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array())
+    {
+        for m in list {
+            if m["TargetSource"] == 0 || m["TargetSource"] == "SceneLayer" {
+                layers.insert(m["TargetLayer"].as_u64().unwrap_or(0));
+            }
+        }
     }
 }
 
@@ -333,21 +446,122 @@ fn render(
     let mut vertices = 0;
     let mut textures = std::collections::HashSet::new();
     let mut texture_bytes = 0;
-    let lighting = lighting::sample(project, frame, &mut renderer.environment)?;
+    let mut lighting = lighting::sample(project, frame, &mut renderer.environment)?;
+    let fps = project.frame_rate_num as f32 / project.frame_rate_den as f32;
+    let mut needed = std::collections::BTreeSet::new();
+    for clip in clips {
+        if let Some((shape, _)) = parameters(clip) {
+            let stack = &shape["ModifierStackData"];
+            if let Some(raw) = stack.as_str() {
+                if raw.contains("TargetLayer")
+                    && let Ok(data) =
+                        serde_json::from_str(raw.strip_prefix("IMOD1:").unwrap_or(raw))
+                {
+                    target_layers(&data, &mut needed)
+                }
+            } else {
+                target_layers(stack, &mut needed)
+            }
+        }
+        for (_, entry) in effects(clip) {
+            target_layers(&entry.value, &mut needed)
+        }
+    }
+    let mut targets = Vec::new();
+    let mut target_vertices = 0;
+    if !needed.is_empty() {
+        for track in project
+            .tracks
+            .iter()
+            .filter(|t| needed.contains(&t.id.saturating_sub(1)))
+        {
+            if let Some(c) = track.clips.iter().find(|c| {
+                !c.hidden
+                    && frame >= c.start_frame
+                    && frame - c.start_frame < c.duration_frames
+                    && parameters(c).is_some()
+            }) {
+                let pose = renderer.draw(
+                    project,
+                    c,
+                    frame,
+                    viewport,
+                    fade(c, frame, project),
+                    lighting.defaults,
+                )?;
+                target_vertices += pose.iter().map(|d| d.mesh.len()).sum::<usize>();
+                if target_vertices > 4_000_000 {
+                    return Err("Modifier target geometry exceeds scene limit".into());
+                }
+                targets.push((track.id.saturating_sub(1), pose));
+            }
+        }
+    }
     for clip in clips {
         let opacity = fade(clip, frame, project);
         let start = draws.len();
-        if matches(clip) {
-            draws.extend(
-                renderer
-                    .draw(project, clip, frame, viewport, opacity, lighting.defaults)
-                    .map_err(|e| format!("3D clip {}: {e}", clip.id))?,
-            );
+        let local = frame - clip.start_frame;
+        let duration = clip.duration_frames;
+        let mut item = if parameters(clip).is_some() {
+            renderer
+                .draw(project, clip, frame, viewport, opacity, lighting.defaults)
+                .map_err(|e| format!("3D clip {}: {e}", clip.id))?
         } else {
-            draws.push(renderer.plane(project, clip, frame, [w, h], opacity)?);
+            let mut plane = renderer.plane(project, clip, frame, [w, h], opacity)?;
+            if effects(clip).any(|(kind, _)| {
+                matches!(
+                    kind,
+                    "CubeD3DVideoEffect"
+                        | "SphereD3DVideoEffect"
+                        | "ExtrusionD3DVideoEffect"
+                        | "D3DMaterialVideoEffect"
+                        | "D3DMeshDeformVideoEffect"
+                        | "D3DModifierVideoEffect"
+                )
+            }) {
+                plane.params[2][3] = u8::from(clip.unlit) as f32;
+                plane.material = [0., 0.5, lighting.defaults[0], lighting.defaults[1]];
+            }
+            vec![plane]
+        };
+        if let Some(shape) = clip.ymmp_opaque.as_ref().and_then(|m| m.shape.as_ref()) {
+            let p = &shape.shape_parameter;
+            if !p["ModifierStackData"].is_null() && p["ModifierStackData"] != "" {
+                deform::apply_with(&mut item, p, local, duration, &targets, &shape.sources)?;
+            }
+            shading::apply(&mut item, p, local, duration, &shape.sources, fps)?;
         }
+        for (kind, entry) in effects(clip) {
+            let e = &entry.value;
+            match kind {
+                "CubeD3DVideoEffect" | "SphereD3DVideoEffect" | "ExtrusionD3DVideoEffect" => {
+                    projection::apply(&mut item, kind, e, local, duration)
+                }
+                "D3DModifierVideoEffect" | "D3DMeshDeformVideoEffect" => {
+                    deform::apply_with(&mut item, e, local, duration, &targets, &entry.sources)
+                }
+                "D3DRandomPlacementVideoEffect" | "ParticleD3DVideoEffect" => {
+                    instances::apply(&mut item, kind, e, local, duration, fps)
+                }
+                "D3DMaterialVideoEffect" => {
+                    material::apply(renderer, &mut item, entry, local, duration).and_then(|_| {
+                        shading::apply(&mut item, e, local, duration, &entry.sources, fps)
+                    })
+                }
+                "D3DCenterPointVideoEffect" => {
+                    camera::apply(&mut item, kind, e, local, duration, fps)
+                }
+                "D3DCameraPathVideoEffect" => continue,
+                _ => lighting.post.apply(kind, e, local, duration),
+            }
+            .map_err(|e| format!("3D clip {} {kind}: {e}", clip.id))?;
+        }
+        draws.append(&mut item);
         vertices += draws[start..].iter().map(|d| d.mesh.len()).sum::<usize>();
-        for tex in draws[start..].iter().filter_map(|d| d.texture.as_ref()) {
+        for tex in draws[start..]
+            .iter()
+            .flat_map(|d| d.texture.iter().chain(d.extra.maps.iter().flatten()))
+        {
             if textures.insert(Arc::as_ptr(tex)) {
                 texture_bytes += tex.len();
             }
@@ -355,6 +569,29 @@ fn render(
         if vertices > 4_000_000 || draws.len() > 4096 || texture_bytes > 256 << 20 {
             return Err("3D scene exceeds the draw budget".into());
         }
+    }
+    if let Some((clip, entry)) = project
+        .tracks
+        .iter()
+        .filter(|t| t.visible)
+        .flat_map(|t| &t.clips)
+        .filter(|c| {
+            !c.hidden && c.start_frame <= frame && frame - c.start_frame < c.duration_frames
+        })
+        .find_map(|c| {
+            effects(c)
+                .find(|(k, _)| *k == "D3DCameraPathVideoEffect")
+                .map(|(_, e)| (c, e))
+        })
+    {
+        camera::scene(
+            &mut draws,
+            &mut lighting,
+            &entry.value,
+            frame - clip.start_frame,
+            clip.duration_frames,
+            fps,
+        )?;
     }
     draws.sort_by(|a, b| a.params[0][2].total_cmp(&b.params[0][2]));
     if renderer.gpu.is_none() {
@@ -392,6 +629,7 @@ mod tests {
             c.unlit = true;
             c.ymmp_opaque = Some(Box::new(YmmpOpaque {
                 shape: Some(Box::new(YmmpOpaqueShape {
+                    sources:Default::default(),
                     shape_type2: "Iyahon_D3D11Renderer_Core.Model3D.D3DPrimitiveShapePlugin, Iyahon_D3D11Renderer_Core".into(),
                     shape_parameter: serde_json::json!({"ShapeKind":13, "BaseColor":color, "LocalRotY":angle, "ModelScale":30}),
                     shape_type: None,

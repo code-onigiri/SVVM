@@ -877,7 +877,7 @@ mod tests {
         clip.start_frame = 2;
         clip.duration_frames = 10;
         clip.ymmp_opaque = Some(Box::new(YmmpOpaque {
-            shape: Some(Box::new(YmmpOpaqueShape {
+            shape: Some(Box::new(YmmpOpaqueShape { sources: Default::default(),
                 shape_type2: "Iyahon_D3D11Renderer_Core.Model3D.D3DPrimitiveShapePlugin, Iyahon_D3D11Renderer_Core".into(),
                 shape_parameter: serde_json::json!({
                     "ShapeKind": 13,
@@ -926,7 +926,7 @@ mod tests {
         let clip = &mut project.tracks[0].clips[0];
         let clip_id = clip.id;
         clip.ymmp_opaque = Some(Box::new(YmmpOpaque {
-            shape: Some(Box::new(YmmpOpaqueShape {
+            shape: Some(Box::new(YmmpOpaqueShape { sources: Default::default(),
                 shape_type2: "Iyahon_D3D11Renderer_Core.Model3D.D3DPrimitiveShapePlugin, Iyahon_D3D11Renderer_Core".into(),
                 shape_parameter: serde_json::json!({
                     "ShapeKind": 13,
@@ -973,7 +973,7 @@ mod tests {
         });
         let mut item = clip(77, "cube", 0, 10, ClipKind::Image);
         item.ymmp_opaque = Some(Box::new(YmmpOpaque {
-            shape: Some(Box::new(YmmpOpaqueShape {
+            shape: Some(Box::new(YmmpOpaqueShape { sources: Default::default(),
                 shape_type2: "Iyahon_D3D11Renderer_Core.Model3D.D3DPrimitiveShapePlugin, Iyahon_D3D11Renderer_Core".into(),
                 shape_parameter: serde_json::json!({"ShapeKind": 13}),
                 shape_type: None,
