@@ -15,6 +15,7 @@
 !/screenshots/
 /screenshots/*
 !/screenshots/timeline.png
+!/screenshots/nodes.png
 !/screenshots/captions.png
 !/screenshots/export.png
 !/screenshots/demo.gif

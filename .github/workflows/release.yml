@@ -60,7 +60,10 @@ jobs:
           cargo test --locked -p svvm_core -p svvm_native_sdk -p svvm_native_commentary
           cargo test --release --locked --workspace -- \
             tracking:: array_shapes:: scopes:: profiles:: profile_ui:: dock:: menu_ui:: workspace_round_trip_and_corrupt_fallback inspector_is_owned_by_its_v3_plugin validation_reports_an_inspector plugin_tool_contract_is_explicit exo:: plugins::native:: plugins::registry:: plugins::bundled:: plugins::catalog:: native_menu:: shortcuts:: hardware::tests encoder_option_tests \
-            voice::tests::style_choices_use_engine_identity_and_only_spoken_styles project_open::tests::
+            voice::tests::style_choices_use_engine_identity_and_only_spoken_styles project_open::tests:: recovery::tests:: \
+            live_formula_tracks_local_frame_index_and_connected_values indexed_letters_use_local_time_and_distinct_texture_regions \
+            graph_links_reject_cycles disabled_provider_is_absent_from_tools_and_batch_steps package_sets_are_unique \
+            renaming_an_active_child_keeps_root item_color_survives_native_save_ymmp_roundtrip
           svvm=target/release/svvm
           "$svvm" --help
           cat > "$RUNNER_TEMP/input.json" <<'EOF'
@@ -118,10 +121,13 @@ jobs:
           cat > notes.md <<EOF
           Linux x86-64 と macOS Apple Silicon 向けのプレビュー版です。元のプロジェクトと素材はバックアップし、コピーでお試しください。SVVM は YMM4 非公式の動画編集ソフトです。
 
-          ### v0.6.0 の主な変更
-          - macOS 版を追加。ネイティブメニュー、Dock アイコン、ショートカットに対応。Linux と macOS でシステムの外観に追従できます。
-          - AviUtl の EXO・.object・AUP・AUP2 の一部を取り込み、字幕を別名保存できます。すべての効果を変換できるわけではありません。
-          - VOICEVOX の streaming_talk 話者に対応し、外部ツール用のプラグインカタログを追加しました。
+          ### v$version の主な変更
+          - 「ツール」からノードエディターと3D設定を開けます。キャンバスと各設定を別々に配置し、別ウィンドウでも編集できます。
+          - ノードで文字ごとの出現タイミングをずらしたり、数式の計算結果を再生位置に合わせて確認したりできます。
+          - 3Dモデルの配置、マテリアル、リグ、モーフ、アニメーションの編集に対応しました。
+          - 編集機能を標準プラグイン単位で切り替えられます。更新時は実行ファイルだけでなく、同梱のプラグインも一緒に更新してください。
+
+          YMM4・AviUtl・Iyahon のデータは一部のみ対応します。元のアプリのプラグインをそのまま実行する機能ではありません。
 
           ### macOS 15 以降（Apple Silicon）
           1. Homebrew で \`brew install ffmpeg-full fontconfig\` を実行します。FFmpeg は同梱していません。
