@@ -194,7 +194,12 @@ impl Output {
     }
 }
 
-struct LastFrame {
+enum LastFrame {
+    Captions(Vec<u8>, svvm_core::render::Bgra),
+    Composite(CompositeFrame),
+}
+
+struct CompositeFrame {
     size: (u32, u32),
     background: u32,
     vertices: Vec<[Vertex; 4]>,
@@ -480,24 +485,30 @@ fn upload(gpu: &Gpu, pixels: &Pixels, format: wgpu::TextureFormat) -> wgpu::Bind
     })
 }
 
-fn static_caption(clip: &Clip) -> bool {
+fn static_ink(clip: &Clip) -> bool {
     clip.is_caption() && !clip.has_text_animation()
         && clip.text_style.as_ref().is_none_or(|s| !s.typewriter() && !s.split_by_character)
-        && clip.position_x_keyframes.is_empty() && clip.position_y_keyframes.is_empty()
-        && clip.scale_keyframes.is_empty() && clip.rotation_keyframes.is_empty()
-        && clip.opacity_keyframes.is_empty() && clip.z_keyframes.is_empty()
         && crate::caption_tags::for_render(clip).is_none()
 }
 
-fn caption_texture(compositor: &Compositor, project: &Project, clip: &Clip, frame: u64, playing: bool) -> Option<Arc<ResidentTexture>> {
-    // static_caption excludes animated or timed ink. Repeated lines share
-    // pixels even when the clip IDs, timestamps and review notes differ.
-    let key = serde_json::to_vec(&(
-        (project.width, project.height),
+fn static_caption(clip: &Clip) -> bool {
+    static_ink(clip)
+        && clip.position_x_keyframes.is_empty() && clip.position_y_keyframes.is_empty()
+        && clip.scale_keyframes.is_empty() && clip.rotation_keyframes.is_empty()
+        && clip.opacity_keyframes.is_empty() && clip.z_keyframes.is_empty()
+}
+
+// Only static ink: IDs, timestamps and review notes do not change pixels.
+fn caption_key(clip: &Clip) -> impl serde::Serialize + '_ {
+    (
         (&clip.name, &clip.text_style, &clip.decorations),
         (clip.position_x, clip.position_y, clip.scale, clip.rotation, clip.opacity,
-            clip.flip_horizontal, &clip.depth),
-    )).ok()?;
+            clip.flip_horizontal, &clip.depth, clip.always_on_top),
+    )
+}
+
+fn caption_texture(compositor: &Compositor, project: &Project, clip: &Clip, frame: u64, playing: bool) -> Option<Arc<ResidentTexture>> {
+    let key = serde_json::to_vec(&(project.width, project.height, caption_key(clip))).ok()?;
     resident_texture(compositor, TextureKey::Caption(key), None, || {
         let (width, height, data) = crate::export::caption_bgra(project, clip, frame, playing).ok()?;
         (data.len() == width as usize * height as usize * 4).then_some(Pixels { width, height, data })
@@ -570,8 +581,29 @@ pub(super) fn render_bgra(
             active.push((clip, projection, clip.draw_z(frame)));
         }
     }
-    if active.is_empty() {
-        return None;
+    let first = active.first()?.0;
+    // Synchronized captions change together. Draw them in one FFmpeg pass,
+    // retaining the result across play/pause like the usual texture path.
+    if active.len() > 1 && active.iter().all(|(clip, _, _)| {
+        clip.is_caption() && clip.start_frame == first.start_frame && clip.duration_frames == first.duration_frames
+    }) {
+        let mut key = serde_json::to_vec(&(project.width, project.height, project.background_argb)).ok()?;
+        for (clip, _, _) in &active {
+            serde_json::to_writer(&mut key, &caption_key(clip)).ok()?;
+        }
+        if let Some(LastFrame::Captions(old, pixels)) = preview.last.lock().ok()?.as_ref()
+            && *old == key
+        {
+            return Some(pixels.clone());
+        }
+        let mut layer = crate::document::empty_timeline(
+            "Captions".into(), [project.width, project.height], [project.frame_rate_num, project.frame_rate_den],
+            project.background_argb, project.audio_sample_rate,
+        );
+        layer.tracks[0].clips = active.into_iter().map(|(clip, _, _)| clip.clone()).collect();
+        let pixels = svvm_renderer::preview_bgra(&layer, 0, frame, playing).ok()?;
+        *preview.last.lock().ok()? = Some(LastFrame::Captions(key, pixels.clone()));
+        return Some(pixels);
     }
     let limit = preview.gpu.as_ref().map_or(8192, |gpu| gpu.device.limits().max_texture_dimension_2d);
     let preview_scale = (1280. / project.width as f64)
@@ -684,7 +716,7 @@ pub(super) fn render_bgra(
     let mut last = preview.last.lock().ok()?;
     let size = (output_width, output_height);
     let mut alternate = None;
-    if let Some(cached) = last.as_mut()
+    if let Some(LastFrame::Composite(cached)) = last.as_mut()
         && cached.size == size
         && cached.background == background
         && cached.vertices == vertices
@@ -698,19 +730,21 @@ pub(super) fn render_bgra(
             std::mem::swap(&mut cached.current, other);
             return Some((output_width, output_height, cached.current.target.pixels()));
         }
-        // Open/closed mouths alternate textures on the same quads. Keep one
-        // extra CPU result (at most 1280 × 720 × 4 bytes), never a GPU target.
-        if preview.gpu.is_none() {
-            alternate = last.take().map(|frame| frame.current);
+        // Keep one extra CPU result for alternating mouth poses, never a GPU target.
+        if preview.gpu.is_none() && let Some(LastFrame::Composite(frame)) = last.take() {
+            alternate = Some(frame.current);
         }
     }
 
     // Check out the target exclusively. A concurrent preview can draw without
     // waiting for our device poll, and a failed mapping is never reused.
-    let previous = last.take();
+    let previous = match last.take() {
+        Some(LastFrame::Composite(frame)) if frame.size == size => Some(frame.current.target),
+        _ => None,
+    };
     drop(last);
     let target = if let Some(gpu) = &preview.gpu {
-        let mut target = match previous.filter(|c| c.size == size).map(|c| c.current.target) {
+        let mut target = match previous {
             Some(Output::Hardware(target)) => target,
             _ => target::Target::new(gpu, output_width, output_height),
         };
@@ -723,10 +757,10 @@ pub(super) fn render_bgra(
     #[cfg(test)]
     preview.draws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pixels = target.pixels();
-    *preview.last.lock().ok()? = Some(LastFrame {
+    *preview.last.lock().ok()? = Some(LastFrame::Composite(CompositeFrame {
         size, background, vertices, alternate,
         current: Draw { target, textures: textures.iter().map(Arc::downgrade).collect() },
-    });
+    }));
     Some((output_width, output_height, pixels))
 }
 
@@ -769,6 +803,22 @@ mod tests {
         assert!(small.height < second.height);
         line.position_x = 20.;
         assert_eq!(render(&line).origin[0], small.origin[0] + 20);
+    }
+
+    #[test]
+    fn simultaneous_captions_match_the_single_pass_renderer() {
+        use crate::document::{clip, empty_timeline};
+        let mut project = empty_timeline("Captions".into(), [320, 180], [30, 1], 0xff183040, 48000);
+        let mut top = clip(1, "上", 3, 20, ClipKind::Text);
+        top.position_y = -36.;
+        let mut bottom = clip(2, "下", 3, 20, ClipKind::Text);
+        bottom.position_y = 36.;
+        project.tracks[0].clips = vec![top, bottom];
+        let expected = svvm_renderer::preview_bgra(&project, 0, 5, false).unwrap();
+        assert!(render_bgra(&project, 0, 5, false).unwrap() == expected);
+        assert!(render_bgra(&project, 0, 6, true).unwrap() == expected);
+        project.background_argb = 0xff804020;
+        assert!(render_bgra(&project, 0, 6, true).unwrap() != expected);
     }
 
     #[test]

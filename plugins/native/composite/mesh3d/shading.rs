@@ -717,24 +717,18 @@ struct Eval<'a> {
     time: EvalTime,
     res: u32,
     wire: f32,
-    cache: HashMap<(i32, String, u32, u32, u32), [f32; 4]>,
+    cache: HashMap<(i32, &'a str, u32, u32, u32), [f32; 4]>,
     stack: Vec<i32>,
 }
 
 impl<'a> Eval<'a> {
-    fn output(&mut self, id: i32, sock: &str, u: f32, v: f32) -> ([f32; 4], Kind) {
+    fn output(&mut self, id: i32, sock: &'a str, u: f32, v: f32) -> ([f32; 4], Kind) {
         let g = self.g;
         let Some(node) = g.node(id) else {
             return ([0.0; 4], Kind::Float);
         };
         let kind = out_kind(node.kind, sock);
-        let key = (
-            id,
-            sock.to_owned(),
-            u.to_bits(),
-            v.to_bits(),
-            self.wire.to_bits(),
-        );
+        let key = (id, sock, u.to_bits(), v.to_bits(), self.wire.to_bits());
         if let Some(v) = self.cache.get(&key) {
             return (*v, kind);
         }
@@ -750,8 +744,7 @@ impl<'a> Eval<'a> {
     fn float_in(&mut self, node: &Node, sock: &str, default: f32, u: f32, v: f32) -> f32 {
         let g = self.g;
         if let Some(l) = g.link(node.id, sock) {
-            let (from, fs) = (l.from, l.from_sock.clone());
-            let (val, kind) = self.output(from, &fs, u, v);
+            let (val, kind) = self.output(l.from, l.from_sock.as_str(), u, v);
             if kind == Kind::Color {
                 luma(val)
             } else {
@@ -764,8 +757,7 @@ impl<'a> Eval<'a> {
     fn color_in(&mut self, node: &Node, sock: &str, default: [f32; 4], u: f32, v: f32) -> [f32; 4] {
         let g = self.g;
         if let Some(l) = g.link(node.id, sock) {
-            let (from, fs) = (l.from, l.from_sock.clone());
-            let (val, kind) = self.output(from, &fs, u, v);
+            let (val, kind) = self.output(l.from, l.from_sock.as_str(), u, v);
             if kind == Kind::Float {
                 [val[0], val[0], val[0], 1.0]
             } else {
@@ -785,8 +777,7 @@ impl<'a> Eval<'a> {
     ) -> [f32; 3] {
         let g = self.g;
         if let Some(l) = g.link(node.id, sock) {
-            let (from, fs) = (l.from, l.from_sock.clone());
-            let (val, _) = self.output(from, &fs, u, v);
+            let (val, _) = self.output(l.from, l.from_sock.as_str(), u, v);
             [val[0], val[1], val[2]]
         } else {
             default
@@ -797,8 +788,7 @@ impl<'a> Eval<'a> {
         let Some(l) = g.link(node.id, sock) else {
             return [0.0, 0.0, 1.0];
         };
-        let (from, fs) = (l.from, l.from_sock.clone());
-        let (val, kind) = self.output(from, &fs, u, v);
+        let (val, kind) = self.output(l.from, l.from_sock.as_str(), u, v);
         if kind == Kind::Float {
             return [0.0, 0.0, 1.0];
         }
@@ -809,7 +799,8 @@ impl<'a> Eval<'a> {
         let Some(l) = g.link(to, sock) else {
             return Surface::default();
         };
-        let (from, from_sock) = (l.from, l.from_sock.clone());
+        let from = l.from;
+        let from_sock = l.from_sock.as_str();
         let Some(src) = g.node(from) else {
             return Surface::default();
         };
@@ -897,7 +888,7 @@ impl<'a> Eval<'a> {
                 }
             }
             _ => {
-                let (val, _) = self.output(from, &from_sock, u, v);
+                let (val, _) = self.output(from, from_sock, u, v);
                 let e = [val[0].max(0.0), val[1].max(0.0), val[2].max(0.0)];
                 Surface {
                     base: [0.0, 0.0, 0.0, 1.0],
@@ -1266,10 +1257,11 @@ impl<'a> Eval<'a> {
                 if strength <= 1e-4 || distance <= 1e-5 {
                     return [base_n[0], base_n[1], base_n[2], 0.0];
                 }
-                let (from, fs) = (h.from, h.from_sock.clone());
+                let from = h.from;
+                let fs = h.from_sock.as_str();
                 let eps = 1.0 / self.res as f32;
                 let eval_h = |this: &mut Eval<'a>, su: f32, sv: f32| {
-                    let (hv, kind) = this.output(from, &fs, su, sv);
+                    let (hv, kind) = this.output(from, fs, su, sv);
                     if kind == Kind::Color { luma(hv) } else { hv[0] }
                 };
                 let hl = eval_h(self, u - eps, v);

@@ -7,6 +7,7 @@
 mod scene;
 use super::*;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 const MAX_SOURCE: usize = 4 << 20;
@@ -88,6 +89,26 @@ fn nk(key: &str) -> String {
         .filter(|c| !matches!(c, '_' | '-' | ' '))
         .flat_map(char::to_lowercase)
         .collect()
+}
+// Keep short ASCII sockets on the stack during per-vertex evaluation.
+fn nk_cow<'a>(key: &'a str, buf: &'a mut [u8]) -> Cow<'a, str> {
+    if key.len() > buf.len() || !key.is_ascii() {
+        return Cow::Owned(nk(key));
+    }
+    let mut len = 0;
+    for byte in key.bytes() {
+        if matches!(byte, b'_' | b'-' | b' ') { continue; }
+        buf[len] = byte.to_ascii_lowercase();
+        len += 1;
+    }
+    Cow::Borrowed(std::str::from_utf8(&buf[..len]).unwrap())
+}
+
+#[test]
+fn socket_lookup_matches_import_normalization() {
+    for key in ["Scale", "sourceposition", "A B_c-d", "İ幅", "ThisSocketNameIsLongerThanThirtyTwoBytes"] {
+        assert_eq!(nk_cow(key, &mut [0; 32]), nk(key));
+    }
 }
 fn rmul(v: V3, m: M3) -> V3 {
     [
@@ -579,7 +600,7 @@ struct Node {
 }
 struct Graph {
     nodes: HashMap<i32, Node>,
-    in_links: HashMap<(i32, String), (i32, String)>,
+    in_links: HashMap<i32, HashMap<String, (i32, String)>>,
     to_links: HashMap<i32, Vec<(i32, String)>>,
     out_sockets: HashMap<i32, Vec<String>>,
 }
@@ -730,7 +751,7 @@ fn parse_graph(data: &Value) -> Result<Option<Graph>, String> {
         nodes.insert(id, Node { id, kind, label, p });
     }
     let (mut in_links, mut to_links, mut out_sockets): (
-        HashMap<_, _>,
+        HashMap<i32, HashMap<String, (i32, String)>>,
         HashMap<i32, Vec<(i32, String)>>,
         HashMap<i32, Vec<String>>,
     ) = (HashMap::new(), HashMap::new(), HashMap::new());
@@ -753,10 +774,11 @@ fn parse_graph(data: &Value) -> Result<Option<Graph>, String> {
             continue;
         };
         let (fs, ts) = (nk(fs), nk(ts));
-        if in_links.contains_key(&(to_id, ts.clone())) {
+        let inputs = in_links.entry(to_id).or_default();
+        if inputs.contains_key(&ts) {
             continue;
         }
-        in_links.insert((to_id, ts), (from_id, fs.clone()));
+        inputs.insert(ts, (from_id, fs.clone()));
         to_links
             .entry(to_id)
             .or_default()
@@ -783,7 +805,10 @@ fn num_f32(v: &Value) -> Option<f32> {
 }
 impl Node {
     fn raw(&self, key: &str) -> Option<&Value> {
-        self.p.get(&nk(key))
+        if self.p.is_empty() { return None; }
+        let mut buf = [0; 32];
+        let key = nk_cow(key, &mut buf);
+        self.p.get(&*key)
     }
     fn f32(&self, key: &str, d: f32) -> f32 {
         self.raw(key).and_then(num_f32).unwrap_or(d)
@@ -830,11 +855,14 @@ impl Node {
         }
     }
     fn str(&self, key: &str, d: &str) -> String {
+        self.str_ref(key, d).into_owned()
+    }
+    fn str_ref<'a>(&'a self, key: &str, d: &'a str) -> Cow<'a, str> {
         match self.raw(key) {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Number(n)) => n.to_string(),
-            Some(Value::Bool(b)) => b.to_string(),
-            _ => d.to_string(),
+            Some(Value::String(s)) => Cow::Borrowed(s),
+            Some(Value::Number(n)) => Cow::Owned(n.to_string()),
+            Some(Value::Bool(b)) => Cow::Owned(b.to_string()),
+            _ => Cow::Borrowed(d),
         }
     }
 }
@@ -1053,23 +1081,25 @@ struct Ctx<'a> {
     paths: HashMap<i32, (V3, V3)>,
     graph: &'a Graph,
     input: Geo,
-    cache: HashMap<(i32, String), Geo>,
+    cache: HashMap<i32, HashMap<String, Geo>>,
     time: Time,
     budget: Cell<usize>,
     field_calls: Cell<usize>,
     sampling: bool,
 }
 fn has_link(ctx: &Ctx, id: i32, sock: &str) -> bool {
-    ctx.graph.in_links.contains_key(&(id, nk(sock)))
+    link_of(ctx, id, sock).is_some()
 }
 fn link_of<'a>(ctx: &'a Ctx, id: i32, sock: &str) -> Option<&'a (i32, String)> {
-    ctx.graph.in_links.get(&(id, nk(sock)))
+    let inputs = ctx.graph.in_links.get(&id)?;
+    inputs.get(nk_cow(sock, &mut [0; 32]).as_ref())
 }
 fn input_geo(ctx: &Ctx, id: i32, sock: &str) -> Geo {
     match link_of(ctx, id, sock) {
         Some((fid, fs)) => ctx
             .cache
-            .get(&(*fid, fs.clone()))
+            .get(fid)
+            .and_then(|out| out.get(fs))
             .cloned()
             .unwrap_or_default(),
         None => Geo::default(),
@@ -1079,8 +1109,9 @@ fn fi(ctx: &Ctx, node: &Node, sock: &str, f: FC, d: i32) -> f32 {
     match link_of(ctx, node.id, sock) {
         Some((id, s)) => eval_f32(ctx, *id, s, f, d + 1),
         None => {
-            let k = nk(sock);
-            node.f32(&k, df(node.kind, &k))
+            let mut buf = [0; 32];
+            let k = nk_cow(sock, &mut buf);
+            node.f32(k.as_ref(), df(node.kind, k.as_ref()))
         }
     }
 }
@@ -1088,8 +1119,9 @@ fn ii(ctx: &Ctx, node: &Node, sock: &str, f: FC, d: i32) -> i32 {
     match link_of(ctx, node.id, sock) {
         Some((id, s)) => eval_f32(ctx, *id, s, f, d + 1).round() as i32,
         None => {
-            let k = nk(sock);
-            node.i32(&k, di(node.kind, &k))
+            let mut buf = [0; 32];
+            let k = nk_cow(sock, &mut buf);
+            node.i32(k.as_ref(), di(node.kind, k.as_ref()))
         }
     }
 }
@@ -1097,8 +1129,9 @@ fn bi(ctx: &Ctx, node: &Node, sock: &str, f: FC, d: i32) -> bool {
     match link_of(ctx, node.id, sock) {
         Some((id, s)) => eval_f32(ctx, *id, s, f, d + 1) >= 0.5,
         None => {
-            let k = nk(sock);
-            node.bool(&k, db(node.kind, &k))
+            let mut buf = [0; 32];
+            let k = nk_cow(sock, &mut buf);
+            node.bool(k.as_ref(), db(node.kind, k.as_ref()))
         }
     }
 }
@@ -1106,8 +1139,9 @@ fn vi(ctx: &Ctx, node: &Node, sock: &str, f: FC, d: i32) -> V3 {
     match link_of(ctx, node.id, sock) {
         Some((id, s)) => eval_vec(ctx, *id, s, f, d + 1),
         None => {
-            let k = nk(sock);
-            node.vec(&k, dv(node.kind, &k))
+            let mut buf = [0; 32];
+            let k = nk_cow(sock, &mut buf);
+            node.vec(k.as_ref(), dv(node.kind, k.as_ref()))
         }
     }
 }
@@ -1215,7 +1249,7 @@ fn vecmath(ctx: &Ctx, node: &Node, f: FC, d: i32) -> (V3, f32) {
         vi(ctx, node, "B", f, d),
         fi(ctx, node, "Scale", f, d),
     );
-    match node.str("Op", "Add").as_str() {
+    match node.str_ref("Op", "Add").as_ref() {
         "Subtract" => (vs(a, b), 0.),
         "Multiply" => (vp(a, b), 0.),
         "Scale" => (vm(a, sc), 0.),
@@ -1349,8 +1383,8 @@ fn wave_s(ctx: &Ctx, node: &Node, f: FC, d: i32) -> f32 {
         fi(ctx, node, "Distortion", f, d),
         fi(ctx, node, "PhaseOffset", f, d),
     );
-    let dir = node.str("Direction", "X");
-    let prof = node.str("Profile", "Sin");
+    let dir = node.str_ref("Direction", "X");
+    let prof = node.str_ref("Profile", "Sin");
     let mut coord = if dir.eq_ignore_ascii_case("Y") {
         p[1]
     } else if dir.eq_ignore_ascii_case("Z") {
@@ -1385,7 +1419,7 @@ fn voro_s(ctx: &Ctx, node: &Node, f: FC, d: i32) -> f32 {
 }
 fn linked_geo<'a>(ctx: &'a Ctx, id: i32, sock: &str) -> Option<&'a Geo> {
     let (fid, fs) = link_of(ctx, id, sock)?;
-    ctx.cache.get(&(*fid, fs.clone()))
+    ctx.cache.get(fid)?.get(fs)
 }
 fn geo_bounds(geo: &Geo) -> (V3, V3) {
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -1539,7 +1573,7 @@ fn qslerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 fn align_euler(ctx: &Ctx, node: &Node, f: FC, depth: i32) -> V3 {
     let dir = vi(ctx, node, "Vector", f, depth);
     let factor = fi(ctx, node, "Factor", f, depth).clamp(0., 1.);
-    let src_axis = match node.str("Axis", "Y").as_str() {
+    let src_axis = match node.str_ref("Axis", "Y").as_ref() {
         "X" => UX,
         "Z" => UZ,
         _ => UY,
@@ -1615,8 +1649,8 @@ fn ramp_stops(raw: &str) -> Vec<RampStop> {
 }
 fn color_ramp(ctx: &Ctx, node: &Node, f: FC, depth: i32) -> (f32, V3) {
     let fac = fi(ctx, node, "Fac", f, depth);
-    let stops = ramp_stops(&node.str("RampStops", ""));
-    let interp = node.str("Interpolation", "Linear");
+    let stops = ramp_stops(&node.str_ref("RampStops", ""));
+    let interp = node.str_ref("Interpolation", "Linear");
     let ff = fac.clamp(0., 1.);
     let first = &stops[0];
     if ff <= first.pos || stops.len() == 1 {
@@ -1785,7 +1819,7 @@ fn eval_f32(ctx: &Ctx, id: i32, socket: &str, f: FC, depth: i32) -> f32 {
             }
         }
         600 => math_op(
-            &node.str("Op", "Add"),
+            &node.str_ref("Op", "Add"),
             fi(ctx, node, "A", f, depth),
             fi(ctx, node, "B", f, depth),
         ),
@@ -1826,7 +1860,7 @@ fn eval_f32(ctx: &Ctx, id: i32, socket: &str, f: FC, depth: i32) -> f32 {
                 fi(ctx, node, "B", f, depth),
                 fi(ctx, node, "Epsilon", f, depth).max(0.),
             );
-            let ok = match node.str("Op", "Greater").as_str() {
+            let ok = match node.str_ref("Op", "Greater").as_ref() {
                 "GreaterEqual" => a >= b - eps,
                 "Less" => a < b,
                 "LessEqual" => a <= b + eps,
@@ -1841,7 +1875,7 @@ fn eval_f32(ctx: &Ctx, id: i32, socket: &str, f: FC, depth: i32) -> f32 {
             if bi(ctx, node, "Clamp", f, depth) {
                 factor = factor.clamp(0., 1.);
             }
-            if node.str("DataType", "Float").eq_ignore_ascii_case("Vector") || socket == "vecresult"
+            if node.str_ref("DataType", "Float").eq_ignore_ascii_case("Vector") || socket == "vecresult"
             {
                 avg(vl3(
                     vi(ctx, node, "VecA", f, depth),
@@ -1858,7 +1892,7 @@ fn eval_f32(ctx: &Ctx, id: i32, socket: &str, f: FC, depth: i32) -> f32 {
         }
         609 => {
             let (a, b) = (bi(ctx, node, "A", f, depth), bi(ctx, node, "B", f, depth));
-            let r = match node.str("Op", "And").as_str() {
+            let r = match node.str_ref("Op", "And").as_ref() {
                 "Or" => a || b,
                 "Not" => !a,
                 "Xor" => a ^ b,
@@ -1974,7 +2008,7 @@ fn eval_vec(ctx: &Ctx, id: i32, socket: &str, f: FC, depth: i32) -> V3 {
             if bi(ctx, node, "Clamp", f, depth) {
                 factor = factor.clamp(0., 1.);
             }
-            if node.str("DataType", "Float").eq_ignore_ascii_case("Vector") || socket == "vecresult"
+            if node.str_ref("DataType", "Float").eq_ignore_ascii_case("Vector") || socket == "vecresult"
             {
                 vl3(
                     vi(ctx, node, "VecA", f, depth),
@@ -2896,7 +2930,7 @@ fn delete_geometry(ctx: &Ctx, node: &Node, mut geo: Geo, f: FC, d: i32) -> Geo {
     }
     let has_sel = has_link(ctx, node.id, "Selection");
     let def_sel = bi(ctx, node, "Selection", f, d);
-    let point_domain = node.str("Domain", "Face").eq_ignore_ascii_case("Point");
+    let point_domain = node.str_ref("Domain", "Face").eq_ignore_ascii_case("Point");
     if !point_domain {
         let mut out = Geo {
             mats: geo.mats.clone(),
@@ -2992,7 +3026,7 @@ fn separate_geometry(ctx: &Ctx, node: &Node, mut geo: Geo, f: FC, d: i32, want_s
     }
     let has_sel = has_link(ctx, node.id, "Selection");
     let def_sel = bi(ctx, node, "Selection", f, d);
-    let point_domain = node.str("Domain", "Face").eq_ignore_ascii_case("Point");
+    let point_domain = node.str_ref("Domain", "Face").eq_ignore_ascii_case("Point");
     if !point_domain {
         let mut out = Geo {
             mats: geo.mats.clone(),
@@ -3323,7 +3357,7 @@ fn eval_geo_node(ctx: &mut Ctx, node: &Node, sock: &str) -> Result<Geo, String> 
             if levels <= 0 || geo.fs.is_empty() {
                 return Ok(geo);
             }
-            let catmull = !node.str("Mode", "Catmull").eq_ignore_ascii_case("Simple");
+            let catmull = !node.str_ref("Mode", "Catmull").eq_ignore_ascii_case("Simple");
             subdivide_mesh(geo, levels, catmull)
         }
         304 => {
@@ -3482,8 +3516,8 @@ fn eval_geo_node(ctx: &mut Ctx, node: &Node, sock: &str) -> Result<Geo, String> 
                 return Ok(geo);
             }
             let (mode, axis, angle) = (
-                node.str("DeformMode", "Twist"),
-                node.str("Axis", "Y"),
+                node.str_ref("DeformMode", "Twist"),
+                node.str_ref("Axis", "Y"),
                 fi(ctx, node, "Angle", f, d),
             );
             let canon = |p: V3| {
@@ -3569,7 +3603,7 @@ fn eval_geo_node(ctx: &mut Ctx, node: &Node, sock: &str) -> Result<Geo, String> 
             if g1.fs.is_empty() || g2.fs.is_empty() {
                 return Ok(g1);
             }
-            let op = match node.str("BoolOp", "Difference").as_str() {
+            let op = match node.str_ref("BoolOp", "Difference").as_ref() {
                 "Union" => 1,
                 "Intersect" => 2,
                 _ => 0,
@@ -3779,7 +3813,7 @@ fn eval_geo_node(ctx: &mut Ctx, node: &Node, sock: &str) -> Result<Geo, String> 
             if total <= 1e-6 {
                 return Ok(geo);
             }
-            let target = if node.str("Mode", "Count").eq_ignore_ascii_case("Length") {
+            let target = if node.str_ref("Mode", "Count").eq_ignore_ascii_case("Length") {
                 let step = fi(ctx, node, "Length", f, d).max(0.005);
                 ((total / step).ceil() as i32 + 1).clamp(2, MAX_POINTS as i32) as usize
             } else {
@@ -3928,7 +3962,7 @@ fn eval_geo_node(ctx: &mut Ctx, node: &Node, sock: &str) -> Result<Geo, String> 
         401 => {
             let geo = input_geo(ctx, node.id, "Mesh");
             let (fm, hs, ds) = (
-                node.str("Mode", "Vertices").eq_ignore_ascii_case("Faces"),
+                node.str_ref("Mode", "Vertices").eq_ignore_ascii_case("Faces"),
                 has_link(ctx, node.id, "Selection"),
                 bi(ctx, node, "Selection", f, d),
             );
@@ -4092,7 +4126,11 @@ pub(super) fn dependencies(data: &Value, needed: &mut Needs) -> Result<(), Strin
             }
             _ => continue,
         };
-        if graph.in_links.contains_key(&(id, "layer".into())) {
+        if graph
+            .in_links
+            .get(&id)
+            .is_some_and(|inputs| inputs.contains_key("layer"))
+        {
             layers.extend(0..100)
         } else {
             layers.insert(n.i32("Layer", 0).clamp(0, 99) as u64);
@@ -4137,7 +4175,12 @@ pub(super) fn evaluate(
     else {
         return Ok(());
     };
-    let Some((root_id, root_sock)) = graph.in_links.get(&(out_id, nk("Geometry"))).cloned() else {
+    let Some((root_id, root_sock)) = graph
+        .in_links
+        .get(&out_id)
+        .and_then(|inputs| inputs.get("geometry"))
+        .cloned()
+    else {
         return Ok(());
     };
     let reachable = reachable(&graph, root_id);
@@ -4240,7 +4283,7 @@ pub(super) fn evaluate(
         if cached > 128 << 20 {
             return Err("Geometry node outputs exceed memory budget".into());
         }
-        ctx.cache.insert((id, socket), g);
+        ctx.cache.entry(id).or_default().insert(socket, g);
         Ok(())
     };
     for &id in &order {
@@ -4273,7 +4316,11 @@ pub(super) fn evaluate(
     if ctx.field_calls.get() > MAX_FIELD_CALLS {
         return Err("Geometry node field evaluation limit exceeded".into());
     }
-    let mut payload = ctx.cache.remove(&(root_id, root_sock)).unwrap_or_default();
+    let mut payload = ctx
+        .cache
+        .get_mut(&root_id)
+        .and_then(|out| out.remove(&root_sock))
+        .unwrap_or_default();
     if payload.fs.is_empty() && !payload.pts.is_empty() {
         if payload.mats.is_empty() {
             payload.mats = default_mat(&ctx.input);

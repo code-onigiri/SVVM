@@ -1930,12 +1930,6 @@ impl Post {
             let align = device.limits().min_uniform_buffer_offset_alignment.max(1) as usize;
             stride = HULL_UNIFORM_BYTES.next_multiple_of(align);
             let total = stride * draws.len();
-            let mut data = vec![0u8; total];
-            for (i, draw) in draws.iter().enumerate() {
-                let packed = pack_hull_uniform(draw, ol, width, height);
-                data[i * stride..i * stride + HULL_UNIFORM_BYTES]
-                    .copy_from_slice(bytemuck::cast_slice(&packed));
-            }
             let reuse = self
                 .hull_uniform
                 .as_ref()
@@ -1962,7 +1956,13 @@ impl Post {
                 self.hull_uniform = Some((buffer, bind_group));
             }
             let (buffer, bind_group) = self.hull_uniform.as_ref().expect("hull uniform allocated");
-            queue.write_buffer(buffer, 0, &data);
+            super::gpu::write_uniforms(queue, buffer, total, |data| {
+                for (i, draw) in draws.iter().enumerate() {
+                    let packed = pack_hull_uniform(draw, ol, width, height);
+                    data[i * stride..i * stride + HULL_UNIFORM_BYTES]
+                        .copy_from_slice(bytemuck::cast_slice(&packed));
+                }
+            });
             uniform_bind = Some(bind_group);
         }
         let color_view = color.create_view(&Default::default());

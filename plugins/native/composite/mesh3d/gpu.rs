@@ -1360,49 +1360,47 @@ impl Gpu {
         let align = device.limits().min_uniform_buffer_offset_alignment.max(1) as usize;
         let stride = UNIFORM_BYTES.next_multiple_of(align);
         let total = stride * draws.len();
-        let mut data = vec![0u8; total];
-        for (i, draw) in draws.iter().enumerate() {
-            let packed = pack_uniform(
-                draw,
-                logical_w,
-                logical_h,
-                light_vp,
-                shadows,
-                texture_keys[i].is_some(),
-                lighting,
-                env_valid,
-                env_max_mip,
-            );
-            data[i * stride..i * stride + UNIFORM_BYTES]
-                .copy_from_slice(bytemuck::cast_slice(&packed));
-        }
 
-        let bind_group = match uniform {
-            Some((buffer, bind_group)) if buffer.size() >= total as u64 => {
-                queue.write_buffer(buffer, 0, &data);
-                &*bind_group
+        if !matches!(uniform, Some((buffer, _)) if buffer.size() >= total as u64) {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mesh3d uniforms"),
+                size: total as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &buffer,
+                        offset: 0,
+                        size: NonZeroU64::new(UNIFORM_BINDING),
+                    }),
+                }],
+            });
+            *uniform = Some((buffer, bind_group));
+        }
+        let (buffer, bind_group) = uniform.as_ref().unwrap();
+
+        write_uniforms(queue, buffer, total, |out| {
+            for (i, draw) in draws.iter().enumerate() {
+                let packed = pack_uniform(
+                    draw,
+                    logical_w,
+                    logical_h,
+                    light_vp,
+                    shadows,
+                    texture_keys[i].is_some(),
+                    lighting,
+                    env_valid,
+                    env_max_mip,
+                );
+                out[i * stride..i * stride + UNIFORM_BYTES]
+                    .copy_from_slice(bytemuck::cast_slice(&packed));
             }
-            slot => {
-                let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("mesh3d uniforms"),
-                    contents: &data,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                });
-                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &buffer,
-                            offset: 0,
-                            size: NonZeroU64::new(UNIFORM_BINDING),
-                        }),
-                    }],
-                });
-                &slot.insert((buffer, bind_group)).1
-            }
-        };
+        });
 
         let target = match target {
             Some(target) if target.width == width && target.height == height => target,
@@ -1572,6 +1570,19 @@ impl Gpu {
         };
         target.readback.unmap();
         Ok(pixels)
+    }
+}
+
+pub(super) fn write_uniforms(
+    queue: &wgpu::Queue, buffer: &wgpu::Buffer, total: usize, pack: impl FnOnce(&mut [u8]),
+) {
+    let Some(size) = NonZeroU64::new(total as u64) else { return };
+    if let Some(mut view) = queue.write_buffer_with(buffer, 0, size) {
+        pack(&mut view);
+    } else {
+        let mut data = vec![0; total];
+        pack(&mut data);
+        queue.write_buffer(buffer, 0, &data);
     }
 }
 
@@ -2305,11 +2316,14 @@ fn straight_rgba(mapped: &[u8], stride: usize, width: usize, height: usize) -> V
     for row in mapped.chunks_exact(stride).take(height) {
         let start = out.len();
         out.extend_from_slice(&row[..row_bytes]);
-        for px in out[start..].chunks_exact_mut(4) {
-            let a = px[3];
-            if a != 0 && a != 255 {
-                for c in &mut px[..3] {
-                    *c = ((u32::from(*c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
+        for block in out[start..].chunks_mut(256) {
+            if block == &[0; 256][..block.len()] { continue; }
+            for px in block.chunks_exact_mut(4) {
+                let a = px[3];
+                if a != 0 && a != 255 {
+                    for c in &mut px[..3] {
+                        *c = ((u32::from(*c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
+                    }
                 }
             }
         }
@@ -2524,6 +2538,11 @@ mod tests {
         mapped[256..260].copy_from_slice(&[10, 20, 30, 0]);
         let out = straight_rgba(&mapped, 256, 1, 2);
         assert_eq!(out, vec![255, 128, 0, 128, 10, 20, 30, 0]);
+        mapped[..256].fill(0);
+        mapped[256..260].copy_from_slice(&[0, 32, 64, 64]);
+        let out = straight_rgba(&mapped, 512, 65, 1);
+        assert_eq!(&out[..256], &[0; 256]);
+        assert_eq!(&out[256..], &[0, 128, 255, 64]);
     }
 
     #[test]

@@ -1268,10 +1268,24 @@ pub(super) fn render_preview_frame_mode_inner(
     let mut layers = Vec::with_capacity(groups.len());
     for range in &groups {
         let rgba = crate::meshes::render(project, &active[range.clone()], frame, [width, height])?;
-        let path = assets_dir.join(format!("mesh-{}.png", range.start));
-        image::save_buffer(&path, &rgba, width, height, image::ColorType::Rgba8)
-            .map_err(|e| format!("Cannot save mesh layer: {e}"))?;
         let first = active[range.start];
+        // FFmpeg reads preview layers once. Keep PNG for full-size assets and plugin inputs.
+        let path = if full_size || first.plugin_effect.as_ref().is_some_and(|fx| fx.has_enabled()) {
+            let path = assets_dir.join(format!("mesh-{}.png", range.start));
+            image::save_buffer(&path, &rgba, width, height, image::ColorType::Rgba8)
+                .map_err(|e| format!("Cannot save mesh layer: {e}"))?;
+            path
+        } else {
+            use std::io::Write as _;
+            let path = assets_dir.join(format!("mesh-{}.pam", range.start));
+            fs::File::create(&path).and_then(|file| {
+                let mut file = std::io::BufWriter::with_capacity(128, file);
+                crate::shape_raster::pam_header(&mut file, width as usize, height as usize)?;
+                file.write_all(&rgba)?;
+                file.flush()
+            }).map_err(|e| format!("Cannot save mesh layer: {e}"))?;
+            path
+        };
         let mut layer = crate::document::clip(first.id, "3D", first.start_frame, first.duration_frames, ClipKind::Image);
         layer.effects.clone_from(&first.effects);
         layer.plugin_effect.clone_from(&first.plugin_effect);
@@ -1434,7 +1448,7 @@ pub(super) fn render_preview_frame_mode_inner(
         (width as f32 / project.width as f32).min(height as f32 / project.height as f32);
     for (index, (input_index, clip)) in media_inputs.iter().enumerate() {
         let original = *clip;
-        let remaining = crate::standard::remaining_draw(original);
+        let mut remaining = crate::standard::remaining_draw(original);
         let clip = remaining.as_ref();
         if let Some(item) = &clip.layer_item {
             apply_capture(&mut filters, &mut video_label, original, item, project, index,
@@ -1488,13 +1502,9 @@ pub(super) fn render_preview_frame_mode_inner(
             } else { (rotate_filter, position_x, position_y) };
             let (effects, resized, draw) = effect_chain(&original.effects, resolution_scale, original, project, Some(frame), &assets_dir)?;
             let (px, py) = draw.place(format!("{:.2}", position_x * resolution_scale), format!("{:.2}", position_y * resolution_scale), projection * resolution_scale, "t");
-            let scale_filter = if resized || (clip.native_image_size && clip.shape.is_none()) {
-                effect_scale(clip, project, &format!("{scale:.9}"))
-            } else if clip.shape.is_some() {
-                format!("scale={overlay_width}:{overlay_height}")
-            } else {
-                format!("scale={overlay_width}:{overlay_height}:force_original_aspect_ratio=decrease")
-            };
+            // Synthetic mesh layers already have preview dimensions and straight RGBA.
+            let mesh_plane = layers.as_ptr_range().contains(&std::ptr::from_ref(original))
+                && !crate::meshes::postprocess(original) && [overlay_width, overlay_height] == [width, height];
             let media_source = if let Some(&end) = preview_seek_limits.get(&clip.id) {
                 // Framesync samples the prior decoded frame at time zero.
                 if matches!(clip.kind, ClipKind::Image) {
@@ -1509,7 +1519,18 @@ pub(super) fn render_preview_frame_mode_inner(
                 format!("[{input_index}:v]setpts=PTS-STARTPTS{input_scale}")
             };
             let prepared = media_plane(media_source, &effects, flip, resized, clip);
-            filters.push(format!("{prepared}{scale_filter},format=rgba,colorchannelmixer=aa={opacity:.4}{rotate_filter}[{media_label}]"));
+            if mesh_plane {
+                filters.push(format!("{prepared}format=rgba[{media_label}]"));
+            } else {
+                let scale_filter = if resized || (clip.native_image_size && clip.shape.is_none()) {
+                    effect_scale(clip, project, &format!("{scale:.9}"))
+                } else if clip.shape.is_some() {
+                    format!("scale={overlay_width}:{overlay_height}")
+                } else {
+                    format!("scale={overlay_width}:{overlay_height}:force_original_aspect_ratio=decrease")
+                };
+                filters.push(format!("{prepared}{scale_filter},format=rgba,colorchannelmixer=aa={opacity:.4}{rotate_filter}[{media_label}]"));
+            }
             if !clip.blend.is_normal() || last_clipped.is_some_and(|last| index <= last) {
                 let canvas = format!("preview_canvas{index}");
                 let plane = format!("preview_plane{index}");
@@ -1550,18 +1571,25 @@ pub(super) fn render_preview_frame_mode_inner(
             }
             continue;
         }
-        let mut timer_clip;
-        let clip = if let Some(timer) = clip.timer {
-            timer_clip = clip.clone();
-            timer_clip.name = timer.text(frame.saturating_sub(clip.start_frame), clip.duration_frames,
-                f64::from(project.frame_rate_num) / f64::from(project.frame_rate_den));
-            &timer_clip
-        } else { clip };
-        let parsed = crate::caption_tags::for_render(clip);
-        let text_style = clip.has_text_animation().then(|| clip.text_style_at(frame)).flatten();
+        let animated = clip.has_text_animation();
+        let mut timer_text = clip.timer.map(|timer| timer.text(
+            frame.saturating_sub(clip.start_frame), clip.duration_frames,
+            f64::from(project.frame_rate_num) / f64::from(project.frame_rate_den),
+        ));
+        // Rich text and replacement rules read clip.name. Plain timers can
+        // write the formatted digits directly without copying the clip.
+        if timer_text.is_some() && (animated || typewriter::style(clip, false).is_some()
+            || !crate::caption_tags::replacement::configured_rules().is_empty())
+        {
+            remaining.to_mut().name = timer_text.take().unwrap();
+        }
+        let clip = remaining.as_ref();
+        let caption_text = timer_text.as_deref().unwrap_or(&clip.name);
+        let parsed = if timer_text.is_none() { crate::caption_tags::for_render(clip) } else { None };
+        let text_style = animated.then(|| clip.text_style_at(frame)).flatten();
         let render_style = text_style.as_ref().or(clip.text_style.as_ref());
-        let styled = if clip.has_text_animation() { None } else { typewriter::style(clip, parsed.is_some()) };
-        let styled_style = if clip.has_text_animation() { render_style } else { styled.as_deref() };
+        let styled = if animated { None } else { typewriter::style(clip, parsed.is_some()) };
+        let styled_style = if animated { render_style } else { styled.as_deref() };
         let projection = clip.depth.projection().unwrap_or(1.0);
         let zoom = (clip.value_at(TransformProperty::Scale, frame) / 100.).max(0.) * projection;
         let bounded = needs_viewport_zoom(clip, projection, project);
@@ -1583,7 +1611,7 @@ pub(super) fn render_preview_frame_mode_inner(
             |style| (f32::from(style.font_size) * scale).round().max(1.0).to_string(),
         );
         let ink_filter = caption_filters(clip, render_style, parsed.is_some(), &font_size,
-            if scale == 0. { "0" } else { "1" }, scale, &clip.name, project, &assets_dir)?;
+            if scale == 0. { "0" } else { "1" }, scale, caption_text, project, &assets_dir)?;
 
         let isolated = !clip.blend.is_normal() || last_clipped.is_some_and(|last| index <= last);
         if clip.text_style.as_ref().is_some_and(|style| style.split_by_character)
@@ -1608,17 +1636,23 @@ pub(super) fn render_preview_frame_mode_inner(
         }
         let (effects, _, draw) = effect_chain(&original.effects, resolution_scale, original, project, Some(frame), &assets_dir)?;
         let flip = if clip.flip_horizontal { "hflip," } else { "" };
+        let direct = styled_style.is_none() && !bounded && rotation == 0. && !clip.flip_horizontal
+            && effects.is_empty() && ink_filter.is_empty() && !(preserve_alpha && clip.fade != Default::default()) && !isolated;
+        if direct && opacity == 0. && !preserve_alpha {
+            continue;
+        }
         let [tw, th] = caption_plane(clip, width, height, projection * resolution_scale);
         let (drawtext, x_anchor, y_anchor) = if let Some(style) = styled_style {
             (typewriter::filter(clip, style, parsed.as_ref(), project, &assets_dir.join(format!("preview-text-{index}.ass")),
                 tw, th, scale, Some(frame), isolated, None)?, "", "")
 
         } else {
-            let path = prepare_caption_text(clip, assets_dir.join(format!("preview-text-{index}.txt")), "Could not prepare preview text")?;
+            let path = prepare_caption_text_value(caption_text, clip.text_style.as_ref(),
+                assets_dir.join(format!("preview-text-{index}.txt")), "Could not prepare preview text")?;
             let (draw, x, y) = caption_drawtext(render_style, &format!("textfile='{path}':expansion=none"), &font_size, &font_size, scale);
             (if scale == 0.0 { format!("{draw}:enable=0") } else { draw }, x, y)
         };
-        if styled_style.is_none() && !bounded && rotation == 0.0 && !clip.flip_horizontal && effects.is_empty() && ink_filter.is_empty() && !(preserve_alpha && clip.fade != Default::default()) && !isolated {
+        if direct {
             let draw = format_args!("{drawtext}:x='{x_anchor}+({position_x:.2})':y='{y_anchor}+({position_y:.2})':alpha={opacity:.4}");
             if output.is_none() && preserve_alpha {
                 // On transparent black drawtext writes premultiplied RGB and squares
@@ -3574,7 +3608,11 @@ pub(crate) fn skew_plane(filters: &mut String, angles: [String; 2], center: crat
 }
 
 fn prepare_caption_text(clip: &Clip, path: PathBuf, error_context: &str) -> Result<String, String> {
-    let text = crate::caption_layout::wrapped(&clip.name, clip.text_style.as_ref());
+    prepare_caption_text_value(&clip.name, clip.text_style.as_ref(), path, error_context)
+}
+
+fn prepare_caption_text_value(text: &str, style: Option<&TextStyle>, path: PathBuf, error_context: &str) -> Result<String, String> {
+    let text = crate::caption_layout::wrapped(text, style);
     fs::write(&path, text.as_bytes())
         .map_err(|error| format!("{error_context}: {error}"))?;
     Ok(escape_filter_path(&path))
@@ -4006,6 +4044,8 @@ mod tests {
         assert_eq!((gap.0, gap.1, gap.2.len()), (1280, 720, 1280 * 720 * 4));
         assert!(gap.2.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
         assert!(preview_bgra(&project, 5, true).unwrap().2.iter().step_by(4).any(|&b| b > 0));
+        project.tracks[0].clips[1].opacity = 0.;
+        assert!(preview_bgra(&project, 5, true).unwrap() == gap);
         project.background_argb = 0x00ff0000;
         assert!(preview_bgra(&project, 10, false).unwrap() == gap);
         project.background_argb = 0x80ff0000;
@@ -4068,6 +4108,23 @@ mod tests {
                     assert!(over.abs_diff(u32::from(reference[c])) <= 6, "{pixel:?} over gray vs {reference:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn timer_preview_renders_digits_instead_of_the_item_label() {
+        let mut project = crate::document::empty_timeline("Timer".into(), [320, 120], [30, 1], 0xff000000, 48000);
+        let timer = crate::timer::Timer::default();
+        for spacing in [0., 2.] {
+            let mut clip = crate::document::clip(1, "<#ff0000>Label", 0, 90, ClipKind::Text);
+            clip.timer = Some(timer);
+            clip.text_style = Some(TextStyle { letter_spacing: spacing, ..Default::default() });
+            project.tracks[0].clips = vec![clip];
+            let timed = preview_bgra(&project, 30, false).unwrap();
+            let line = &mut project.tracks[0].clips[0];
+            line.name = timer.text(30, 90, 30.);
+            line.timer = None;
+            assert!(timed == preview_bgra(&project, 30, false).unwrap(), "spacing {spacing}");
         }
     }
 

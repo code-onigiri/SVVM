@@ -67,6 +67,11 @@ struct Entry {
     bytes: usize,
 }
 
+enum ImageSource {
+    File(String, SystemTime),
+    Caption(Vec<u8>),
+}
+
 #[derive(Default)]
 struct Renderer {
     gpu: Option<gpu::Gpu>,
@@ -75,7 +80,7 @@ struct Renderer {
     mix: reactive::Window,
     environment: lighting::Environment,
     videos: video::Streams,
-    images: VecDeque<(String, SystemTime, Arc<image::RgbaImage>)>,
+    images: VecDeque<(ImageSource, Arc<image::RgbaImage>)>,
 }
 
 static STATE: Mutex<Option<Renderer>> = Mutex::new(None);
@@ -275,10 +280,8 @@ impl Renderer {
             .metadata()
             .and_then(|m| m.modified())
             .map_err(|e| e.to_string())?;
-        if let Some((_, _, image)) = self
-            .images
-            .iter()
-            .find(|(p, t, _)| p == path && *t == stamp)
+        if let Some((_, image)) = self.images.iter().find(|(key, _)|
+            matches!(key, ImageSource::File(p, t) if p == path && *t == stamp))
         {
             return Ok(Some(image.clone()));
         }
@@ -292,15 +295,40 @@ impl Renderer {
         } else {
             return Ok(None);
         };
-        self.images
-            .push_front((path.to_owned(), stamp, image.clone()));
+        self.remember_image(ImageSource::File(path.to_owned(), stamp), &image);
+        Ok(Some(image))
+    }
+
+    fn remember_image(&mut self, key: ImageSource, image: &Arc<image::RgbaImage>) {
+        self.images.push_front((key, image.clone()));
         let mut bytes = 0;
         self.images.truncate(24);
-        self.images.retain(|(_, _, i)| {
+        self.images.retain(|(_, i)| {
             bytes += i.len();
             bytes <= 64 << 20
         });
-        Ok(Some(image))
+    }
+
+    fn plane_pixels(&mut self, project: &Project, clip: &Clip, frame: u64, size: [u32; 2])
+        -> Result<Arc<image::RgbaImage>, String>
+    {
+        // plane_rgba strips transforms and effects; the mesh applies them after sampling.
+        let key = if super::static_ink(clip) && clip.transition.is_none() && clip.layer_item.is_none() {
+            Some(serde_json::to_vec(&(project.width, project.height, size, &clip.name,
+                &clip.text_style, &clip.decorations)).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        if let Some(key) = &key && let Some((_, image)) = self.images.iter().find(|(source, _)|
+            matches!(source, ImageSource::Caption(k) if k == key))
+        {
+            return Ok(image.clone());
+        }
+        let image = Arc::new(svvm_renderer::export::plane_rgba(project, clip, frame, size)?);
+        if let Some(key) = key {
+            self.remember_image(ImageSource::Caption(key), &image);
+        }
+        Ok(image)
     }
 
     fn plane(
@@ -345,9 +373,7 @@ impl Renderer {
             (img, w * fit, h * fit)
         } else {
             (
-                Arc::new(svvm_renderer::export::plane_rgba(
-                    project, clip, frame, size,
-                )?),
+                self.plane_pixels(project, clip, frame, size)?,
                 project.width as f32,
                 project.height as f32,
             )
@@ -616,7 +642,7 @@ fn render_scene(
         .as_mut()
         .ok_or("3D描画には「合成・参照マット」を有効にしてください")?;
     let viewport = [project.width as f32, project.height as f32, 0., 0.];
-    let mut draws = Vec::new();
+    let mut draws = Vec::with_capacity(clips.len());
     let mut vertices = 0;
     let mut textures = std::collections::HashSet::new();
     let mut texture_bytes = 0;
@@ -720,7 +746,6 @@ fn render_scene(
     for clip in clips {
         scene.self_layer = object_ids.get(&clip.id).copied();
         let opacity = fade(clip, frame, project);
-        let start = draws.len();
         let local = frame - clip.start_frame;
         let duration = clip.duration_frames;
         let mut item = if parameters(clip).is_some() {
@@ -799,18 +824,20 @@ fn render_scene(
             }
             .map_err(|e| format!("3D clip {} {kind}: {e}", clip.id))?;
         }
-        draws.append(&mut item);
-        vertices += draws[start..].iter().map(|d| d.mesh.len()).sum::<usize>();
-        for tex in draws[start..].iter().flat_map(|d| {
-            d.texture
+        for d in &item {
+            vertices += d.mesh.len();
+            for tex in d
+                .texture
                 .iter()
                 .chain(d.extra.maps.iter().flatten())
                 .chain(&d.extra.glow)
-        }) {
-            if textures.insert(Arc::as_ptr(tex)) {
-                texture_bytes += tex.len();
+            {
+                if textures.insert(Arc::as_ptr(tex)) {
+                    texture_bytes += tex.len();
+                }
             }
         }
+        draws.append(&mut item);
         if vertices > 4_000_000 || draws.len() > 4096 || texture_bytes > 256 << 20 {
             return Err("3D scene exceeds the draw budget".into());
         }
@@ -897,6 +924,24 @@ mod tests {
     use crate::document::{TrackKind, YmmpOpaque, YmmpOpaqueShape, clip, track};
 
     #[test]
+    fn moving_caption_reuses_ink_until_text_changes() {
+        let p = crate::document::empty_timeline("Ink".into(), [192, 108], [30, 1], 0xff000000, 48000);
+        let mut renderer = Renderer::default();
+        let mut c = clip(1, "A", 0, 3, ClipKind::Text);
+        let first = renderer.plane_pixels(&p, &c, 0, [192, 108]).unwrap();
+        c.position_x = 36.;
+        c.opacity = 55.;
+        let moved = renderer.plane_pixels(&p, &c, 1, [192, 108]).unwrap();
+        assert!(Arc::ptr_eq(&first, &moved));
+        c.name = "WW".into();
+        let changed = renderer.plane_pixels(&p, &c, 2, [192, 108]).unwrap();
+        assert!(first.as_raw() != changed.as_raw());
+        c.text_style.get_or_insert_with(Default::default).font_size = 16;
+        let restyled = renderer.plane_pixels(&p, &c, 2, [192, 108]).unwrap();
+        assert!(changed.as_raw() != restyled.as_raw());
+    }
+
+    #[test]
     fn crossing_disks_use_per_pixel_depth_and_follow_timeline() {
         if !crate::plugins::registry::isolated() {
             return;
@@ -939,5 +984,13 @@ mod tests {
         assert!(preview(&p).is_err());
         set_enabled(true);
         assert_eq!(preview(&p).unwrap().2, third);
+
+        // An ordinary caption forces the intermediate RGBA layer through FFmpeg.
+        let mut caption = clip(3, "A", 0, 3, ClipKind::Text);
+        caption.position_x = 48.;
+        p.tracks.push(track(3, "Caption", TrackKind::Text, vec![caption]));
+        let (_, _, mixed) = preview(&p).unwrap();
+        let [b, g, r, a] = pixel(&mixed, 48);
+        assert!(b > 220 && g < 30 && r < 30 && a == 255, "{b} {g} {r} {a}");
     }
 }

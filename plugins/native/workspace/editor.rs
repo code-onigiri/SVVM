@@ -1766,7 +1766,10 @@ fn schedule_waveform(view: &mut Gallery, viewport_width: f32, cx: &mut Context<G
         }
         WaveformKey::Scene(index) => (WaveformKey::Scene(index), None),
     };
-    let project = matches!(key, WaveformKey::Scene(_)).then(|| project_for_render(view).0);
+    let project = match key {
+        WaveformKey::Scene(index) => Some(scene_snapshot(&view.project, view.active_scene_index, index)),
+        WaveformKey::File(..) => None,
+    };
     let generation = view.media_generation;
     view.waveform_pending = true;
     cx.spawn(async move |this, cx| {
@@ -3769,7 +3772,7 @@ fn frame_image_commands(theme: ThemeKind, cx: &Context<Gallery>) -> impl Iterato
 
 fn capture_current_frame(view: &mut Gallery, extension: Option<&'static str>, alpha: bool, cx: &mut Context<Gallery>) {
     if !(view.packages.enabled("publish")) { return; }
-    let (project, scene) = project_for_render(view);
+    let (project, scene) = render_snapshot(&view.project, view.active_scene_index, false);
     let frame = view.project.current_frame;
     let prompt = extension.map(|ext| (ext, cx.prompt_for_new_path(Path::new("."), Some(&format!("frame-{frame}.{ext}")))));
     let save = prompt.is_some();
@@ -7718,7 +7721,7 @@ fn audio_snapshot(view: &Gallery, navigation: bool) -> (std::sync::Arc<Project>,
     if navigation && let Some(snapshot) = view.preview_queue.original(view.autosave_generation) {
         return snapshot;
     }
-    let (project, scene) = project_for_render(view);
+    let (project, scene) = render_snapshot(&view.project, view.active_scene_index, false);
     (std::sync::Arc::new(project), scene)
 }
 
@@ -7848,20 +7851,24 @@ fn project_for_render(gallery: &Gallery) -> (Project, usize) {
 }
 
 fn render_snapshot(project: &Project, active: usize, external: bool) -> (Project, usize) {
+    // External preview providers may inspect unrelated scenes.
+    if external {
+        return (project_for_save(project, active).into_owned(), active);
+    }
     if project.additional_scenes.is_empty()
         || !project.tracks.iter().flat_map(|track| &track.clips).any(|clip| clip.scene_ref.is_some())
     {
         return (project.copy_layers(project.tracks.len()), 0);
     }
-    // External preview providers may inspect unrelated scenes.
-    if external {
-        return (project_for_save(project, active).into_owned(), active);
-    }
 
-    // References use canonical indices even while the active tracks occupy slot zero.
+    (scene_snapshot(project, active, active), active)
+}
+
+// Keep canonical slots even when the detached window shows a different scene.
+fn scene_snapshot(project: &Project, active: usize, target: usize) -> Project {
     let mut used = vec![false; project.additional_scenes.len() + 1];
-    used[active] = true;
-    let mut pending = vec![active];
+    used[target] = true;
+    let mut pending = vec![target];
     while let Some(index) = pending.pop() {
         let scene = project.editor_timeline(index, active).unwrap();
         for child in scene.tracks.iter().flat_map(|t| &t.clips).filter_map(|c| c.scene_ref) {
@@ -7870,14 +7877,14 @@ fn render_snapshot(project: &Project, active: usize, external: bool) -> (Project
             }
         }
     }
-    let mut snapshot = project.copy_layers(project.tracks.len());
+    let mut snapshot = project.copy_layers(if used[active] { project.tracks.len() } else { 0 });
     snapshot.additional_scenes = project.additional_scenes.iter().enumerate().map(|(slot, scene)| {
         let index = if slot + 1 == active { 0 } else { slot + 1 };
         scene.copy_layers(if used[index] { scene.tracks.len() } else { 0 })
     }).collect();
     switch_project_scene(&mut snapshot, active, 0);
     snapshot.selected_timeline_index = active;
-    (snapshot, active)
+    snapshot
 }
 
 fn sync_scene_swap(view: &mut Gallery, left: usize) {
@@ -8344,6 +8351,11 @@ mod scene_switch_tests {
         let mut expected = serde_json::to_value(&project).unwrap();
         expected.as_object_mut().unwrap().remove("additional_scenes");
         assert_eq!(serde_json::to_value(snapshot).unwrap(), expected);
+
+        let (full, index) = render_snapshot(&project, 1, true);
+        assert_eq!(index, 1);
+        assert_eq!(full.current_frame, 42);
+        assert_eq!(full.scene(index).unwrap().current_frame, 123);
 
         project.tracks[0].clips[0].scene_ref = Some(0);
         let (snapshot, index) = render_snapshot(&project, 1, false);

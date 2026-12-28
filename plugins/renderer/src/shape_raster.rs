@@ -291,6 +291,10 @@ fn write_frame(shape: Shape, frame: u64, canvas: Option<[usize; 2]>, output: &mu
     write_frame_with_source(shape, frame, None, 0., canvas, output)
 }
 
+pub(super) fn pam_header(output: &mut impl Write, width: usize, height: usize) -> std::io::Result<()> {
+    write!(output, "P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+}
+
 fn write_frame_with_source(shape: Shape, frame: u64, source: Option<&str>, seconds: f64,
     canvas: Option<[usize; 2]>, output: &mut impl Write) -> Result<(), String> {
     let shape = if shape.kind == ShapeKind::Fan && shape.center_angle == 360. {
@@ -337,7 +341,7 @@ fn write_frame_with_source(shape: Shape, frame: u64, source: Option<&str>, secon
     let inset = shape.stroke_thickness.filter(|&t| shape.kind == ShapeKind::Rectangle && t < half_w.min(half_h));
     let mut row = vec![0; width * 4];
     let result = (|| -> std::io::Result<()> {
-        write!(output, "P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")?;
+        pam_header(output, width, height)?;
         for rgba in row.chunks_exact_mut(4) {
             rgba.copy_from_slice(&[r, g, b, 0]);
         }

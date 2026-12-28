@@ -15,6 +15,9 @@ thread_local! {
     // Keep one bounded decode window per rendering thread, not whole soundtracks.
     static AUDIO: RefCell<Option<Window>> = const { RefCell::new(None) };
     static PHASES: RefCell<Vec<(f32, f32)>> = const { RefCell::new(Vec::new()) };
+    static IMAG: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static HANN: [f32; 1024] = std::array::from_fn(|i|
+        0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / 1023.).cos());
 }
 
 fn samples(source: &str, start: i64, count: usize, channel: AudioSpectrumChannel) -> Result<Vec<f32>, String> {
@@ -68,31 +71,41 @@ fn fft(real: &mut [f32], imag: &mut [f32]) {
 
 pub fn hann_magnitudes(mut samples: [f32; 1024]) -> [f32; 512] {
     let mut imag = [0.; 1024];
-    for (i, s) in samples.iter_mut().enumerate() {
-        *s *= 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / 1023.).cos();
-    }
+    HANN.with(|weights| {
+        for (s, weight) in samples.iter_mut().zip(weights.iter()) {
+            *s *= *weight;
+        }
+    });
     fft(&mut samples, &mut imag);
     std::array::from_fn(|i| samples[i].hypot(imag[i]) / 256.)
 }
 
 fn spectrum(mut real: Vec<f32>, shape: Shape, count: usize) -> Vec<f32> {
     let n = real.len();
-    let mut imag = vec![0f32; n];
-    fft(&mut real, &mut imag);
-    let range = shape.audio_spectrum_frequency_range / 100.;
-    let start = (1. - range) * shape.audio_spectrum_frequency_position / 100.;
-    let edge = |i| 20. * (RATE as f32 / 40.).powf(start + range * i as f32 / count as f32);
-    (0..count).map(|i| {
-        let (lo, hi) = (edge(i), edge(i + 1));
-        let a = ((lo * n as f32 / RATE as f32).max(0.) as usize).min(n / 2);
-        let b = ((hi * n as f32 / RATE as f32).max(0.) as usize).min(n / 2);
-        let avg = (a..=b).map(|j| real[j].hypot(imag[j])).sum::<f32>() / (b - a + 1) as f32;
-        let f2 = ((lo + hi) * 0.5).powi(2);
-        let weight = 148840000. * f2 * f2 / ((f2 + 424.36) * ((f2 + 11599.29) * (f2 + 544496.4)).sqrt() * (f2 + 148840000.));
-        let v = avg * weight * shape.audio_spectrum_volume / (100. * (n as f32 / 2.).sqrt());
+    IMAG.with_borrow_mut(|imag| {
+        imag.clear();
+        imag.resize(n, 0.);
+        fft(&mut real, imag);
+        let range = shape.audio_spectrum_frequency_range / 100.;
+        let start = (1. - range) * shape.audio_spectrum_frequency_position / 100.;
+        let edge = |i| 20. * (RATE as f32 / 40.).powf(start + range * i as f32 / count as f32);
+        let volume = shape.audio_spectrum_volume;
+        let denominator = 100. * (n as f32 / 2.).sqrt();
         let threshold = 10f32.powf(-5. / 20.);
-        if v > threshold { (threshold * (v / threshold).powf(2. / 3.)).min(1.) } else { v }
-    }).collect()
+        let mut lo = edge(0);
+        (0..count).map(|i| {
+            let hi = edge(i + 1);
+            let a = ((lo * n as f32 / RATE as f32).max(0.) as usize).min(n / 2);
+            let b = ((hi * n as f32 / RATE as f32).max(0.) as usize).min(n / 2);
+            let avg = (a..=b).map(|j| real[j].hypot(imag[j])).sum::<f32>() / (b - a + 1) as f32;
+            let f2 = ((lo + hi) * 0.5).powi(2);
+            let weight = 148840000. * f2 * f2 / ((f2 + 424.36) * ((f2 + 11599.29) * (f2 + 544496.4)).sqrt() * (f2 + 148840000.));
+            let v = avg * weight * volume / denominator;
+            let value = if v > threshold { (threshold * (v / threshold).powf(2. / 3.)).min(1.) } else { v };
+            lo = hi;
+            value
+        }).collect()
+    })
 }
 
 fn butterflies(real: &mut [f32], imag: &mut [f32], phases: &[(f32, f32)]) {

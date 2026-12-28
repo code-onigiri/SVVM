@@ -29,7 +29,7 @@ pub fn set_rule_loader(load: fn() -> Vec<WordSet>) {
     RULE_LOADER.set(load).expect("caption replacement loader already configured");
 }
 
-pub(super) fn configured_rules() -> &'static [WordSet] {
+pub(crate) fn configured_rules() -> &'static [WordSet] {
     static RULES: std::sync::OnceLock<Vec<WordSet>> = std::sync::OnceLock::new();
     let Some(load) = RULE_LOADER.get() else { return &[] };
     RULES.get_or_init(load)

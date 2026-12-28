@@ -170,7 +170,7 @@ pub(super) fn write(path: &LinePath, frame: u64, shape: Shape, width: usize, hei
         pixmap.fill_rect(bounds, &paint(shape.color_argb), Transform::identity(), Some(&mask));
     }
     let data = pixmap.data();
-    output.write_all(format!("P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n").as_bytes()).map_err(|e| e.to_string())?;
+    super::pam_header(output, width, height).map_err(|e| e.to_string())?;
     let mut row = vec![0; width * 4];
     for source in data.chunks_exact(width * 4) {
         for (pixel, out) in source.chunks_exact(4).zip(row.chunks_exact_mut(4)) {

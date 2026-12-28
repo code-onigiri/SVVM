@@ -72,13 +72,17 @@ pub(super) fn open(view: &mut Gallery, index: usize, cx: &mut Context<Gallery>) 
     });
 }
 
-fn preview_project(cached: &mut Option<Arc<Project>>, project: &Project, active: usize, external: bool) -> Arc<Project> {
+fn preview_project(cached: &mut Option<Arc<Project>>, project: &Project, active: usize, target: usize, external: bool) -> Arc<Project> {
     // Built-in renderers use the explicit frame. Plugins also see the editor
     // playhead, which project_for_save moves back into its canonical scene.
     if external && cached.as_ref().is_some_and(|p| p.scene(active).map(|s| s.current_frame) != Some(project.current_frame)) {
         *cached = None;
     }
-    cached.get_or_insert_with(|| Arc::new(project_for_save(project, active).into_owned())).clone()
+    cached.get_or_insert_with(|| Arc::new(if external {
+        project_for_save(project, active).into_owned()
+    } else {
+        crate::scene_snapshot(project, active, target)
+    })).clone()
 }
 
 impl Preview {
@@ -114,23 +118,22 @@ impl Preview {
         if invalidate || !self.playing { self.request(invalidate || !editor_playing, cx); }
     }
 
-    fn snapshot(&mut self, editor: &Gallery) -> Arc<Project> {
+    fn snapshot(&mut self, editor: &Gallery, target: usize) -> Arc<Project> {
         let external = self.backend.0 == svvm_core::render::Backend::Auto && crate::plugins::preview::active();
-        // Main previews may omit unrelated scenes. Only share a complete,
-        // canonical timeline; a draft or proxy must never reach scene audio.
-        if self.project.is_none() && !external
-            && let Some((project, _)) = editor.preview_queue.original(editor.autosave_generation)
-            && project.additional_scenes.len() == editor.project.additional_scenes.len()
+        // A main preview may retain the slot but omit all its tracks.
+        if self.project.is_none() && !external && target == editor.active_scene_index
+            && let Some((project, scene)) = editor.preview_queue.original(editor.autosave_generation)
+            && scene == target
         {
             self.project = Some(project);
         }
-        preview_project(&mut self.project, &editor.project, editor.active_scene_index, external)
+        preview_project(&mut self.project, &editor.project, editor.active_scene_index, target, external)
     }
 
     fn save_snapshot(&mut self, cx: &mut Context<Self>) {
         let Some((owner, scene)) = self.owner.upgrade().zip(self.anchor.get()) else { return };
         let editor = owner.read(cx);
-        let project = project_for_save(&editor.project, editor.active_scene_index).into_owned();
+        let project = self.snapshot(editor, scene);
         let frame = self.frame;
         let prompt = cx.prompt_for_new_path(
             std::path::Path::new("."),
@@ -170,7 +173,7 @@ impl Preview {
                 let scene = view.anchor.get()?;
                 let project = match &view.project {
                     Some(project) if view.playing => project.clone(),
-                    _ => view.snapshot(view.owner.upgrade()?.read(cx)),
+                    _ => view.snapshot(view.owner.upgrade()?.read(cx), scene),
                 };
                 Some((job, project, scene, view.frame, view.playing, view.backend.0))
             }) {
@@ -203,7 +206,7 @@ impl Preview {
         if !self.playing { return; }
         let Some((owner, scene)) = self.owner.upgrade().zip(self.anchor.get()) else { return };
         let editor = owner.read(cx);
-        let project = self.snapshot(editor);
+        let project = self.snapshot(editor, scene);
         let start = self.frame;
         let speed = self.speed;
         let now = Instant::now();
@@ -273,11 +276,7 @@ impl Preview {
                 cx.notify();
                 return;
             }
-            Action::Reload => {
-                let Some(owner) = self.owner.upgrade() else { return };
-                let editor = owner.read(cx);
-                self.project = Some(Arc::new(project_for_save(&editor.project, editor.active_scene_index).into_owned()));
-            }
+            Action::Reload => self.project = None,
             Action::Repeat => { self.repeat = !self.repeat; cx.notify(); return; }
             Action::SaveFrame => { self.save_snapshot(cx); cx.notify(); return; }
         }
@@ -287,15 +286,37 @@ impl Preview {
 }
 
 #[test]
+fn detached_preview_keeps_only_the_requested_scene_and_its_dependencies() {
+    use crate::document::{clip, ClipKind};
+    let mut editor = crate::empty_timeline("Main".into(), [640, 480], [30, 1], 0, 48000);
+    editor.additional_scenes = vec![editor.clone(), editor.clone(), editor.clone()];
+    editor.tracks[0].clips.push(clip(1, "Editing", 0, 30, ClipKind::Text));
+    editor.additional_scenes[0].tracks[0].clips.push(clip(1, "Root", 0, 30, ClipKind::Text));
+    let mut reference = clip(1, "Nested", 0, 30, ClipKind::Video);
+    reference.scene_ref = Some(0);
+    editor.additional_scenes[1].tracks[0].clips.push(reference);
+    editor.additional_scenes[2].tracks[0].clips.push(clip(1, "Unused", 0, 30, ClipKind::Text));
+    let native = preview_project(&mut None, &editor, 1, 2, false);
+    native.validate().unwrap();
+    assert_eq!(native.scene(2).unwrap().tracks[0].clips[0].scene_ref, Some(0));
+    assert_eq!(native.tracks[0].clips[0].name, "Root");
+    assert!(native.scene(1).unwrap().tracks.is_empty());
+    assert!(native.scene(3).unwrap().tracks.is_empty());
+    let external = preview_project(&mut None, &editor, 1, 2, true);
+    assert_eq!(external.scene(1).unwrap().tracks[0].clips[0].name, "Editing");
+    assert_eq!(external.scene(3).unwrap().tracks[0].clips[0].name, "Unused");
+}
+
+#[test]
 fn detached_preview_preserves_plugin_playhead_in_canonical_scene() {
     let mut editor = crate::empty_timeline("main".into(), [640, 480], [30, 1], 0, 48000);
     editor.additional_scenes.push(editor.clone());
     editor.additional_scenes[0].current_frame = 12;
     let mut cached = None;
-    let initial = preview_project(&mut cached, &editor, 1, false);
+    let initial = preview_project(&mut cached, &editor, 1, 1, false);
     editor.current_frame = 25;
-    assert!(Arc::ptr_eq(&initial, &preview_project(&mut cached, &editor, 1, false)));
-    let plugin = preview_project(&mut cached, &editor, 1, true);
+    assert!(Arc::ptr_eq(&initial, &preview_project(&mut cached, &editor, 1, 1, false)));
+    let plugin = preview_project(&mut cached, &editor, 1, 1, true);
     assert_eq!(plugin.current_frame, 12);
     assert_eq!(plugin.scene(1).unwrap().current_frame, 25);
     assert_eq!(initial.scene(1).unwrap().current_frame, 0);
