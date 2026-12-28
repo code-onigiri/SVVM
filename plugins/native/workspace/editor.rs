@@ -1277,7 +1277,7 @@ struct Gallery {
     clip_drag: Option<ClipDragSession>,
     property_drag: Option<(u64, u64, Option<EditCommand>)>,
     inspector_drag: Option<InspectorDragSession>,
-    preview_image: Option<std::sync::Arc<gpui::RenderImage>>,
+    preview_image: Option<preview_queue::Frame>,
     preview_zoom: Option<f32>,
     preview_guides: guides::Guides,
     preview_zoom_input: Option<(gpui::Entity<TextInput>, gpui::Subscription, gpui::Subscription)>,
@@ -2755,7 +2755,7 @@ impl Gallery {
         let popup = if owns_menu { self.editor_popup(window_width, window_height, palette, cx) } else { None };
         let mut panels = geometry.root(palette, cx);
         let preview = geometry.panel(EditorPane::Preview, self, detached, cx);
-        track_preview_texture(window, cx, preview.as_ref().and(self.preview_image.as_ref()));
+        preview_queue::track_texture(window, cx, preview.as_ref().and(self.preview_image.as_ref()));
         if let Some(panel) = preview {
             panels = panels.child(self.preview_panel(panel, palette, cx));
         }
@@ -7761,21 +7761,6 @@ fn kill_audio_child(gallery: &mut Gallery) {
     gallery.scrub.stop();
     gallery.audio_generation = gallery.audio_generation.wrapping_add(1);
     gallery.audio_child = None;
-}
-
-// A cached frame can return before the next presentation (A → B → A).
-// Only retire frames actually painted in this window, never another window's atlas.
-fn track_preview_texture(window: &mut Window, cx: &mut App, image: Option<&std::sync::Arc<gpui::RenderImage>>) {
-    let painted = window.use_keyed_state("preview-texture", cx, |_, _| None::<std::sync::Arc<gpui::RenderImage>>);
-    if painted.read(cx).as_ref().map(std::sync::Arc::as_ptr) == image.map(std::sync::Arc::as_ptr) { return; }
-    let old = painted.update(cx, |last, _| std::mem::replace(last, image.cloned()));
-    if let Some(old) = old {
-        window.on_next_frame(move |window, cx| {
-            if painted.read(cx).as_ref().is_none_or(|current| !std::sync::Arc::ptr_eq(current, &old)) {
-                let _ = window.drop_image(old);
-            }
-        });
-    }
 }
 
 fn reset_scene_local_state(gallery: &mut Gallery) {
