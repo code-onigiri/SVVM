@@ -1,15 +1,60 @@
 mod proxy;
 
 use super::{Gallery, Project, project_for_render};
-use gpui::{Context, RenderImage, Window};
+use gpui::{App, Context, ImageId, RenderImage, Window};
 use svvm_core::render::Backend;
 use std::{
-    collections::VecDeque,
-    ops::Range,
-    sync::{Arc, Condvar, LazyLock, Mutex, Once},
+    collections::{HashMap, VecDeque},
+    ops::{Deref, Range},
+    sync::{Arc, Condvar, LazyLock, Mutex, Once, Weak},
 };
 
-type Frame = Arc<RenderImage>;
+pub(super) type Frame = Arc<PreviewFrame>;
+
+#[derive(Debug)]
+pub(super) struct PreviewFrame(Arc<RenderImage>);
+
+impl PreviewFrame {
+    pub(super) fn image(&self) -> Arc<RenderImage> {
+        self.0.clone()
+    }
+}
+
+impl Deref for PreviewFrame {
+    type Target = RenderImage;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[derive(Default)]
+struct PreviewTextures(HashMap<ImageId, (Weak<PreviewFrame>, Arc<RenderImage>)>);
+
+impl PreviewTextures {
+    fn track(&mut self, frame: Option<&Frame>) -> Vec<Arc<RenderImage>> {
+        if let Some(frame) = frame {
+            self.0.entry(frame.id).or_insert_with(|| (Arc::downgrade(frame), frame.image()));
+        }
+        // GPUI's Metal atlas may retain a removed image's key after freeing its
+        // texture. Only retire images that can no longer come back from the cache.
+        self.0.extract_if(|_, (frame, _)| frame.strong_count() == 0)
+            .map(|(_, (_, image))| image)
+            .collect()
+    }
+}
+
+pub(super) fn track_texture(window: &mut Window, cx: &mut App, frame: Option<&Frame>) {
+    let textures = window.use_keyed_state("preview-texture", cx, |_, _| PreviewTextures::default());
+    let retired = textures.update(cx, |textures, _| textures.track(frame));
+    if !retired.is_empty() {
+        window.on_next_frame(move |window, _| {
+            for image in retired {
+                let _ = window.drop_image(image);
+            }
+        });
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Snapshot {
@@ -485,7 +530,7 @@ impl Snapshot {
 }
 
 fn display_image(pixels: image::RgbaImage) -> Frame {
-    Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+    Arc::new(PreviewFrame(Arc::new(RenderImage::new([image::Frame::new(pixels)]))))
 }
 
 pub(super) fn render_frame(
@@ -696,6 +741,44 @@ mod tests {
         let latest = queue.next().unwrap();
         assert!(queue.accepts(latest));
         assert_eq!(latest.backend, Backend::Auto);
+    }
+
+    #[test]
+    fn preview_texture_survives_cached_seek_and_retires_once_after_eviction() {
+        let mut cache = super::PreviewCache::default();
+        let key = super::RenderKey {
+            project: "test".into(),
+            generation: 0,
+            inputs: 0,
+            backend: Backend::Auto,
+            scene: 0,
+            playing: false,
+            proxy_enabled: false,
+        };
+        let first = super::display_image(image::RgbaImage::new(1, 1));
+        let first_id = first.id;
+        let second = super::display_image(image::RgbaImage::new(1, 1));
+        let mut textures = super::PreviewTextures::default();
+        assert!(textures.track(None).is_empty());
+        cache.insert(key.clone(), 0..1, first.clone());
+        assert!(textures.track(Some(&first)).is_empty());
+        drop(first);
+        assert!(textures.track(Some(&second)).is_empty());
+        let (_, cached) = cache.get(&key, 0).unwrap();
+        assert_eq!(cached.id, first_id);
+        assert!(textures.track(Some(&cached)).is_empty());
+
+        cache.begin_request(&super::RenderKey { generation: 1, ..key.clone() });
+        assert!(cache.get(&key, 0).is_none());
+        assert!(textures.track(Some(&second)).is_empty());
+        drop(cached);
+        let retired = textures.track(Some(&second));
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].id, first_id);
+        assert!(textures.track(None).is_empty());
+        drop(second);
+        assert_eq!(textures.track(None).len(), 1);
+        assert!(textures.track(None).is_empty());
     }
 
     #[test]
