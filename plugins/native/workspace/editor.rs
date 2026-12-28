@@ -4379,6 +4379,9 @@ fn item_text_property(view: &Gallery, target: ItemText, palette: Palette, cx: &m
             fields.on_mouse_down_out(cx.listener(|view, _, window, cx| {
                 if view.inline_text_edit.as_ref().is_some_and(|edit|
                     edit.lines.iter().any(|(line, _)| line.read(cx).context_menu_open())) { return; }
+                if let Some(edit) = &view.inline_text_edit {
+                    for (line, _) in &edit.lines { line.update(cx, |line, cx| line.commit_composition(cx)); }
+                }
                 finish_inline_text_edit(view, true, window, cx);
                 if view.inline_text_edit.is_some() { window.prevent_default(); cx.stop_propagation(); }
             }))
@@ -4853,6 +4856,7 @@ fn preview_zoom_control(view: &Gallery, canvas_zoom: f32, palette: Palette, cx: 
         field.id("preview-zoom-draft").child(input.clone())
             .on_mouse_down_out(cx.listener(|view, _, window, cx| {
                 if view.preview_zoom_input.as_ref().is_some_and(|(input, _, _)| input.read(cx).context_menu_open()) { return; }
+                if let Some((input, _, _)) = &view.preview_zoom_input { input.update(cx, |input, cx| input.commit_composition(cx)); }
                 finish_preview_zoom_input(view, true, window, cx);
             }))
     } else {
@@ -5654,6 +5658,7 @@ fn number_input(view: &Gallery, clip_id: u64, target: NumberTarget, id: impl Int
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|view, _, window, cx| {
                 if view.editing.as_ref().is_some_and(|edit| edit.input.read(cx).context_menu_open()) { return; }
+                if let Some(edit) = &view.editing { edit.input.update(cx, |input, cx| input.commit_composition(cx)); }
                 finish_number_edit(view, true, window, cx);
                 if view.editing.is_some() { window.prevent_default(); cx.stop_propagation(); }
             })).into_any_element();

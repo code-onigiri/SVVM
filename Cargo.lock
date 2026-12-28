@@ -1504,6 +1504,8 @@ name = "dynamic-aero2-for-gpui"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "objc2",
+ "objc2-app-kit",
  "serde_json",
  "unicode-segmentation",
 ]
