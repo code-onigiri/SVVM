@@ -184,6 +184,9 @@ pub(super) fn field(
                 {
                     return;
                 }
+                if let Some(e) = &view.mesh_ui.input {
+                    e.input.update(cx, |input, cx| input.commit_composition(cx));
+                }
                 if !finish_input(view, true, window, cx) {
                     window.prevent_default();
                     cx.stop_propagation()

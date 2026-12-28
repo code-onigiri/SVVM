@@ -823,6 +823,7 @@ fn field(view: &Gallery, mode: Mode, width: f32, cx: &mut Context<Gallery>) -> O
         .on_scroll_wheel(crate::wheel::field(cx, &edit.field, min, max, step))
         .on_mouse_down_out(cx.listener(|view, _, window, cx| {
             if view.playback_edit.as_ref().is_some_and(|edit| edit.field.read(cx).context_menu_open()) { return; }
+            if let Some(edit) = &view.playback_edit { edit.field.update(cx, |field, cx| field.commit_composition(cx)); }
             commit(view, window, cx);
             if view.playback_edit.is_some() { window.prevent_default(); cx.stop_propagation(); }
         })))
