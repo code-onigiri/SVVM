@@ -31,7 +31,7 @@ struct Preview {
     queue: preview_queue::PreviewQueue,
     project: Option<Arc<Project>>,
     displayed: std::ops::Range<u64>,
-    image: Option<Arc<gpui::RenderImage>>,
+    image: Option<preview_queue::Frame>,
     error: Option<String>,
     menu_position: Option<gpui::Point<gpui::Pixels>>,
     repeat: bool,
@@ -307,8 +307,8 @@ impl Render for Preview {
             window.remove_window();
             return div();
         };
-        crate::track_preview_texture(window, cx, self.image.as_ref());
         if !self.queue.has_requested() { self.sync(cx); }
+        preview_queue::track_texture(window, cx, self.image.as_ref());
         let editor = owner.read(cx);
         let palette = editor.theme.palette();
         let scene = editor.project.editor_timeline(index, editor.active_scene_index).unwrap();
@@ -378,7 +378,7 @@ impl Render for Preview {
                     cx.notify();
                     cx.stop_propagation();
                 }))
-                .when_some(self.image.clone(), |d, image| d.child(div().relative().flex_none().left(pan.x).top(pan.y)
+                .when_some(self.image.as_ref().map(|frame| frame.image()), |d, image| d.child(div().relative().flex_none().left(pan.x).top(pan.y)
                     .child(img(image).flex_none().w(canvas.width).h(canvas.height))))
                 .when_some(self.error.clone(), |d, message| d.child(div().text_color(gpui::white()).child(message))))
             .child(controls::bar(self, palette, cx))

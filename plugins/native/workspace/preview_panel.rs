@@ -19,7 +19,7 @@ impl Gallery {
             .preview_image
             .as_ref()
             .map(|image| {
-                img(image.clone())
+                img(image.image())
                     .size_full()
                     .object_fit(gpui::ObjectFit::Contain)
                     .into_any_element()
